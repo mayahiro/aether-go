@@ -1,0 +1,8 @@
+{
+  "spec_version": 1,
+  "description": "empty",
+  "entries": [],
+  "expected_root_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+  "expected_chunk_count": 0,
+  "expected_chunks": []
+}

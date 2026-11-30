@@ -1,0 +1,32 @@
+{
+  "spec_version": 1,
+  "description": "single_leaf",
+  "entries": [
+    {
+      "key_hex": "",
+      "val_hex": ""
+    },
+    {
+      "key_hex": "00",
+      "val_hex": "7a65726f"
+    },
+    {
+      "key_hex": "00ff",
+      "val_hex": "80"
+    },
+    {
+      "key_hex": "ff",
+      "val_hex": ""
+    }
+  ],
+  "expected_root_hash": "91dbcbadb7eca6e9056d7b5a9dc761786501c12aff0f76a0d12e712d3bd9c24a",
+  "expected_chunk_count": 1,
+  "expected_chunks": [
+    {
+      "hash": "91dbcbadb7eca6e9056d7b5a9dc761786501c12aff0f76a0d12e712d3bd9c24a",
+      "kind": 1,
+      "level": 0,
+      "bytes_hex": "7bae01010000040029000000000000003000000030000000300001003100040035000200370001003800010039000000007a65726f00ff80ff"
+    }
+  ]
+}

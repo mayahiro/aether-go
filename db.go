@@ -1,0 +1,326 @@
+package aether
+
+import (
+	"errors"
+	"maps"
+	"math"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/mayahiro/aether-go/internal/chunk"
+	"github.com/mayahiro/aether-go/internal/prolly"
+	"github.com/mayahiro/aether-go/internal/storage"
+)
+
+type wallClock struct{}
+
+func (wallClock) NowUnixNano() int64 { return time.Now().UnixNano() }
+
+// DB owns a file and serializes writes across all its branches. Use Open to create a DB.
+type DB struct {
+	writer     sync.Mutex
+	file       File
+	clock      Clock
+	current    atomic.Pointer[generation]
+	live       atomic.Int64
+	recovery   atomic.Bool
+	block      [storage.BlockSize]byte
+	checkpoint func(string)
+}
+
+type generation struct {
+	db    *DB
+	store *storage.Store
+	names map[string]Hash32
+	refs  atomic.Int64
+}
+
+func (db *DB) generation(s *storage.Store, names map[string]Hash32) *generation {
+	g := &generation{db: db, store: s, names: names}
+	g.refs.Store(1)
+	db.live.Add(1)
+	return g
+}
+
+func (g *generation) release() error {
+	if g.refs.Add(-1) != 0 {
+		return nil
+	}
+	err := g.store.Release()
+	if g.db.live.Add(-1) == 0 {
+		return errors.Join(err, g.db.file.Close())
+	}
+	return err
+}
+
+// Open acquires path, initializes an empty file or verifies and recovers its latest generation.
+func Open(path string, opts *Options) (*DB, error) {
+	var fs FS = storage.OSFS{}
+	var clock Clock = wallClock{}
+	if opts != nil {
+		if opts.FS != nil {
+			fs = opts.FS
+		}
+		if opts.Clock != nil {
+			clock = opts.Clock
+		}
+	}
+	f, err := fs.OpenOwned(path)
+	if err != nil {
+		return nil, err
+	}
+	s, names, err := storage.Recover(f)
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	db := &DB{file: f, clock: clock}
+	if c, ok := f.(interface{ Checkpoint(string) }); ok {
+		db.checkpoint = c.Checkpoint
+	}
+	db.current.Store(db.generation(s, names))
+	return db, nil
+}
+
+// Close stops new operations. Existing snapshots retain the file until their final Close.
+func (db *DB) Close() error {
+	db.writer.Lock()
+	defer db.writer.Unlock()
+	if g := db.current.Swap(nil); g != nil {
+		return g.release()
+	}
+	return nil
+}
+
+func (db *DB) active() (*generation, error) {
+	g := db.current.Load()
+	if g == nil {
+		return nil, ErrClosed
+	}
+	if db.recovery.Load() {
+		return nil, ErrNeedsRecovery
+	}
+	return g, nil
+}
+
+func (db *DB) retain(g *generation) bool {
+	for n := g.refs.Load(); n > 0; n = g.refs.Load() {
+		if g.refs.CompareAndSwap(n, n+1) {
+			if db.current.Load() == g {
+				return true
+			}
+			g.release()
+			return false
+		}
+	}
+	return false
+}
+
+func (db *DB) acquire() (*generation, error) {
+	for {
+		g, err := db.active()
+		if err != nil {
+			return nil, err
+		}
+		if db.retain(g) {
+			return g, nil
+		}
+	}
+}
+
+func (g *generation) head(name string) (Hash32, error) {
+	if !chunk.ValidName([]byte(name)) {
+		return Hash32{}, ErrInvalidBranchName
+	}
+	h, ok := g.names[name]
+	if !ok && !(name == "main" && len(g.names) == 0) {
+		return Hash32{}, ErrBranchNotFound
+	}
+	return h, nil
+}
+
+func (g *generation) root(h Hash32) (Hash32, error) {
+	v, err := g.store.Lookup(h)
+	if err == ErrChunkNotFound || (err == nil && v.Kind() != chunk.Commit) {
+		return Hash32{}, ErrCommitNotFound
+	}
+	if err != nil {
+		return Hash32{}, err
+	}
+	return v.Root(), nil
+}
+
+// Head returns the branch's current commit, or zero for an uncommitted main.
+func (db *DB) Head(branch string) (Hash32, error) {
+	g, err := db.acquire()
+	if err != nil {
+		return Hash32{}, err
+	}
+	defer g.release()
+	return g.head(branch)
+}
+
+// Branches returns all branch names in ascending byte order.
+func (db *DB) Branches() ([]string, error) {
+	g, err := db.acquire()
+	if err != nil {
+		return nil, err
+	}
+	defer g.release()
+	if len(g.names) == 0 {
+		return []string{"main"}, nil
+	}
+	return slices.Sorted(maps.Keys(g.names)), nil
+}
+
+// SnapshotAt pins a previously committed version. The caller must close the snapshot.
+func (db *DB) SnapshotAt(commit Hash32) (Snapshot, error) {
+	g, err := db.acquire()
+	if err != nil {
+		return nil, err
+	}
+	root, err := g.root(commit)
+	if err != nil {
+		g.release()
+		return nil, err
+	}
+	return &snapshot{g, commit, root}, nil
+}
+
+// View pins the current branch while fn runs and closes its snapshot on return.
+func (db *DB) View(branch string, fn func(Snapshot) error) error {
+	g, err := db.acquire()
+	if err != nil {
+		return err
+	}
+	s := snapshot{g: g}
+	defer s.Close()
+	s.head, err = g.head(branch)
+	if err != nil {
+		return err
+	}
+	if s.head != (Hash32{}) {
+		s.root, err = g.root(s.head)
+		if err != nil {
+			return err
+		}
+	}
+	return fn(&s)
+}
+
+// Update runs fn under the file's writer lock. An error or panic in fn discards its writes.
+// Do not reenter a writer or Close from fn. ErrCommitUnknown returns the candidate commit.
+func (db *DB) Update(branch string, fn func(WriteTx) error) (Hash32, error) {
+	db.writer.Lock()
+	defer db.writer.Unlock()
+	g, err := db.active()
+	if err != nil {
+		return Hash32{}, err
+	}
+	head, err := g.head(branch)
+	if err != nil {
+		return Hash32{}, err
+	}
+	if g.store.Generation == math.MaxUint64 {
+		return Hash32{}, ErrGenerationOverflow
+	}
+	var parents []Hash32
+	var root Hash32
+	if head != (Hash32{}) {
+		root, err = g.root(head)
+		if err != nil {
+			return Hash32{}, err
+		}
+		parents = []Hash32{head}
+	}
+	tx := &transaction{base: g.store, head: head, root: root, changes: make(map[string]prolly.Mutation)}
+	err = func() error { defer func() { tx.closed = true }(); return fn(tx) }()
+	if err != nil {
+		return Hash32{}, err
+	}
+	stage := &storage.Stage{Base: g.store}
+	root, err = prolly.Apply(stage, root, tx.sorted())
+	if err != nil {
+		return Hash32{}, err
+	}
+	commit, err := stage.Put(chunk.EncodeCommit(root, db.clock.NowUnixNano(), parents))
+	if err != nil {
+		return Hash32{}, err
+	}
+	err = db.publish(g, stage, branch, commit)
+	if err != nil && !errors.Is(err, ErrCommitUnknown) {
+		return Hash32{}, err
+	}
+	return commit, err
+}
+
+// Branch creates a new branch at the current head of fromBranch.
+func (db *DB) Branch(newBranch, fromBranch string) error {
+	return db.branch(newBranch, fromBranch, Hash32{}, false)
+}
+
+// BranchAt creates a new branch at a committed version.
+func (db *DB) BranchAt(newBranch string, commit Hash32) error {
+	return db.branch(newBranch, "", commit, true)
+}
+
+func (db *DB) branch(name, from string, h Hash32, at bool) error {
+	db.writer.Lock()
+	defer db.writer.Unlock()
+	g, err := db.active()
+	if err != nil {
+		return err
+	}
+	if !chunk.ValidName([]byte(name)) {
+		return ErrInvalidBranchName
+	}
+	if _, err = g.head(name); err == nil {
+		return ErrBranchExists
+	}
+	if g.store.Generation == math.MaxUint64 {
+		return ErrGenerationOverflow
+	}
+	if at {
+		if _, err = g.root(h); err != nil {
+			return err
+		}
+	} else {
+		h, err = g.head(from)
+		if err != nil {
+			return err
+		}
+		if h == (Hash32{}) {
+			return ErrNoCommit
+		}
+	}
+	return db.publish(g, &storage.Stage{Base: g.store}, name, h)
+}
+
+func (db *DB) publish(g *generation, stage *storage.Stage, name string, h Hash32) error {
+	refs, err := prolly.Apply(stage, g.store.Refs, []prolly.Mutation{{Key: []byte(name), Val: h[:]}})
+	if err != nil {
+		return err
+	}
+	names := maps.Clone(g.names)
+	names[name] = h
+	next := &generation{db: db, names: names}
+	next.refs.Store(1)
+	s, err := stage.Persist(db.file, refs, &db.block)
+	if err != nil {
+		db.recovery.Store(true)
+		return err
+	}
+	next.store = s
+	db.live.Add(1)
+	if db.checkpoint != nil {
+		db.checkpoint("before-publish")
+	}
+	db.current.Swap(next)
+	g.release()
+	if db.checkpoint != nil {
+		db.checkpoint("before-response")
+	}
+	return nil
+}
