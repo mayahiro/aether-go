@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
-	"time"
 
 	"github.com/mayahiro/aether-go/internal/storage"
 )
@@ -98,43 +97,40 @@ func BenchmarkSnapshotScan(b *testing.B) {
 	}
 }
 
-type timedFS struct{ file *timedFile }
-type timedFile struct {
+type branchBenchFS struct{ file *branchBenchFile }
+
+type branchBenchFile struct {
 	File
-	measuring bool
-	elapsed   time.Duration
-	calls     int
-	mappings  int
+	skipSync bool
+	syncs    int
+	mappings int
 }
 
-func (f *timedFile) MapReadOnly(length int64) (Mapping, error) {
+func (f *branchBenchFile) MapReadOnly(length int64) (Mapping, error) {
 	f.mappings++
 	return f.File.MapReadOnly(length)
 }
 
-func (fs *timedFS) OpenOwned(path string) (File, error) {
+func (fs *branchBenchFS) OpenOwned(path string) (File, error) {
 	f, err := (storage.OSFS{}).OpenOwned(path)
 	if err != nil {
 		return nil, err
 	}
-	fs.file = &timedFile{File: f}
+	fs.file = &branchBenchFile{File: f}
 	return fs.file, nil
 }
 
-func (f *timedFile) Sync() error {
-	if !f.measuring {
-		return f.File.Sync()
+func (f *branchBenchFile) Sync() error {
+	f.syncs++
+	if f.skipSync {
+		return nil
 	}
-	start := time.Now()
-	err := f.File.Sync()
-	f.elapsed += time.Since(start)
-	f.calls++
-	return err
+	return f.File.Sync()
 }
 
 func BenchmarkBranch(b *testing.B) {
-	fs := new(timedFS)
-	db, _ := populate(b, 1000000, fs)
+	fs := new(branchBenchFS)
+	db, head := populate(b, 1000000, fs)
 	file := fs.file
 	runtime.GC()
 	g := db.current.Load()
@@ -146,17 +142,20 @@ func BenchmarkBranch(b *testing.B) {
 	if _, err := file.ReadAt(other[:], off); err != nil {
 		b.Fatal(err)
 	}
-	restore := func() {
+	restore := func(b *testing.B) {
 		if err := storage.WriteAt(file, other[:], off); err != nil {
 			b.Fatal(err)
 		}
+		base.Retain()
+		if err := db.current.Swap(db.generation(base, names)).release(); err != nil {
+			b.Fatal(err)
+		}
+	}
+	syncBaseline := func(b *testing.B) {
 		if err := file.Sync(); err != nil {
 			b.Fatal(err)
 		}
-		base.Retain()
-		db.current.Swap(db.generation(base, names)).release()
 	}
-	mappings := file.mappings
 	base.OnBorrow = func(h Hash32) error {
 		if h != base.Refs {
 			b.Fatalf("branch accessed a non-refs chunk: %x", h)
@@ -166,32 +165,39 @@ func BenchmarkBranch(b *testing.B) {
 	if err := db.Branch("branch-ffffffff", "main"); err != nil {
 		b.Fatal(err)
 	}
-	base.OnBorrow = nil
-	newMappings := file.mappings - mappings
-	restore()
-	iteration := 0
-	name := "branch-00000000"
-	var elapsed, syncTime time.Duration
-	b.ReportAllocs()
-	for b.Loop() {
-		file.calls = 0
-		file.elapsed = 0
-		file.measuring = true
-		start := time.Now()
-		err := db.Branch(name, "main")
-		elapsed += time.Since(start)
-		file.measuring = false
-		syncTime += file.elapsed
-		if file.calls != 2 || err != nil {
-			b.Fatal("branch", file.calls, err)
-		}
-		b.StopTimer()
-		restore()
-		iteration++
-		name = fmt.Sprintf("branch-%08x", iteration)
-		b.StartTimer()
+	if got, err := db.Head("branch-ffffffff"); err != nil || got != head {
+		b.Fatalf("branch head %x, want %x: %v", got, head, err)
 	}
-	b.ReportMetric(float64(elapsed.Nanoseconds())/float64(b.N), "with-sync-ns/op")
-	b.ReportMetric(float64((elapsed-syncTime).Nanoseconds())/float64(b.N), "no-sync-ns/op")
-	b.ReportMetric(float64(newMappings), "mappings/branch")
+	base.OnBorrow = nil
+	restore(b)
+	syncBaseline(b)
+	run := func(b *testing.B, skipSync bool) {
+		mappings := file.mappings
+		iteration := 0
+		name := "branch-00000000"
+		b.ReportAllocs()
+		for b.Loop() {
+			file.syncs = 0
+			file.skipSync = skipSync
+			err := db.Branch(name, "main")
+			file.skipSync = false
+			b.StopTimer()
+			if err != nil || file.syncs != 2 {
+				b.Fatalf("branch: %v, sync calls: %d", err, file.syncs)
+			}
+			restore(b)
+			// A durable trial starts from a synced reset. NoSync trials rewind
+			// the same visible superblock without adding a disk barrier between calls.
+			if !skipSync {
+				syncBaseline(b)
+			}
+			iteration++
+			name = fmt.Sprintf("branch-%08x", iteration)
+			b.StartTimer()
+		}
+		syncBaseline(b)
+		b.ReportMetric(float64(file.mappings-mappings)/float64(b.N), "mappings/branch")
+	}
+	b.Run("NoSync", func(b *testing.B) { run(b, true) })
+	b.Run("Durable", func(b *testing.B) { run(b, false) })
 }

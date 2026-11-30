@@ -51,7 +51,6 @@ var owners struct {
 
 type osFile struct {
 	*os.File
-	writeMapping
 	info      os.FileInfo
 	directory string
 }
@@ -88,9 +87,6 @@ func (f *osFile) Size() (int64, error) {
 }
 
 func (f *osFile) Sync() error {
-	if err := f.flushMapped(); err != nil {
-		return err
-	}
 	if err := f.File.Sync(); err != nil {
 		return err
 	}
@@ -115,7 +111,7 @@ func (f *osFile) Close() error {
 			break
 		}
 	}
-	return errors.Join(f.closeMapped(), f.File.Close())
+	return f.File.Close()
 }
 
 func WriteAt(f File, p []byte, off int64) error {
