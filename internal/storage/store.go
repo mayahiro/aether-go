@@ -72,8 +72,8 @@ func (s *Store) Lookup(h Hash) (chunk.View, error) {
 
 type Stage struct {
 	Base      *Store
-	Metadata  *Metadata
-	MetaRoot  Hash
+	Meta      *MetaEdit
+	metaRoot  Hash
 	additions table
 	log       []byte
 }
@@ -86,52 +86,72 @@ func (s *Stage) Has(h Hash) (bool, error) {
 	return ok, nil
 }
 
-func (s *Stage) InheritMissing() error {
-	if s.Base.Flags&1 == 0 || s.Metadata != nil {
-		return nil
+// FinalizeMetadata reconciles every staged chunk, including the new refs, before publication.
+func (s *Stage) FinalizeMetadata() error {
+	if s.Meta == nil {
+		if s.Base.Flags&1 == 0 {
+			return nil
+		}
+		s.Meta = EditMeta(s.Base.Meta)
 	}
-	edit := EditMeta(s.Base.Meta)
-	for _, loc := range s.additions.slots {
-		if loc.hash == (Hash{}) {
-			continue
-		}
-		edit.Resolve(loc.hash)
-		raw, err := s.Borrow(loc.hash)
-		if err != nil {
-			return err
-		}
-		for edge, h := range raw.Edges(loc.hash) {
-			has, _ := s.Has(h)
-			if has {
+	sources := s.Meta.Metadata
+	if sources.missing > 0 || s.Base.Flags&1 != 0 {
+		for _, loc := range s.additions.slots {
+			if loc.hash == (Hash{}) {
 				continue
 			}
-			matched := false
-			s.Base.Meta.reverse.walk(string(h[:]), "", func(k, _ string) bool {
-				old := k[32:]
-				if old[33] != edge.Role {
-					return true
-				}
-				owner, err := s.Base.Borrow(Hash([]byte(old[1:33])))
-				if err != nil {
-					return true
-				}
-				if edge.Role == chunk.ChildRole {
-					slot := int(binary.LittleEndian.Uint16([]byte(old[34:])))
-					before, after := owner.Item(slot), raw.Item(int(edge.Slot))
-					if owner.Level() != raw.Level() || before.Count != after.Count || !bytes.Equal(before.Key, after.Key) {
-						return true
-					}
-				}
-				matched = true
-				return false
-			})
-			if !matched {
-				return &MissingChunksError{[]Hash{h}}
+			s.Meta.Resolve(loc.hash)
+			raw, err := s.Borrow(loc.hash)
+			if err != nil {
+				return err
 			}
-			edit.Set(EdgeKey(edge), string(h[:]))
+			for edge, h := range raw.Edges(loc.hash) {
+				if has, _ := s.Has(h); has || s.Meta.Skip(edge, h) {
+					continue
+				}
+				if err := s.inheritEdge(&sources, raw, edge, h); err != nil {
+					return err
+				}
+			}
 		}
 	}
-	return edit.Apply(s)
+	return s.writeMetadata()
+}
+
+func (s *Stage) inheritEdge(sources *Metadata, raw chunk.View, edge chunk.Edge, h Hash) error {
+	matched := false
+	var err error
+	sources.reverse.walk(string(h[:]), "", func(k, _ string) bool {
+		old := k[32:]
+		if old[33] != edge.Role {
+			return true
+		}
+		if edge.Role == chunk.ChildRole {
+			var owner chunk.View
+			owner, err = s.Borrow(Hash([]byte(old[1:33])))
+			if err != nil {
+				return false
+			}
+			slot := int(binary.LittleEndian.Uint16([]byte(old[34:])))
+			before, after := owner.Item(slot), raw.Item(int(edge.Slot))
+			if owner.Level() != raw.Level() || before.Count != after.Count || !bytes.Equal(before.Key, after.Key) {
+				return true
+			}
+			if edge.Slot > 0 && (slot == 0 || bytes.Compare(raw.Key(int(edge.Slot)-1), owner.Key(slot-1)) > 0) {
+				return true
+			}
+		}
+		matched = true
+		return false
+	})
+	if err != nil {
+		return err
+	}
+	if !matched {
+		return &MissingChunksError{[]Hash{h}}
+	}
+	s.Meta.Set(EdgeKey(edge), string(h[:]))
+	return nil
 }
 
 func (s *Stage) Get(h Hash) ([]byte, error) {
@@ -207,10 +227,11 @@ func (s *Stage) Persist(f File, refs Hash, block *[BlockSize]byte) (*Store, erro
 	next.Generation++
 	next.Refs = refs
 	next.Tail = tail
-	if s.Metadata != nil {
-		next.Meta = s.Metadata
-		next.MetaRoot = s.MetaRoot
-		next.Flags = s.Metadata.Flags()
+	if s.Meta != nil && s.metaRoot != base.MetaRoot {
+		metadata := s.Meta.Metadata
+		next.Meta = &metadata
+		next.MetaRoot = s.metaRoot
+		next.Flags = metadata.Flags()
 	}
 	next.Super.encode(block)
 	if old.live && length > int64(len(old.Bytes())) {

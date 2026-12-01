@@ -1,9 +1,10 @@
-// Package merge finds merge bases in version-one commit graphs.
+// Package merge finds merge bases in commit graphs.
 package merge
 
 import (
 	"bytes"
 	"errors"
+
 	"github.com/mayahiro/aether-go/internal/chunk"
 	"github.com/mayahiro/aether-go/internal/prolly"
 )
@@ -16,10 +17,12 @@ func Base(r prolly.Reader, a, b chunk.Hash32) (chunk.Hash32, error) {
 	type visit struct {
 		raw       chunk.View
 		sides     uint8
+		cut       uint8
 		dominated bool
+		inPast    bool
 	}
 	nodes := make(map[chunk.Hash32]*visit)
-	var boundary error
+	cutOwners := 0
 	for i, head := range [...]chunk.Hash32{a, b} {
 		side := uint8(1 << i)
 		stack := []chunk.Hash32{head}
@@ -51,7 +54,10 @@ func Base(r prolly.Reader, a, b chunk.Hash32) (chunk.Hash32, error) {
 					var err error
 					parent, err = pr.Parent(h, n.raw, j)
 					if errors.Is(err, chunk.ErrHistoryBoundary) {
-						boundary = err
+						if n.cut == 0 {
+							cutOwners++
+						}
+						n.cut |= 1 << j
 						continue
 					}
 					if err != nil {
@@ -67,13 +73,12 @@ func Base(r prolly.Reader, a, b chunk.Hash32) (chunk.Hash32, error) {
 			return h, nil
 		}
 	}
-	if boundary != nil {
-		return chunk.Hash32{}, boundary
-	}
 	for _, n := range nodes {
 		if n.sides == 3 {
 			for j := range n.raw.Len() {
-				nodes[n.raw.Parent(j)].dominated = true
+				if n.cut&(1<<j) == 0 {
+					nodes[n.raw.Parent(j)].dominated = true
+				}
 			}
 		}
 	}
@@ -89,7 +94,32 @@ func Base(r prolly.Reader, a, b chunk.Hash32) (chunk.Hash32, error) {
 		}
 	}
 	if best == (chunk.Hash32{}) {
+		if cutOwners > 0 {
+			return best, chunk.ErrHistoryBoundary
+		}
 		return best, ErrNoCommonAncestor
+	}
+	// Hidden paths can only add ancestors of best if every cut starts in its known past.
+	stack := []chunk.Hash32{best}
+	for cutOwners > 0 && len(stack) > 0 {
+		last := len(stack) - 1
+		n := nodes[stack[last]]
+		stack = stack[:last]
+		if n.inPast {
+			continue
+		}
+		n.inPast = true
+		if n.cut != 0 {
+			cutOwners--
+		}
+		for i := range n.raw.Len() {
+			if n.cut&(1<<i) == 0 {
+				stack = append(stack, n.raw.Parent(i))
+			}
+		}
+	}
+	if cutOwners > 0 {
+		return chunk.Hash32{}, chunk.ErrHistoryBoundary
 	}
 	return best, nil
 }

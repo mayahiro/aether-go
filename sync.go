@@ -122,12 +122,8 @@ func (db *DB) ResolveConflict(ctx context.Context, c ConflictHeads, opts ...Merg
 	if err != nil {
 		return Hash32{}, err
 	}
-	stage := &storage.Stage{Base: g.store}
-	e := storage.EditMeta(g.store.Meta)
-	e.Delete(c.key())
-	if err = e.Apply(stage); err != nil {
-		return Hash32{}, err
-	}
+	stage := &storage.Stage{Base: g.store, Meta: storage.EditMeta(g.store.Meta)}
+	stage.Meta.Delete(c.key())
 	var o mergeOptions
 	for _, fn := range opts {
 		if fn != nil {
@@ -519,36 +515,26 @@ func (s syncRun) fillLocal(ctx context.Context, b *received, head Hash32) error 
 	}
 	return b.verify(head)
 }
-func (s syncRun) ancestor(ctx context.Context, b *received, want, head Hash32) (bool, error) {
-	seen := map[Hash32]bool{}
-	stack := []Hash32{head}
-	for len(stack) > 0 {
-		last := len(stack) - 1
-		h := stack[last]
-		stack = stack[:last]
-		if seen[h] {
-			continue
-		}
-		seen[h] = true
-		v, err := b.receive(ctx, s.r, h)
-		if err != nil {
-			return false, err
-		}
-		if v.Kind() != chunk.Commit {
-			return false, ErrCorruptChunk
-		}
-		for i := range v.Len() {
-			p, err := b.Parent(h, v, i)
-			if err != nil {
-				return false, err
-			}
-			if p == want {
-				return true, nil
-			}
-			stack = append(stack, p)
-		}
+
+type remoteHistory struct {
+	*received
+	ctx    context.Context
+	remote Remote
+}
+
+func (r remoteHistory) Borrow(h Hash32) (chunk.View, error) {
+	v, err := r.receive(r.ctx, r.remote, h)
+	if err == nil && v.Kind() != chunk.Commit {
+		return nil, ErrCorruptChunk
 	}
-	return false, nil
+	return v, err
+}
+
+func (s syncRun) ancestor(ctx context.Context, b *received, want, head Hash32) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	return graph.Ancestor(remoteHistory{b, ctx, s.r}, want, head)
 }
 func (b *received) Parent(h Hash32, v chunk.View, i int) (Hash32, error) {
 	p := v.Parent(i)
@@ -649,10 +635,7 @@ func (s syncRun) clear(ctx context.Context, value string) error {
 	}
 	e := storage.EditMeta(g.store.Meta)
 	e.Delete(s.key)
-	stage := &storage.Stage{Base: g.store}
-	if err = e.Apply(stage); err != nil {
-		return err
-	}
+	stage := &storage.Stage{Base: g.store, Meta: e}
 	return s.db.persist(g, stage, g.store.Refs, g.names)
 }
 func pendingUpdate(value string) RefUpdate {
@@ -689,7 +672,7 @@ func (s syncRun) reconcile(ctx context.Context, value string) (RefState, error) 
 		}
 		state, err = s.ref(ctx)
 		if err == nil {
-			if state.Version == u.Version && protocol.Equal(state.Commit, u.NextCommit) {
+			if protocol.Equal(state.Commit, u.NextCommit) {
 				return state, s.clear(ctx, value)
 			}
 			if state.ETag != u.ExpectedETag {

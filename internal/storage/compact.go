@@ -166,7 +166,7 @@ func (p *CopyPlan) commit(h Hash, parents []Hash) ([]Hash, error) {
 			}
 		}
 	}
-	if sh := v.SchemaHash(); sh != (Hash{}) {
+	if sh := v.SchemaHash(); sh != (Hash{}) && !p.source.Meta.Missing(chunk.Edge{Owner: h, Role: chunk.SchemaRole}, sh) {
 		if _, err = p.visit(sh, false); err != nil {
 			return nil, err
 		}
@@ -230,12 +230,13 @@ func (p *CopyPlan) markMetadata() error {
 	if !e.Changed() {
 		return p.tree(p.metaRoot, false)
 	}
-	stage := &Stage{Base: p.source}
-	if err := e.Apply(stage); err != nil {
+	retained := e.Metadata
+	stage := &Stage{Base: p.source, Meta: e}
+	if err := stage.FinalizeMetadata(); err != nil {
 		return err
 	}
 	p.metaStage = stage
-	p.metaRoot = stage.MetaRoot
+	p.metaRoot = stage.metaRoot
 	p.flags = e.Flags()
 	seen := map[Hash]bool{}
 	var walk func(Hash) error
@@ -259,6 +260,14 @@ func (p *CopyPlan) markMetadata() error {
 			}
 		}
 		return nil
+	}
+	// A transient management node can now be reachable through a retained data edge.
+	for _, loc := range stage.additions.slots {
+		if loc.hash != (Hash{}) && retained.Target(loc.hash) {
+			if err := walk(loc.hash); err != nil {
+				return err
+			}
+		}
 	}
 	return walk(p.metaRoot)
 }

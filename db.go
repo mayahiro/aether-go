@@ -465,7 +465,7 @@ func (db *DB) persist(g *generation, stage *storage.Stage, refs Hash32, names ma
 	if g.store.Generation == math.MaxUint64 {
 		return ErrGenerationOverflow
 	}
-	if err := stage.InheritMissing(); err != nil {
+	if err := stage.FinalizeMetadata(); err != nil {
 		return err
 	}
 	s, err := stage.Persist(db.file, refs, &db.block)

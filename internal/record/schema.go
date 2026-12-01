@@ -189,7 +189,7 @@ func Decode(body []byte, count int) (*Schema, error) {
 // Evolution checks a direct or transitive forward change between validated schemas.
 func Evolution(old, next *Schema, direct bool) error {
 	if old == nil {
-		if next != nil && next.Version == 1 {
+		if next != nil && next.Version > 0 && (!direct || next.Version == 1) {
 			return nil
 		}
 		return ErrIncompatibleSchema

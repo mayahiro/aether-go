@@ -67,14 +67,11 @@ func (b *received) verify(head Hash32) error {
 	return nil
 }
 func (b *received) stage() (*storage.Stage, error) {
-	stage := &storage.Stage{Base: b.base}
+	stage := &storage.Stage{Base: b.base, Meta: b.meta}
 	for _, v := range b.chunks {
 		if _, err := stage.Put(v); err != nil {
 			return nil, err
 		}
-	}
-	if err := b.meta.Apply(stage); err != nil {
-		return nil, err
 	}
 	return stage, nil
 }

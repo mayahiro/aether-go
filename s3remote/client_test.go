@@ -102,7 +102,7 @@ func TestConditionalObjectsAndRetries(t *testing.T) {
 		return Credentials{"example", "testing", "temporary"}, nil
 	}}
 	response := func(code int, p []byte, tag string) *http.Response {
-		return &http.Response{StatusCode: code, Header: http.Header{"Etag": {tag}}, Body: io.NopCloser(bytes.NewReader(p))}
+		return &http.Response{StatusCode: code, ContentLength: int64(len(p)), Header: http.Header{"Etag": {tag}}, Body: io.NopCloser(bytes.NewReader(p))}
 	}
 	config.HTTPClient = &http.Client{Transport: transport(func(r *http.Request) (*http.Response, error) {
 		mu.Lock()
@@ -239,6 +239,9 @@ func TestConditionalObjectsAndRetries(t *testing.T) {
 	if e != nil || fetched.LocalHead != next {
 		t.Fatal("S3 branch transfer", fetched, e)
 	}
+	for _, mode := range []string{"cold", "warm"} {
+		t.Run(mode, func(t *testing.T) { measurePushReads(t, config, mode) })
+	}
 	results := make(chan error, 2)
 	for i := range 2 {
 		go func() {
@@ -261,4 +264,71 @@ func TestConditionalObjectsAndRetries(t *testing.T) {
 	if credentials.Load() < 10 {
 		t.Fatal("credential callback not refreshed")
 	}
+}
+
+func measurePushReads(t *testing.T, config Config, mode string) {
+	t.Helper()
+	ctx := t.Context()
+	config.Prefix += "/" + mode
+	var measuring atomic.Bool
+	var gets, getBytes, chunkPuts, refPuts atomic.Int64
+	base := config.HTTPClient.Transport
+	config.HTTPClient = &http.Client{Transport: transport(func(r *http.Request) (*http.Response, error) {
+		resp, err := base.RoundTrip(r)
+		if err == nil && measuring.Load() {
+			switch r.Method {
+			case "GET":
+				gets.Add(1)
+				getBytes.Add(resp.ContentLength)
+			case "PUT":
+				if strings.Contains(r.URL.Path, "/chunks/") {
+					chunkPuts.Add(1)
+				} else {
+					refPuts.Add(1)
+				}
+			}
+		}
+		return resp, err
+	})}
+	client, err := NewClient(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := aether.Open("db", &aether.Options{FS: dst.New(1), Clock: &dst.Clock{Time: 42}, FormatVersion: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	_, err = db.Update("main", func(tx aether.WriteTx) error {
+		for i := range 500 {
+			if err := tx.Put(fmt.Appendf(nil, "key%04d", i), bytes.Repeat([]byte{byte(i)}, 4096)); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Push(ctx, client, "main", aether.SyncOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	tip, err := db.Update("main", func(tx aether.WriteTx) error {
+		return tx.Put([]byte("key0250"), bytes.Repeat([]byte("change"), 683))
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mode == "cold" {
+		client, err = NewClient(config)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	measuring.Store(true)
+	res, err := db.Push(ctx, client, "main", aether.SyncOptions{})
+	if err != nil || res.Remote.Commit == nil || *res.Remote.Commit != tip {
+		t.Fatal("one-key push", res, err)
+	}
+	t.Logf("GET %d, GET body %d B, chunk PUT %d, ref PUT %d", gets.Load(), getBytes.Load(), chunkPuts.Load(), refPuts.Load())
 }

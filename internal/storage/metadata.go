@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"iter"
+	"maps"
 	"slices"
 	"strings"
 
@@ -271,26 +272,35 @@ func (e *MetaEdit) Resolve(h Hash) {
 	e.reverse.walk(string(h[:]), "", func(k, v string) bool { e.Delete(k[32:]); return true })
 }
 func (e *MetaEdit) Changed() bool { return len(e.changes) > 0 }
-func (e *MetaEdit) Apply(s *Stage) error {
-	if e.missing == 0 {
-		e.Delete("\x01")
+
+type metadataWriter struct{ *Stage }
+
+func (w metadataWriter) Put(raw []byte) (Hash, error) {
+	h, err := w.Stage.Put(raw)
+	if err == nil && w.Meta.missing > 0 {
+		w.Meta.Resolve(h)
 	}
-	if len(e.changes) == 0 {
-		return nil
-	}
-	ms := slices.Collect(func(yield func(prolly.Mutation) bool) {
-		for _, v := range e.changes {
-			if !yield(v) {
-				return
-			}
+	return h, err
+}
+
+func (s *Stage) writeMetadata() error {
+	e := s.Meta
+	s.metaRoot = s.Base.MetaRoot
+	for {
+		if e.missing == 0 {
+			e.Delete("\x01")
 		}
-	})
-	slices.SortFunc(ms, func(a, b prolly.Mutation) int { return bytes.Compare(a.Key, b.Key) })
-	root, err := prolly.Apply(s, s.Base.MetaRoot, ms)
-	if err != nil {
-		return err
+		if !e.Changed() {
+			return nil
+		}
+		ms := slices.Collect(maps.Values(e.changes))
+		slices.SortFunc(ms, func(a, b prolly.Mutation) int { return bytes.Compare(a.Key, b.Key) })
+		// A new management node can also be a deferred data node. Apply its deletions to this root.
+		clear(e.changes)
+		root, err := prolly.Apply(metadataWriter{s}, s.metaRoot, ms)
+		if err != nil {
+			return err
+		}
+		s.metaRoot = root
 	}
-	s.MetaRoot = root
-	s.Metadata = &e.Metadata
-	return nil
 }

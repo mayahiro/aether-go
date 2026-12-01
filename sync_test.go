@@ -11,7 +11,6 @@ import (
 
 	"github.com/mayahiro/aether-go/internal/chunk"
 	"github.com/mayahiro/aether-go/internal/dst"
-	"github.com/mayahiro/aether-go/internal/storage"
 )
 
 func TestPartialCacheAndRestore(t *testing.T) {
@@ -229,12 +228,7 @@ func TestHistoryEdgeRestoredOnlyByFullPull(t *testing.T) {
 	tip := mustPut(t, db, "main", "tip", nil)
 	_, err := db.Push(ctx, r, "main", SyncOptions{})
 	requireOK(t, err)
-	g := db.current.Load()
-	stage := &storage.Stage{Base: g.store}
-	edit := storage.EditMeta(g.store.Meta)
-	edit.Set(storage.HistoryKey(tip, 0), string(old[:]))
-	requireOK(t, edit.Apply(stage))
-	requireOK(t, db.persist(g, stage, g.store.Refs, g.names))
+	cutParent(t, db, tip, 0)
 	_, err = db.Compact(ctx, RetentionPolicy{})
 	requireOK(t, err)
 	_, err = db.Merge("main", "side")

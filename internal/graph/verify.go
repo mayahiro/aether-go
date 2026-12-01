@@ -4,6 +4,7 @@ package graph
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 
 	"github.com/mayahiro/aether-go/internal/chunk"
 	"github.com/mayahiro/aether-go/internal/merge"
@@ -303,6 +304,7 @@ func (v verifier) tree(k treeKey, s *record.Schema, level int) (summary, error) 
 }
 
 func Ancestor(r prolly.Reader, ancestor, head Hash) (bool, error) {
+	var boundary error
 	seen := map[Hash]bool{}
 	stack := []Hash{head}
 	for len(stack) > 0 {
@@ -330,6 +332,10 @@ func Ancestor(r prolly.Reader, ancestor, head Hash) (bool, error) {
 			}); ok {
 				var e error
 				parent, e = pr.Parent(h, v, i)
+				if errors.Is(e, chunk.ErrHistoryBoundary) {
+					boundary = e
+					continue
+				}
 				if e != nil {
 					return false, e
 				}
@@ -337,8 +343,8 @@ func Ancestor(r prolly.Reader, ancestor, head Hash) (bool, error) {
 			if parent == ancestor {
 				return true, nil
 			}
-			stack = append(stack, v.Parent(i))
+			stack = append(stack, parent)
 		}
 	}
-	return false, nil
+	return false, boundary
 }

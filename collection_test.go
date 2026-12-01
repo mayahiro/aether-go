@@ -330,25 +330,74 @@ func TestRowMergeResolver(t *testing.T) {
 		t.Fatal(text, e)
 	}
 }
-func TestSchemaMergeChecksAncestorShortcut(t *testing.T) {
-	db := openV2(t, dst.New(4), "db")
+func TestSchemelessMergeAcrossVersions(t *testing.T) {
+	ctx := t.Context()
+	fs := dst.New(4)
+	db := openV2(t, fs, "db")
 	base := mustPut(t, db, "main", "raw", nil)
-	requireOK(t, db.BranchAt("old", base))
-	seedTable(t, db)
-	s := typedSchema()
-	s.Version++
-	s.Tables[0].Fields[0].Deprecated = true
-	_, e := db.Update("main", func(tx WriteTx) error { return tx.SetSchema(s) })
-	requireOK(t, e)
-	_, e = db.Merge("old", "main")
-	wantErr(t, e, ErrIncompatibleSchema)
-	if head, _ := db.Head("old"); head != base {
-		t.Fatal("invalid merge published")
+	for _, branch := range []string{"old", "fork", "ff"} {
+		requireOK(t, db.BranchAt(branch, base))
 	}
-	_, e = db.Merge("old", "main", WithFastForward())
-	requireOK(t, e)
-	_, e = db.Compact(context.Background(), RetentionPolicy{})
-	requireOK(t, e)
+	mustPut(t, db, "fork", "fork", []byte("kept"))
+	s := typedSchema()
+	s.Version = 2
+	_, err := db.Update("old", func(tx WriteTx) error { return tx.SetSchema(s) })
+	wantErr(t, err, ErrIncompatibleSchema)
+	seedTable(t, db)
+	s.Tables[0].Fields[0].Deprecated = true
+	tip, err := db.Update("main", func(tx WriteTx) error { return tx.SetSchema(s) })
+	requireOK(t, err)
+	ff, err := db.Merge("ff", "main", WithFastForward())
+	requireOK(t, err)
+	if ff != tip {
+		t.Fatal("fast-forward", ff)
+	}
+	r := dst.NewRemote()
+	for _, target := range []string{"old", "fork"} {
+		before, err := db.Head(target)
+		requireOK(t, err)
+		h, err := db.Merge(target, "main")
+		requireOK(t, err)
+		p, err := db.current.Load().store.Borrow(h)
+		requireOK(t, err)
+		if p.Parent(0) != before || p.Parent(1) != tip {
+			t.Fatal("merge parents", target)
+		}
+		_, err = db.Push(ctx, r, target, SyncOptions{})
+		requireOK(t, err)
+	}
+	requireOK(t, db.Close())
+	db, err = Open("db", &Options{FS: fs})
+	requireOK(t, err)
+	defer db.Close()
+	receiver := openV2(t, dst.New(5), "received")
+	for _, target := range []string{"old", "fork"} {
+		_, err := receiver.Pull(ctx, r, target, SyncOptions{})
+		requireOK(t, err)
+		for _, d := range []*DB{db, receiver} {
+			requireOK(t, d.View(target, func(v Snapshot) error {
+				schema, e := v.Schema()
+				requireOK(t, e)
+				if schema.Version != 2 || !schema.Tables[0].Fields[0].Deprecated {
+					t.Fatal("wrong schema")
+				}
+				tab, e := v.Table(1)
+				requireOK(t, e)
+				row, ok, e := tab.Get([]byte("k"))
+				if !ok || e != nil {
+					t.Fatal("row", e)
+				}
+				getters(t, row)
+				if target == "fork" {
+					val, ok, e := v.Get([]byte("fork"))
+					if !ok || e != nil || string(val) != "kept" {
+						t.Fatal("lost fork update", e)
+					}
+				}
+				return nil
+			}))
+		}
+	}
 }
 func TestSchemelessMerge(t *testing.T) {
 	db := openV2(t, dst.New(1), "db")
