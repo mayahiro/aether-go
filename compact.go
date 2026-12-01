@@ -10,7 +10,7 @@ import (
 )
 
 var (
-	// ErrRetentionUnsupported indicates a history limit unsupported by format v1.
+	// ErrRetentionUnsupported indicates a count or age limit unsupported by compaction.
 	ErrRetentionUnsupported = errors.New("aether: retention limit unsupported")
 	// ErrCompactUnsupported indicates missing storage replacement capabilities.
 	ErrCompactUnsupported = storage.ErrCompactUnsupported
@@ -24,7 +24,7 @@ var (
 	ErrMultipleHardLinks = storage.ErrMultipleHardLinks
 )
 
-// RetentionPolicy selects the history to preserve. Format v1 keeps every reachable ancestor.
+// RetentionPolicy selects the history to preserve. Compaction keeps every reachable ancestor up to an explicit history boundary.
 type RetentionPolicy struct {
 	// KeepAllHistory explicitly selects the zero-value policy.
 	KeepAllHistory bool
@@ -167,6 +167,25 @@ func (db *DB) Compact(ctx context.Context, policy RetentionPolicy) (CompactStats
 	if err := policy.validate(); err != nil {
 		return CompactStats{}, err
 	}
+	return db.replaceJob(ctx, false)
+}
+
+// UpgradeFormat atomically installs format two and preserves every committed log record.
+func (db *DB) UpgradeFormat(ctx context.Context) error {
+	g, err := db.acquire()
+	if err != nil {
+		return err
+	}
+	v := g.store.Format
+	g.release()
+	if v == 2 {
+		return nil
+	}
+	_, err = db.replaceJob(ctx, true)
+	return err
+}
+
+func (db *DB) replaceJob(ctx context.Context, upgrade bool) (CompactStats, error) {
 	if db.compactFS == nil {
 		return CompactStats{}, ErrCompactUnsupported
 	}
@@ -198,11 +217,20 @@ func (db *DB) Compact(ctx context.Context, policy RetentionPolicy) (CompactStats
 	ctx, cancel := context.WithCancel(ctx)
 	stop := context.AfterFunc(db.life, cancel)
 	defer func() { stop(); cancel() }()
-	return db.compact(ctx)
+	return db.replaceFile(ctx, upgrade)
 }
 
 func (db *DB) compact(ctx context.Context) (stats CompactStats, err error) {
+	return db.replaceFile(ctx, false)
+}
+func (db *DB) replaceFile(ctx context.Context, upgrade bool) (stats CompactStats, err error) {
 	start := time.Now()
+	if upgrade {
+		if err = db.writer.lockContext(ctx); err != nil {
+			return stats, err
+		}
+		defer db.writer.Unlock()
+	}
 	g, err := db.acquire()
 	if err != nil {
 		return stats, err
@@ -213,6 +241,9 @@ func (db *DB) compact(ctx context.Context) (stats CompactStats, err error) {
 	}
 	if g.store.Generation == math.MaxUint64 {
 		return stats, ErrGenerationOverflow
+	}
+	if upgrade && g.store.Format == 2 {
+		return stats, nil
 	}
 	work, err := db.compactFS.BeginCompact(g.owner.file)
 	if err != nil {
@@ -238,14 +269,22 @@ func (db *DB) compact(ctx context.Context) (stats CompactStats, err error) {
 	}()
 	copy := storage.Copier{File: candidate}
 	for {
-		plan, err := storage.Mark(ctx, g.store)
-		if err != nil {
-			return stats, err
+		var next *storage.Store
+		var names map[string]Hash32
+		var live uint64
+		if upgrade {
+			next, names, err = storage.Upgrade(ctx, g.store, candidate)
+		} else {
+			plan, markErr := storage.Mark(ctx, g.store)
+			err = markErr
+			if err != nil {
+				return stats, err
+			}
+			if db.checkpoint != nil {
+				db.checkpoint("compact-mark")
+			}
+			next, names, live, err = copy.Prepare(plan)
 		}
-		if db.checkpoint != nil {
-			db.checkpoint("compact-mark")
-		}
-		next, names, live, err := copy.Prepare(plan)
 		if err != nil {
 			if ctx.Err() != nil {
 				err = ctx.Err()
@@ -256,10 +295,12 @@ func (db *DB) compact(ctx context.Context) (stats CompactStats, err error) {
 			db.checkpoint("compact-verified")
 		}
 		retry, installErr := func() (bool, error) {
-			if err := db.writer.lockContext(ctx); err != nil {
-				return false, err
+			if !upgrade {
+				if err := db.writer.lockContext(ctx); err != nil {
+					return false, err
+				}
+				defer db.writer.Unlock()
 			}
-			defer db.writer.Unlock()
 			if db.checkpoint != nil {
 				db.checkpoint("compact-writer-enter")
 				defer db.checkpoint("compact-writer-leave")

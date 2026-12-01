@@ -2,8 +2,10 @@ package aether
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"github.com/mayahiro/aether-go/internal/record"
 	"iter"
 	"math"
 
@@ -97,6 +99,7 @@ func (mode resolutionMode) Resolve(c Conflict) (Resolution, error) {
 type mergeOptions struct {
 	ff       bool
 	resolver ConflictResolver
+	row      RowResolver
 }
 
 // MergeOption configures a single Merge.
@@ -107,6 +110,19 @@ func WithFastForward() MergeOption { return func(o *mergeOptions) { o.ff = true 
 
 // WithResolver chooses a conflict policy. Nil selects ResolveAbort.
 func WithResolver(r ConflictResolver) MergeOption { return func(o *mergeOptions) { o.resolver = r } }
+
+// RowConflict describes one conflicting primary key and its three schema versions.
+type RowConflict struct {
+	Conflict
+	TableID                              uint32
+	BaseSchema, OursSchema, TheirsSchema *Schema
+}
+
+// RowResolver resolves a conflicting row using complete encoded record bytes.
+type RowResolver func(RowConflict) (Resolution, error)
+
+// WithRowResolver selects a separate resolver for table rows.
+func WithRowResolver(r RowResolver) MergeOption { return func(o *mergeOptions) { o.row = r } }
 
 // Merge incorporates source into target, returning the new target head.
 // The default records ordered target and source parents and aborts on conflicts.
@@ -160,25 +176,106 @@ func (db *DB) Merge(target, source string, opts ...MergeOption) (Hash32, error) 
 		}
 		return b, err
 	}
-	root, err := g.root(b)
+	commit, err := db.mergeCommit(stage, a, b, base, o)
 	if err != nil {
 		return Hash32{}, err
 	}
+	err = db.publish(g, stage, target, commit)
+	if err != nil && !errors.Is(err, ErrCommitUnknown) {
+		return Hash32{}, err
+	}
+	return commit, err
+}
+
+func (db *DB) mergeCommit(stage *storage.Stage, a, b, base Hash32, o mergeOptions) (Hash32, error) {
+	theirs, err := stage.Borrow(b)
+	if err != nil {
+		return Hash32{}, err
+	}
+	root, table, sh := theirs.Root(), theirs.TableRoot(), theirs.SchemaHash()
+	if base == a && sh == (Hash32{}) {
+		return stage.Put(chunk.EncodeCommitRoots(root, table, sh, db.clock.NowUnixNano(), []Hash32{a, b}))
+	}
+	oursCommit, err := stage.Borrow(a)
+	if err != nil {
+		return Hash32{}, err
+	}
+	ancestorCommit := oursCommit
 	if base != a {
-		ours, err := g.root(a)
-		if err != nil {
-			return Hash32{}, err
-		}
-		ancestor, err := g.root(base)
-		if err != nil {
-			return Hash32{}, err
-		}
-		root, err = mergeTrees(stage, ancestor, ours, root, o.resolver)
+		ancestorCommit, err = stage.Borrow(base)
 		if err != nil {
 			return Hash32{}, err
 		}
 	}
-	return db.finishCommit(g, stage, target, root, []Hash32{a, b})
+	hashes := [3]Hash32{ancestorCommit.SchemaHash(), oursCommit.SchemaHash(), sh}
+	var schemas [3]*Schema
+	for i, h := range hashes {
+		schemas[i], err = loadSchema(stage, h)
+		if err != nil {
+			return Hash32{}, err
+		}
+	}
+	if hashes[1] != hashes[2] {
+		evolved := 2
+		switch hashes[0] {
+		case hashes[1]:
+		case hashes[2]:
+			sh = hashes[1]
+			evolved = 1
+		default:
+			return Hash32{}, ErrIncompatibleSchema
+		}
+		if err = record.Evolution(schemas[0], schemas[evolved], false); err != nil {
+			return Hash32{}, ErrIncompatibleSchema
+		}
+	}
+	if base == a {
+		return stage.Put(chunk.EncodeCommitRoots(root, table, sh, db.clock.NowUnixNano(), []Hash32{a, b}))
+	}
+	ours, ancestor := oursCommit.Root(), ancestorCommit.Root()
+	if o.resolver == nil {
+		o.resolver = ResolveAbort
+	}
+	root, err = mergeTrees(stage, ancestor, ours, root, o.resolver)
+	if err != nil {
+		return Hash32{}, err
+	}
+	var rr ConflictResolver = ResolveAbort
+	if o.row != nil {
+		rr = ResolveFunc(func(c Conflict) (Resolution, error) {
+			if len(c.Key) < 6 {
+				return Resolution{}, ErrCorrupt
+			}
+			id := binary.BigEndian.Uint32(c.Key[1:])
+			c.Key = c.Key[5:]
+			copySchema := func(s *Schema) *Schema {
+				if s == nil {
+					return nil
+				}
+				v := s.Clone()
+				return &v
+			}
+			res, err := o.row(RowConflict{c, id, copySchema(schemas[0]), copySchema(schemas[1]), copySchema(schemas[2])})
+			if err != nil || res.Delete {
+				return res, err
+			}
+			schema := schemas[2]
+			if sh == hashes[1] {
+				schema = schemas[1]
+			}
+			t := schema.Table(id)
+			if t == nil {
+				return Resolution{}, ErrTableNotFound
+			}
+			_, err = record.Parse(t, res.Value)
+			return res, err
+		})
+	}
+	table, err = mergeTrees(stage, ancestorCommit.TableRoot(), oursCommit.TableRoot(), table, rr)
+	if err != nil {
+		return Hash32{}, err
+	}
+	return stage.Put(chunk.EncodeCommitRoots(root, table, sh, db.clock.NowUnixNano(), []Hash32{a, b}))
 }
 
 func incoming(e DiffEntry) prolly.Mutation {
@@ -186,12 +283,12 @@ func incoming(e DiffEntry) prolly.Mutation {
 }
 
 func mergeTrees(s *storage.Stage, base, ours, theirs Hash32, resolver ConflictResolver) (Hash32, error) {
-	next, stop := iter.Pull2(prolly.Diff(s.Base, base, ours))
+	next, stop := iter.Pull2(prolly.Diff(s, base, ours))
 	defer stop()
 	left, err, ok := next()
 	var changes []prolly.Mutation
 	var conflicts []Conflict
-	for right, rerr := range prolly.Diff(s.Base, base, theirs) {
+	for right, rerr := range prolly.Diff(s, base, theirs) {
 		if rerr != nil {
 			return Hash32{}, rerr
 		}
@@ -218,7 +315,7 @@ func mergeTrees(s *storage.Stage, base, ours, theirs Hash32, resolver ConflictRe
 			values := [3][]byte{right.OldVal, left.NewVal, right.NewVal}
 			for i, blob := range [...]bool{right.OldIsBlob, left.NewIsBlob, right.NewIsBlob} {
 				if blob {
-					v, err := s.Base.Borrow(Hash32(values[i]))
+					v, err := s.Borrow(Hash32(values[i]))
 					if err != nil {
 						return Hash32{}, err
 					}

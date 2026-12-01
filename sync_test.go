@@ -1,0 +1,345 @@
+package aether
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"sync"
+	"testing"
+
+	"github.com/mayahiro/aether-go/internal/chunk"
+	"github.com/mayahiro/aether-go/internal/dst"
+	"github.com/mayahiro/aether-go/internal/storage"
+)
+
+func TestPartialCacheAndRestore(t *testing.T) {
+	ctx := context.Background()
+	remote := dst.NewRemote()
+	src := openV2(t, dst.New(1), "src")
+	seedTable(t, src)
+	old, _ := src.Head("main")
+	h, err := src.Update("main", func(tx WriteTx) error {
+		for i := range 1024 {
+			v := bytes.Repeat([]byte{byte(i)}, 2049)
+			if err := tx.Put(numberKey(i), v); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	requireOK(t, err)
+	_, err = src.Push(ctx, remote, "main", SyncOptions{})
+	requireOK(t, err)
+	fs := dst.New(2)
+	db := openV2(t, fs, "db")
+	result, err := db.Pull(ctx, remote, "main", SyncOptions{Mode: SyncPartial})
+	requireOK(t, err)
+	if result.LocalHead != h || len(remote.Gets)*10 >= len(remote.Chunks) {
+		t.Fatal("initial fetch", result, len(remote.Gets), len(remote.Chunks))
+	}
+	t.Logf("initial chunks %d/%d", len(remote.Gets), len(remote.Chunks))
+	snap, err := db.SnapshotAt(h)
+	requireOK(t, err)
+	defer snap.Close()
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			v, ok, e := snap.Get(numberKey(512))
+			if !ok || e != nil || len(v) != 2049 {
+				t.Errorf("shared read %v %v", ok, e)
+			}
+		}()
+	}
+	wg.Wait()
+	for h, n := range remote.Gets {
+		if n != 1 {
+			t.Fatal("duplicate", h, n)
+		}
+	}
+	n := 0
+	err = snap.Scan(numberKey(512), numberKey(514), func(e Entry) bool { n++; return true })
+	requireOK(t, err)
+	if n != 2 {
+		t.Fatal(n)
+	}
+	_, err = db.Update("main", func(tx WriteTx) error { return tx.Put(numberKey(1010), []byte("new")) })
+	var miss *MissingChunksError
+	if !errors.As(err, &miss) || len(miss.Hashes) == 0 {
+		t.Fatal("write without missing path", err)
+	}
+	requireOK(t, db.FlushCache(ctx))
+	_, err = db.Compact(ctx, RetentionPolicy{})
+	requireOK(t, err)
+	p, ok, err := snap.Get(numberKey(512))
+	if !ok || err != nil || p[0] != 0 {
+		t.Fatal(err)
+	}
+	requireOK(t, db.Close())
+	db, err = Open("db", &Options{FS: fs})
+	requireOK(t, err)
+	defer db.Close()
+	before := len(remote.Gets)
+	requireOK(t, db.View("main", func(s Snapshot) error {
+		v, ok, e := s.Get(numberKey(512))
+		if !ok || len(v) != 2049 || e != nil {
+			t.Fatal("offline cache", e)
+		}
+		_, _, e = s.Get(numberKey(1010))
+		wantErr(t, e, ErrRemoteUnavailable)
+		return nil
+	}))
+	if len(remote.Gets) != before {
+		t.Fatal("offline GET")
+	}
+	other := dst.NewRemote()
+	other.Identity[0]++
+	other.Refs = remote.Refs
+	_, err = db.Pull(ctx, other, "main", SyncOptions{Mode: SyncPartial})
+	wantErr(t, err, ErrRemoteMismatch)
+	_, err = db.Pull(ctx, remote, "main", SyncOptions{})
+	requireOK(t, err)
+	if db.current.Load().store.Flags != 0 {
+		t.Fatal("full left boundary")
+	}
+	prior, err := db.SnapshotAt(old)
+	requireOK(t, err)
+	requireOK(t, prior.Close())
+	if _, ok, err = snap.Get(numberKey(1009)); err != nil || !ok {
+		t.Fatal("old snapshot", err)
+	}
+}
+
+func TestPartialPushBetweenRemotes(t *testing.T) {
+	ctx := context.Background()
+	src := openV2(t, dst.New(1), "a")
+	r, dest := dst.NewRemote(), dst.NewRemote()
+	dest.Identity[0] = 2
+	seedTable(t, src)
+	large := bytes.Repeat([]byte{42}, 3000)
+	tip := mustPut(t, src, "main", "blob", large)
+	_, e := src.Push(ctx, r, "main", SyncOptions{})
+	requireOK(t, e)
+	fs := dst.New(2)
+	partial := openV2(t, fs, "b")
+	_, e = partial.Pull(ctx, r, "main", SyncOptions{Mode: SyncPartial})
+	requireOK(t, e)
+	requireOK(t, partial.Close())
+	offline, e := Open("b", &Options{FS: fs})
+	requireOK(t, e)
+	_, e = offline.Push(ctx, dest, "main", SyncOptions{})
+	wantErr(t, e, ErrRemoteUnavailable)
+	_, e = dest.GetRef(ctx, "main")
+	wantErr(t, e, ErrBranchNotFound)
+	requireOK(t, offline.Close())
+	online, e := Open("b", &Options{FS: fs, Remote: r})
+	requireOK(t, e)
+	defer online.Close()
+	_, e = online.Push(ctx, dest, "main", SyncOptions{})
+	requireOK(t, e)
+	target := openV2(t, dst.New(3), "c")
+	res, e := target.Pull(ctx, dest, "main", SyncOptions{})
+	requireOK(t, e)
+	if res.LocalHead != tip {
+		t.Fatal(res)
+	}
+	requireOK(t, target.View("main", func(s Snapshot) error {
+		p, ok, e := s.Get([]byte("blob"))
+		if !ok || !bytes.Equal(p, large) {
+			t.Fatal("blob missing", e)
+		}
+		_, e = s.Table(1)
+		return e
+	}))
+}
+func TestSyncConflictAndUnknown(t *testing.T) {
+	ctx := context.Background()
+	r := dst.NewRemote()
+	a := openV2(t, dst.New(1), "a")
+	fs := dst.New(2)
+	b := openV2(t, fs, "b")
+	old := mustPut(t, a, "main", "k", []byte{0})
+	_, err := a.Push(ctx, r, "main", SyncOptions{})
+	requireOK(t, err)
+	_, err = b.Pull(ctx, r, "main", SyncOptions{})
+	requireOK(t, err)
+	ours := mustPut(t, b, "main", "k", []byte{1})
+	theirs := mustPut(t, a, "main", "k", []byte{2})
+	_, err = a.Push(ctx, r, "main", SyncOptions{})
+	requireOK(t, err)
+	_, err = b.Push(ctx, r, "main", SyncOptions{})
+	var conflict *MergeConflictError
+	if !errors.As(err, &conflict) {
+		t.Fatal(err)
+	}
+	_, err = b.Compact(ctx, RetentionPolicy{})
+	requireOK(t, err)
+	requireOK(t, b.Close())
+	b, err = Open("b", &Options{FS: fs})
+	requireOK(t, err)
+	cs, err := b.Conflicts("main")
+	requireOK(t, err)
+	if len(cs) != 1 || cs[0].LocalHead != ours || cs[0].RemoteHead != theirs {
+		t.Fatal(cs)
+	}
+	merged, err := b.ResolveConflict(ctx, cs[0], WithResolver(ResolveOurs))
+	requireOK(t, err)
+	r.AfterCAS = func() error {
+		r.Before = func(string) error { return ErrRemoteUnavailable }
+		return errors.New("lost response")
+	}
+	_, err = b.Push(ctx, r, "main", SyncOptions{MaxRetries: 1})
+	var unknown *SyncOutcomeUnknownError
+	if !errors.As(err, &unknown) || len(unknown.Version) != 32 {
+		t.Fatal(err)
+	}
+	_, err = b.Compact(ctx, RetentionPolicy{})
+	requireOK(t, err)
+	requireOK(t, b.Close())
+	r.AfterCAS = nil
+	r.Before = nil
+	b, err = Open("b", &Options{FS: fs})
+	requireOK(t, err)
+	defer b.Close()
+	res, err := b.Sync(ctx, r, "main", SyncOptions{})
+	requireOK(t, err)
+	if res.LocalHead != merged || res.Remote.Version != unknown.Version {
+		t.Fatal(res)
+	}
+	cs, err = b.Conflicts("main")
+	if len(cs) != 0 || err != nil {
+		t.Fatal(cs, err)
+	}
+	for _, h := range []Hash32{old, ours, theirs, merged} {
+		s, err := b.SnapshotAt(h)
+		requireOK(t, err)
+		requireOK(t, s.Close())
+	}
+}
+func TestHistoryEdgeRestoredOnlyByFullPull(t *testing.T) {
+	ctx := context.Background()
+	db := openV2(t, dst.New(3), "db")
+	r := dst.NewRemote()
+	old := mustPut(t, db, "main", "a", []byte{1})
+	requireOK(t, db.Branch("side", "main"))
+	side := mustPut(t, db, "side", "side", nil)
+	tip := mustPut(t, db, "main", "tip", nil)
+	_, err := db.Push(ctx, r, "main", SyncOptions{})
+	requireOK(t, err)
+	g := db.current.Load()
+	stage := &storage.Stage{Base: g.store}
+	edit := storage.EditMeta(g.store.Meta)
+	edit.Set(storage.HistoryKey(tip, 0), string(old[:]))
+	requireOK(t, edit.Apply(stage))
+	requireOK(t, db.persist(g, stage, g.store.Refs, g.names))
+	_, err = db.Compact(ctx, RetentionPolicy{})
+	requireOK(t, err)
+	_, err = db.Merge("main", "side")
+	wantErr(t, err, ErrHistoryBoundary)
+	requireOK(t, db.DeleteBranch("side"))
+	_, err = db.Compact(ctx, RetentionPolicy{})
+	requireOK(t, err)
+	if _, e := db.SnapshotAt(old); !errors.Is(e, ErrCommitNotFound) {
+		t.Fatal("cut parent", e)
+	}
+	_, err = db.Pull(ctx, r, "main", SyncOptions{})
+	requireOK(t, err)
+	if db.current.Load().store.Flags != 0 {
+		t.Fatal("cut retained")
+	}
+	s, err := db.SnapshotAt(old)
+	requireOK(t, err)
+	requireOK(t, s.Close())
+	_, err = db.SnapshotAt(side)
+	wantErr(t, err, ErrCommitNotFound)
+}
+func TestPullReobservesLocalHead(t *testing.T) {
+	ctx := context.Background()
+	r := dst.NewRemote()
+	a := openV2(t, dst.New(1), "a")
+	b := openV2(t, dst.New(2), "b")
+	mustPut(t, a, "main", "base", nil)
+	_, e := a.Push(ctx, r, "main", SyncOptions{})
+	requireOK(t, e)
+	_, e = b.Pull(ctx, r, "main", SyncOptions{})
+	requireOK(t, e)
+	remote := mustPut(t, a, "main", "remote", nil)
+	_, e = a.Push(ctx, r, "main", SyncOptions{})
+	requireOK(t, e)
+	started, resume := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	r.Before = func(op string) error {
+		if op == "get" {
+			once.Do(func() { close(started); <-resume })
+		}
+		return nil
+	}
+	done := make(chan error, 1)
+	go func() { _, e := b.Pull(ctx, r, "main", SyncOptions{}); done <- e }()
+	await(t, started)
+	local := mustPut(t, b, "main", "offline", nil)
+	close(resume)
+	requireOK(t, await(t, done))
+	head, _ := b.Head("main")
+	v, e := b.current.Load().store.Borrow(head)
+	requireOK(t, e)
+	if v.Len() != 2 || v.Parent(0) != local || v.Parent(1) != remote {
+		t.Fatal("concurrent local update lost")
+	}
+}
+func TestSyncMatrixAndCorruptRemote(t *testing.T) {
+	ctx := context.Background()
+	r := dst.NewRemote()
+	a := openV2(t, dst.New(1), "a")
+	b := openV2(t, dst.New(2), "b")
+	_, err := a.Sync(ctx, r, "main", SyncOptions{})
+	requireOK(t, err)
+	_, err = b.Pull(ctx, r, "main", SyncOptions{})
+	wantErr(t, err, ErrBranchNotFound)
+	base := mustPut(t, a, "main", "base", nil)
+	name := "a/%/日本"
+	requireOK(t, a.Branch(name, "main"))
+	_, err = a.Push(ctx, r, name, SyncOptions{})
+	requireOK(t, err)
+	_, err = b.Pull(ctx, r, name, SyncOptions{})
+	requireOK(t, err)
+	if names, _ := b.Branches(); !slices.Equal(names, []string{name, "main"}) {
+		t.Fatal(names)
+	}
+	remote := mustPut(t, a, name, "remote", []byte{1})
+	_, err = a.Push(ctx, r, name, SyncOptions{})
+	requireOK(t, err)
+	local := mustPut(t, b, name, "local", []byte{2})
+	res, err := b.Sync(ctx, r, name, SyncOptions{})
+	requireOK(t, err)
+	v, err := b.current.Load().store.Borrow(res.LocalHead)
+	if err != nil || v.Len() != 2 || v.Parent(0) != local || v.Parent(1) != remote {
+		t.Fatal("merge parents", err)
+	}
+	_, err = a.Pull(ctx, r, name, SyncOptions{})
+	requireOK(t, err)
+	head, _ := a.Head(name)
+	if head != res.LocalHead {
+		t.Fatal(head)
+	}
+	// A valid digest can still name a tree where a commit is required.
+	invalid := v.Root()
+	r.Refs[name] = RefState{Commit: &invalid, Version: fmt.Sprintf("%032x", 7), ETag: "\"r\""}
+	_, err = a.Pull(ctx, r, name, SyncOptions{})
+	wantErr(t, err, ErrCorruptChunk)
+	other := openV2(t, dst.New(3), "c")
+	independent := mustPut(t, other, "main", "independent", nil)
+	r.Refs["main"] = RefState{Commit: &base, Version: fmt.Sprintf("%032x", 8), ETag: "\"z\""}
+	_, err = other.Push(ctx, r, "main", SyncOptions{})
+	wantErr(t, err, ErrNoCommonAncestor)
+	cs, _ := other.Conflicts("main")
+	if len(cs) != 1 || cs[0].LocalHead != independent {
+		t.Fatal(cs)
+	}
+	if v.Kind() != chunk.Commit {
+		t.Fatal("kind")
+	}
+}

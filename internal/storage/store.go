@@ -2,6 +2,7 @@ package storage
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"math"
 	"sync/atomic"
@@ -32,6 +33,7 @@ func (r *region) release() error {
 
 type Store struct {
 	Super
+	Meta   *Metadata
 	index  *Index
 	region *region
 	// OnBorrow can inject a read error or record addresses in deterministic tests.
@@ -43,6 +45,9 @@ func (s *Store) Retain()        { s.region.refs.Add(1) }
 func (s *Store) Borrow(h Hash) (chunk.View, error) {
 	v, err := s.Lookup(h)
 	if err == ErrChunkNotFound {
+		if s.Meta.Target(h) {
+			return nil, &MissingChunksError{[]Hash{h}}
+		}
 		return nil, chunk.ErrCorrupt
 	}
 	return v, err
@@ -67,6 +72,8 @@ func (s *Store) Lookup(h Hash) (chunk.View, error) {
 
 type Stage struct {
 	Base      *Store
+	Metadata  *Metadata
+	MetaRoot  Hash
 	additions table
 	log       []byte
 }
@@ -77,6 +84,54 @@ func (s *Stage) Has(h Hash) (bool, error) {
 	}
 	_, ok := s.Base.index.get(h)
 	return ok, nil
+}
+
+func (s *Stage) InheritMissing() error {
+	if s.Base.Flags&1 == 0 || s.Metadata != nil {
+		return nil
+	}
+	edit := EditMeta(s.Base.Meta)
+	for _, loc := range s.additions.slots {
+		if loc.hash == (Hash{}) {
+			continue
+		}
+		edit.Resolve(loc.hash)
+		raw, err := s.Borrow(loc.hash)
+		if err != nil {
+			return err
+		}
+		for edge, h := range raw.Edges(loc.hash) {
+			has, _ := s.Has(h)
+			if has {
+				continue
+			}
+			matched := false
+			s.Base.Meta.reverse.walk(string(h[:]), "", func(k, _ string) bool {
+				old := k[32:]
+				if old[33] != edge.Role {
+					return true
+				}
+				owner, err := s.Base.Borrow(Hash([]byte(old[1:33])))
+				if err != nil {
+					return true
+				}
+				if edge.Role == chunk.ChildRole {
+					slot := int(binary.LittleEndian.Uint16([]byte(old[34:])))
+					before, after := owner.Item(slot), raw.Item(int(edge.Slot))
+					if owner.Level() != raw.Level() || before.Count != after.Count || !bytes.Equal(before.Key, after.Key) {
+						return true
+					}
+				}
+				matched = true
+				return false
+			})
+			if !matched {
+				return &MissingChunksError{[]Hash{h}}
+			}
+			edit.Set(EdgeKey(edge), string(h[:]))
+		}
+	}
+	return edit.Apply(s)
 }
 
 func (s *Stage) Get(h Hash) ([]byte, error) {
@@ -101,7 +156,7 @@ func (s *Stage) Borrow(h Hash) (chunk.View, error) {
 }
 
 func (s *Stage) Put(raw []byte) (Hash, error) {
-	if _, err := chunk.Decode(raw); err != nil {
+	if _, err := chunk.DecodeFormat(raw, s.Base.Format); err != nil {
 		return Hash{}, err
 	}
 	h := Hash(blake3.Sum256(raw))
@@ -119,6 +174,21 @@ func (s *Stage) Put(raw []byte) (Hash, error) {
 	return h, nil
 }
 
+var ErrMissingLocalChunks = errors.New("aether: missing local chunks")
+var ErrHistoryBoundary = chunk.ErrHistoryBoundary
+
+type MissingChunksError struct{ Hashes []Hash }
+
+func (e *MissingChunksError) Error() string { return ErrMissingLocalChunks.Error() }
+func (e *MissingChunksError) Unwrap() error { return ErrMissingLocalChunks }
+func (s *Store) Parent(owner Hash, v chunk.View, i int) (Hash, error) {
+	h := v.Parent(i)
+	if s.Meta.Cut(chunk.Edge{Owner: owner, Role: chunk.ParentRole, Slot: uint16(i)}, h) {
+		return Hash{}, ErrHistoryBoundary
+	}
+	return h, nil
+}
+
 var ErrCommitUnknown = errors.New("aether: commit outcome unknown")
 var ErrGenerationOverflow = errors.New("aether: generation overflow")
 
@@ -133,7 +203,15 @@ func (s *Stage) Persist(f File, refs Hash, block *[BlockSize]byte) (*Store, erro
 	}
 	length := int64(tail)
 	old := base.region
-	next := &Store{Super: Super{base.Generation + 1, refs, tail}, index: publishTable(base.index, s.additions)}
+	next := &Store{Super: base.Super, index: publishTable(base.index, s.additions), Meta: base.Meta}
+	next.Generation++
+	next.Refs = refs
+	next.Tail = tail
+	if s.Metadata != nil {
+		next.Meta = s.Metadata
+		next.MetaRoot = s.MetaRoot
+		next.Flags = s.Metadata.Flags()
+	}
 	next.Super.encode(block)
 	if old.live && length > int64(len(old.Bytes())) {
 		length = (length + 65535) &^ 65535

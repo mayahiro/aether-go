@@ -17,6 +17,9 @@ type Super struct {
 	Generation uint64
 	Refs       Hash
 	Tail       uint64
+	Format     uint32
+	Flags      uint64
+	MetaRoot   Hash
 }
 
 func (s Super) offset() int64 { return int64((s.Generation+1)&1) * BlockSize }
@@ -24,26 +27,41 @@ func (s Super) encode(block *[BlockSize]byte) {
 	clear(block[:])
 	copy(block[:], "AETHERDB")
 	le := binary.LittleEndian
-	le.PutUint32(block[8:], 1)
+	le.PutUint32(block[8:], s.Format)
+	if s.Format == 0 {
+		le.PutUint32(block[8:], 1)
+	}
 	le.PutUint64(block[16:], s.Generation)
 	copy(block[24:], s.Refs[:])
 	le.PutUint64(block[56:], s.Tail)
-	hash := blake3.Sum256(block[:72])
-	copy(block[72:], hash[:])
+	end := 72
+	if s.Format == 2 {
+		le.PutUint64(block[64:], s.Flags)
+		copy(block[72:], s.MetaRoot[:])
+		end = 104
+	}
+	hash := blake3.Sum256(block[:end])
+	copy(block[end:], hash[:])
 }
 
 func parseSuper(p []byte, off, size int64) (Super, bool) {
 	le := binary.LittleEndian
-	s := Super{le.Uint64(p[16:]), Hash(p[24:56]), le.Uint64(p[56:])}
-	ok := string(p[:8]) == "AETHERDB" && le.Uint32(p[8:]) == 1 && le.Uint32(p[12:]) == 0 && s.Generation != 0 && s.offset() == off && s.Tail >= DataStart && s.Tail <= uint64(size) && s.Tail%8 == 0 && le.Uint64(p[64:]) == 0 && Hash(p[72:104]) == blake3.Sum256(p[:72]) && bytes.Count(p[104:], []byte{0}) == len(p)-104
+	s := Super{Generation: le.Uint64(p[16:]), Refs: Hash(p[24:56]), Tail: le.Uint64(p[56:]), Format: le.Uint32(p[8:]), Flags: le.Uint64(p[64:])}
+	end := 72
+	if s.Format == 2 {
+		end = 104
+		s.MetaRoot = Hash(p[72:104])
+	}
+	ok := string(p[:8]) == "AETHERDB" && (s.Format == 1 || s.Format == 2) && le.Uint32(p[12:]) == 0 && s.Generation != 0 && s.offset() == off && s.Tail >= DataStart && s.Tail <= uint64(size) && s.Tail%8 == 0 && (s.Flags == 0 || (s.Format == 2 && s.Flags <= 3)) && Hash(p[end:end+32]) == blake3.Sum256(p[:end]) && bytes.Count(p[end+32:], []byte{0}) == len(p)-end-32
 	return s, ok
 }
 
-func Recover(f File) (*Store, map[string]Hash, error) {
-	return recoverFile(context.Background(), f, nil)
+func Recover(f File) (*Store, map[string]Hash, error) { return RecoverFormat(f, 1) }
+func RecoverFormat(f File, format uint32) (*Store, map[string]Hash, error) {
+	return recoverFile(context.Background(), f, nil, format)
 }
 
-func recoverFile(ctx context.Context, f File, expected *Super) (*Store, map[string]Hash, error) {
+func recoverFile(ctx context.Context, f File, expected *Super, format uint32) (*Store, map[string]Hash, error) {
 	recoverTail := expected == nil
 	size, err := f.Size()
 	if err != nil {
@@ -54,11 +72,18 @@ func recoverFile(ctx context.Context, f File, expected *Super) (*Store, map[stri
 		if err = f.Truncate(DataStart); err != nil {
 			return nil, nil, err
 		}
-		s = Super{Generation: 1, Tail: DataStart}
+		s = Super{Generation: 1, Tail: DataStart, Format: format}
 		var p [BlockSize]byte
 		s.encode(&p)
 		if err = WriteAt(f, p[:], 0); err != nil {
 			return nil, nil, err
+		}
+		if format == 2 {
+			s.Generation++
+			s.encode(&p)
+			if err = WriteAt(f, p[:], s.offset()); err != nil {
+				return nil, nil, err
+			}
 		}
 	} else {
 		if size < DataStart {
@@ -69,7 +94,14 @@ func recoverFile(ctx context.Context, f File, expected *Super) (*Store, map[stri
 			return nil, nil, err
 		}
 		for off := 0; off < DataStart; off += BlockSize {
-			v, ok := parseSuper(p[off:off+BlockSize], int64(off), size)
+			block := p[off : off+BlockSize]
+			if string(block[:8]) == "AETHERDB" && binary.LittleEndian.Uint32(block[8:]) > 2 {
+				return nil, nil, chunk.ErrCorrupt
+			}
+			v, ok := parseSuper(block, int64(off), size)
+			if ok && s.Generation != 0 && s.Format != v.Format {
+				return nil, nil, chunk.ErrCorrupt
+			}
 			if expected != nil {
 				want := *expected
 				if want.offset() != int64(off) {
@@ -133,7 +165,7 @@ func (s *Store) recoverIndex(ctx context.Context) (map[string]Hash, error) {
 			return nil, chunk.ErrCorrupt
 		}
 		raw := data[pos:end]
-		if _, err := chunk.Decode(raw); err != nil {
+		if _, err := chunk.DecodeFormat(raw, s.Format); err != nil {
 			return nil, err
 		}
 		for _, b := range data[end:next] {
@@ -151,5 +183,8 @@ func (s *Store) recoverIndex(ctx context.Context) (map[string]Hash, error) {
 		pos = next
 	}
 	s.index = publishTable(nil, index)
+	if s.Format == 2 {
+		return verifyV2(s)
+	}
 	return verify(s)
 }

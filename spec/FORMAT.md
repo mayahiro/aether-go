@@ -85,6 +85,30 @@ A crash before the alternate superblock write preserves the prior generation. Fr
 
 A compacted file contains the full history reachable from all public branch heads, including both parents of each merge. A file compacted at generation `G` has valid superblocks for `G` and `G+1`, both pointing at the same refs and tail. Synchronize the replacement before installing it, then persist the namespace change before reporting success. Readers already holding the previous file retain their views across replacement.
 
+## File format two
+
+A database upgrades by copying the entire selected committed log to an owned replacement. Both slots of the replacement describe the same log at consecutive generations. Existing v1 commit addresses, branch names, keys and timestamps retain their meaning. A schema-free commit always has chunk version one.
+
+The superblock has file version 2 at offset 8. The 64-bit flags at 64 contain bit 0 for deferred remote edges and bit 1 for cut parent edges. The 32-byte local metadata root starts at 72. Bytes 104 through 135 contain BLAKE3 of the first 104 bytes. The remaining bytes are zero. Unknown flag bits are invalid.
+
+Version-two chunks use the same 16-byte header and unpadded addressing as version one. A commit (kind 3) contains the raw root at 16, a nonzero schema address at 48, signed timestamp at 80, table root at 88 and zero to two ordered parents starting at 120. Zero tree roots denote empty trees. The independent table tree uses keys consisting of byte 1, a big-endian nonzero uint32 table ID and 1 through 2043 primary-key bytes. The upper bound of the last table is the single byte 2.
+
+A schema (kind 5) starts with its uint32 application version, uint16 table count and two zero bytes. The count matches the chunk entry count. Each table stores uint32 ID, uint16 name length, uint16 positive field count, name bytes and fields. Each field stores uint16 zero-based consecutive ID, uint8 type, uint8 flags, uint16 name length and name bytes. Table IDs increase strictly. Names are unique nonempty UTF-8 byte strings within their namespace. Scalar types 1 through 8 are bool, int64, uint64, float64, timestamp in nanoseconds, bytes, UTF-8 string and 32-byte application hash. Flag bits 0 and 1 mean nullable and deprecated. All schema and row integers use little-endian order. Schema version starts at one. A direct evolution increments it, preserves existing identities and can add tables, append nullable fields or deprecate fields.
+
+A row begins with uint16 version 1, uint16 field count and four zero bytes. Its NULL bitmap (least significant bit first) occupies the next multiple of eight bytes. Unused bits and padding bytes are zero. Each field has an eight-byte slot. NULL slots are zero. Booleans encode 0 or 1. Signed zero encodes as zero and every floating-point NaN encodes as `7ff8000000000000` in numeric hexadecimal notation. Variable-size values and application hashes use uint32 offset from the row start and uint32 length. Nonempty payloads follow the slots contiguously in field order. Empty strings and bytes have a zero slot. The NULL bit distinguishes an empty value from NULL. Rows can omit nullable fields added in later schema versions.
+
+The local metadata tree uses the following binary keys and values. A branch is its uint16 byte length followed by UTF-8 bytes. A remote ID is a nonzero 32-byte identifier. Hash fields contain the original 32 bytes.
+
+| Tag | Remaining key | Value |
+| --- | --- | --- |
+| 01 | Empty | Source remote ID for deferred edges |
+| 02 | Owner hash, uint8 role, uint16 slot | Deferred target hash |
+| 03 | Child commit, uint16 parent slot | Cut parent hash |
+| 04 | Remote ID, branch, local tip, remote tip | Empty |
+| 05 | Remote ID, branch | Candidate hash, 16-byte operation ID, uint16 ETag length, quoted ETag bytes |
+
+Roles 1 through 6 designate raw root, table root, schema, parent, internal child and leaf blob. Singular roles use slot zero. Metadata, reference trees, conflict heads and pending candidates are local recovery roots. A boundary permits only its named edge. Cache publication commits received bytes, the updated edges and flags together. Full fetch restores cut edges in the fetched history.
+
 ## Conformance fixtures
 
 The unkeyed hash tests cover all input lengths in the [official BLAKE3 1.8.2 vectors](https://github.com/BLAKE3-team/BLAKE3/blob/1.8.2/test_vectors/test_vectors.json).
@@ -93,4 +117,4 @@ The four tree fixtures in [vectors](vectors) contain sorted input entries, an ex
 
 The diff fixture pins ordered changes with separate blob flags and nullable hex values. An empty hex string is a present empty value. The merge fixture pins a criss-cross graph, signed timestamps, ordered parents, the selected maximal common ancestor, conflict order, and outcomes for abort, ours and theirs.
 
-Run `go test -run '^(TestGoldenVectors|TestHistoryVectors)$' .` to check all six fixtures. Explicit regeneration uses `go test -run '^(TestGenerateVectors|TestGenerateHistoryVectors)$' -write-vectors .`.
+The record, schema, CAS protocol and format-two fixtures pin canonical bytes, migration, recovery and signed requests. Run `go test ./...` to check all ten fixtures. Explicit regeneration uses `go test -run '^(TestGenerateVectors|TestGenerateHistoryVectors)$' -write-vectors .`.

@@ -69,6 +69,9 @@ type CopyPlan struct {
 	marks
 	order, refNodes, heads []Hash
 	source                 *Store
+	metaStage              *Stage
+	metaRoot               Hash
+	flags                  uint64
 	ctx                    context.Context
 }
 
@@ -111,6 +114,9 @@ func (p *CopyPlan) tree(h Hash, refs bool) error {
 	switch v.Kind() {
 	case chunk.Internal:
 		for i := range v.Len() {
+			if !refs && p.source.Meta.Skip(chunk.Edge{Owner: h, Role: chunk.ChildRole, Slot: uint16(i)}, v.Item(i).Hash) {
+				continue
+			}
 			if err := p.tree(v.Item(i).Hash, refs); err != nil {
 				return err
 			}
@@ -124,6 +130,9 @@ func (p *CopyPlan) tree(h Hash, refs bool) error {
 				}
 				p.heads = append(p.heads, Hash(val))
 			} else if blob {
+				if p.source.Meta.Skip(chunk.Edge{Owner: h, Role: chunk.BlobRole, Slot: uint16(i)}, Hash(val)) {
+					continue
+				}
 				raw, err := p.visit(Hash(val), false)
 				if err != nil {
 					return err
@@ -147,11 +156,25 @@ func (p *CopyPlan) commit(h Hash, parents []Hash) ([]Hash, error) {
 	if v.Kind() != chunk.Commit {
 		return nil, chunk.ErrCorrupt
 	}
-	if err = p.tree(v.Root(), false); err != nil {
-		return nil, err
+	for _, r := range [...]struct {
+		role byte
+		h    Hash
+	}{{chunk.RawRole, v.Root()}, {chunk.TableRole, v.TableRoot()}} {
+		if !p.source.Meta.Skip(chunk.Edge{Owner: h, Role: r.role}, r.h) {
+			if err = p.tree(r.h, false); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if sh := v.SchemaHash(); sh != (Hash{}) {
+		if _, err = p.visit(sh, false); err != nil {
+			return nil, err
+		}
 	}
 	for i := v.Len() - 1; i >= 0; i-- {
-		parents = append(parents, v.Parent(i))
+		if !p.source.Meta.Skip(chunk.Edge{Owner: h, Role: chunk.ParentRole, Slot: uint16(i)}, v.Parent(i)) {
+			parents = append(parents, v.Parent(i))
+		}
 	}
 	p.parentCapacity = max(p.parentCapacity, cap(parents))
 	return parents, nil
@@ -162,9 +185,12 @@ func Mark(ctx context.Context, s *Store) (*CopyPlan, error) {
 	if s.Generation == math.MaxUint64 {
 		return nil, ErrGenerationOverflow
 	}
-	p := &CopyPlan{ctx: ctx, source: s, marks: newMarks(s.index)}
+	p := &CopyPlan{ctx: ctx, source: s, marks: newMarks(s.index), metaRoot: s.MetaRoot, flags: s.Flags}
 	if err := p.tree(s.Refs, true); err != nil {
 		return nil, err
+	}
+	if s.MetaRoot != (Hash{}) {
+		p.heads = append(p.heads, s.Meta.Heads()...)
 	}
 	var parents []Hash
 	var err error
@@ -181,8 +207,60 @@ func Mark(ctx context.Context, s *Store) (*CopyPlan, error) {
 			return nil, err
 		}
 	}
+	if s.MetaRoot != (Hash{}) {
+		if err := p.markMetadata(); err != nil {
+			return nil, err
+		}
+	}
 	p.order = append(p.order, p.refNodes...)
 	return p, nil
+}
+
+func (p *CopyPlan) markMetadata() error {
+	e := EditMeta(p.source.Meta)
+	for _, kind := range []byte{2, 3} {
+		for key := range e.Entries(string([]byte{kind})) {
+			owner := Hash([]byte(key[1:33]))
+			data, _, mask := p.locate(owner)
+			if mask == 0 || *data&mask == 0 {
+				e.Delete(key)
+			}
+		}
+	}
+	if !e.Changed() {
+		return p.tree(p.metaRoot, false)
+	}
+	stage := &Stage{Base: p.source}
+	if err := e.Apply(stage); err != nil {
+		return err
+	}
+	p.metaStage = stage
+	p.metaRoot = stage.MetaRoot
+	p.flags = e.Flags()
+	seen := map[Hash]bool{}
+	var walk func(Hash) error
+	walk = func(h Hash) error {
+		if h == (Hash{}) || seen[h] {
+			return nil
+		}
+		seen[h] = true
+		v, err := stage.Borrow(h)
+		if err != nil {
+			return err
+		}
+		data, refs, mask := p.locate(h)
+		if mask == 0 || (*data|*refs)&mask == 0 {
+			p.order = append(p.order, h)
+			p.live++
+		}
+		for _, child := range v.Edges(h) {
+			if err = walk(child); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	return walk(p.metaRoot)
 }
 
 // Copier keeps the physical order and index of the last verified candidate.
@@ -194,7 +272,13 @@ type Copier struct {
 }
 
 func (c *Copier) append(p *CopyPlan, h Hash) (slot, error) {
-	v, err := p.source.Borrow(h)
+	var v chunk.View
+	var err error
+	if p.metaStage != nil {
+		v, err = p.metaStage.Borrow(h)
+	} else {
+		v, err = p.source.Borrow(h)
+	}
 	if err != nil {
 		return slot{}, err
 	}
@@ -275,21 +359,28 @@ func (c *Copier) Prepare(p *CopyPlan) (*Store, map[string]Hash, uint64, error) {
 	if err := c.File.Truncate(int64(c.tail)); err != nil {
 		return nil, nil, 0, err
 	}
-	super := Super{Refs: p.source.Refs, Tail: c.tail}
+	super := p.source.Super
+	super.Tail = c.tail
+	super.MetaRoot = p.metaRoot
+	super.Flags = p.flags
+	return finishCandidate(p.ctx, c.File, super, p.live)
+}
+
+func finishCandidate(ctx context.Context, f File, super Super, live uint64) (*Store, map[string]Hash, uint64, error) {
 	var block [BlockSize]byte
-	for _, g := range [...]uint64{p.source.Generation, p.source.Generation + 1} {
+	for _, g := range [...]uint64{super.Generation, super.Generation + 1} {
 		super.Generation = g
 		super.encode(&block)
-		if err := WriteAt(c.File, block[:], super.offset()); err != nil {
+		if err := WriteAt(f, block[:], super.offset()); err != nil {
 			return nil, nil, 0, err
 		}
 	}
-	if err := c.File.Sync(); err != nil {
+	if err := f.Sync(); err != nil {
 		return nil, nil, 0, err
 	}
-	next, names, err := recoverFile(p.ctx, c.File, &super)
+	next, names, err := recoverFile(ctx, f, &super, super.Format)
 	if err != nil {
 		return nil, nil, 0, err
 	}
-	return next, names, p.live, nil
+	return next, names, live, nil
 }

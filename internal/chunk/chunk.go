@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"github.com/mayahiro/aether-go/internal/record"
 	"unicode/utf8"
 )
 
@@ -15,6 +16,7 @@ const (
 	Internal
 	Commit
 	Blob
+	Schema
 )
 const (
 	TargetChunkBytes    = 4096
@@ -25,9 +27,10 @@ const (
 )
 
 var (
-	ErrCorrupt       = errors.New("aether: corrupt database")
-	ErrKeyTooLarge   = errors.New("aether: key too large")
-	ErrValueTooLarge = errors.New("aether: value too large")
+	ErrHistoryBoundary = errors.New("aether: history boundary")
+	ErrCorrupt         = errors.New("aether: corrupt database")
+	ErrKeyTooLarge     = errors.New("aether: key too large")
+	ErrValueTooLarge   = errors.New("aether: value too large")
 )
 var le = binary.LittleEndian
 
@@ -116,10 +119,23 @@ func (v View) LowerBound(key []byte) int {
 	return lo
 }
 
-func (v View) Root() Hash32        { return Hash32(v[16:48]) }
-func (v View) TimestampNS() int64  { return int64(le.Uint64(v[80:])) }
-func (v View) Parent(i int) Hash32 { return Hash32(v[88+32*i : 120+32*i]) }
-func (v View) Payload() []byte     { return v[16:len(v):len(v)] }
+func (v View) Root() Hash32       { return Hash32(v[16:48]) }
+func (v View) TimestampNS() int64 { return int64(le.Uint64(v[80:])) }
+func (v View) Parent(i int) Hash32 {
+	start := 88 + 32*i
+	if v[2] == 2 {
+		start += 32
+	}
+	return Hash32(v[start : start+32])
+}
+func (v View) SchemaHash() Hash32 { return Hash32(v[48:80]) }
+func (v View) TableRoot() Hash32 {
+	if v[2] == 1 {
+		return Hash32{}
+	}
+	return Hash32(v[88:120])
+}
+func (v View) Payload() []byte { return v[16:len(v):len(v)] }
 
 func header(kind, level byte, n, size int) View {
 	v := make(View, size)
@@ -181,8 +197,34 @@ func EncodeCommit(root Hash32, timestamp int64, parents []Hash32) View {
 	return v
 }
 
-func Decode(raw []byte) (View, error) {
-	if len(raw) < 16 || le.Uint16(raw) != 0xae7b || raw[2] != 1 || raw[5] != 0 || le.Uint32(raw[12:]) != 0 || uint64(le.Uint32(raw[8:])) != uint64(len(raw)-16) {
+func EncodeCommitRoots(raw, table, schema Hash32, timestamp int64, parents []Hash32) View {
+	if schema == (Hash32{}) {
+		return EncodeCommit(raw, timestamp, parents)
+	}
+	v := header(Commit, 0, len(parents), 120+32*len(parents))
+	v[2] = 2
+	copy(v[16:], raw[:])
+	copy(v[48:], schema[:])
+	le.PutUint64(v[80:], uint64(timestamp))
+	copy(v[88:], table[:])
+	for i, h := range parents {
+		copy(v[120+i*32:], h[:])
+	}
+	return v
+}
+func EncodeSchema(s record.Schema) (View, error) {
+	body, err := record.Encode(s)
+	if err != nil {
+		return nil, err
+	}
+	v := header(Schema, 0, len(s.Tables), 16+len(body))
+	v[2] = 2
+	copy(v[16:], body)
+	return v, nil
+}
+func Decode(raw []byte) (View, error) { return DecodeFormat(raw, 1) }
+func DecodeFormat(raw []byte, format uint32) (View, error) {
+	if len(raw) < 16 || le.Uint16(raw) != 0xae7b || (raw[2] != 1 && !(format == 2 && raw[2] == 2 && (raw[3] == Commit || raw[3] == Schema))) || raw[5] != 0 || le.Uint32(raw[12:]) != 0 || uint64(le.Uint32(raw[8:])) != uint64(len(raw)-16) {
 		return nil, ErrCorrupt
 	}
 	v := View(raw[:len(raw):len(raw)])
@@ -240,13 +282,24 @@ func Decode(raw []byte) (View, error) {
 			return nil, ErrCorrupt
 		}
 	case Commit:
-		if v.Level() != 0 || n > 2 || len(v) != 88+32*n || Hash32(v[48:80]) != (Hash32{}) {
+		size := 88
+		if v[2] == 2 {
+			size = 120
+		}
+		if v.Level() != 0 || n > 2 || len(v) != size+32*n || (v.SchemaHash() == (Hash32{})) != (v[2] == 1) {
 			return nil, ErrCorrupt
 		}
 		for i := 0; i < n; i++ {
 			if v.Parent(i) == (Hash32{}) {
 				return nil, ErrCorrupt
 			}
+		}
+	case Schema:
+		if v[2] != 2 || v.Level() != 0 {
+			return nil, ErrCorrupt
+		}
+		if _, err := record.Decode(v.Payload(), n); err != nil {
+			return nil, ErrCorrupt
 		}
 	case Blob:
 		if v.Level() != 0 || n != 0 || len(v) <= 16+MaxInlineValueBytes || len(v) > 16+MaxBlobBytes {

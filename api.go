@@ -7,6 +7,7 @@ import (
 
 	"github.com/mayahiro/aether-go/internal/chunk"
 	"github.com/mayahiro/aether-go/internal/prolly"
+	"github.com/mayahiro/aether-go/internal/protocol"
 	"github.com/mayahiro/aether-go/internal/storage"
 )
 
@@ -38,7 +39,7 @@ var (
 	// ErrNoCommit indicates that the source branch has never been committed.
 	ErrNoCommit = errors.New("aether: branch has no commit")
 	// ErrBranchNotFound indicates an unknown source or target branch for a lookup.
-	ErrBranchNotFound = errors.New("aether: branch not found")
+	ErrBranchNotFound = protocol.ErrBranch
 	// ErrBranchExists indicates that a branch name is already in use.
 	ErrBranchExists = errors.New("aether: branch exists")
 	// ErrCommitUnknown indicates that a failed publication may already be durable.
@@ -82,6 +83,10 @@ type Reader interface {
 // Snapshot borrows immutable bytes until Close. Finish all reads before closing.
 type Snapshot interface {
 	Reader
+	// Schema returns an owned copy of the snapshot schema, or nil before its introduction.
+	Schema() (*Schema, error)
+	// Table opens a typed collection at the pinned commit.
+	Table(tableID uint32) (Collection, error)
 	// CommitHash returns the commit address, or zero for the initial main branch.
 	CommitHash() Hash32
 	// Close releases this snapshot and its borrowed slices. Repeated calls are safe.
@@ -92,6 +97,10 @@ type Snapshot interface {
 // Read results are borrowed until the next mutation or the end of the callback.
 type WriteTx interface {
 	Reader
+	// SetSchema stages a compatible schema for this commit.
+	SetSchema(Schema) error
+	// Table opens a mutable collection in this transaction.
+	Table(tableID uint32) (WriteCollection, error)
 	// BaseCommitHash returns the branch head at the start of the transaction.
 	BaseCommitHash() Hash32
 	// Put copies a key and value into the transaction.
@@ -147,6 +156,10 @@ type Clock interface {
 
 // Options overrides default OS storage and wall-clock timestamps.
 type Options struct {
+	// FormatVersion selects the format for a new database. Zero creates format one.
+	FormatVersion uint32
+	// Remote supplies the fetch source when opening a partial database.
+	Remote Remote
 	// FS supplies the storage backend. Nil selects the OS filesystem.
 	FS FS
 	// Clock supplies commit timestamps. Nil selects the system clock.

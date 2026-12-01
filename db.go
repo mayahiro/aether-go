@@ -41,9 +41,13 @@ func (w *writerLock) lockContext(ctx context.Context) error {
 
 // DB owns a file and serializes writes across all its branches. Use Open to create a DB.
 type DB struct {
-	writer  writerLock
-	clock   Clock
-	current atomic.Pointer[generation]
+	remote    Remote
+	fetch     fetchCache
+	syncMu    sync.Mutex
+	syncLocks map[string]*syncLock
+	writer    writerLock
+	clock     Clock
+	current   atomic.Pointer[generation]
 	*physicalFile
 	compactFS    CompactFS
 	auto         AutoCompactOptions
@@ -65,10 +69,11 @@ type DB struct {
 }
 
 type generation struct {
-	owner *physicalFile
-	store *storage.Store
-	names map[string]Hash32
-	refs  atomic.Int64
+	owner  *physicalFile
+	origin Remote
+	store  *storage.Store
+	names  map[string]Hash32
+	refs   atomic.Int64
 }
 
 type physicalFile struct {
@@ -78,6 +83,12 @@ type physicalFile struct {
 
 func (db *DB) generation(s *storage.Store, names map[string]Hash32) *generation {
 	g := &generation{owner: db.physicalFile, store: s, names: names}
+	if s.Flags&1 != 0 {
+		r := db.source()
+		if r != nil && r.ID() == s.Meta.Remote {
+			g.origin = r
+		}
+	}
 	g.refs.Store(1)
 	g.owner.generations.Add(1)
 	return g
@@ -106,6 +117,13 @@ func Open(path string, opts *Options) (*DB, error) {
 			clock = opts.Clock
 		}
 	}
+	format := uint32(1)
+	if opts != nil && opts.FormatVersion != 0 {
+		format = opts.FormatVersion
+	}
+	if format != 1 && format != 2 {
+		return nil, ErrCorrupt
+	}
 	var auto AutoCompactOptions
 	compactFS, _ := fs.(CompactFS)
 	if opts != nil && opts.AutoCompact.Enabled {
@@ -131,7 +149,7 @@ func Open(path string, opts *Options) (*DB, error) {
 			}
 		}
 	}
-	s, names, err := storage.Recover(f)
+	s, names, err := storage.RecoverFormat(f, format)
 	if err != nil {
 		f.Close()
 		return nil, err
@@ -147,6 +165,21 @@ func Open(path string, opts *Options) (*DB, error) {
 				}
 			}
 		}
+	}
+	if opts != nil && opts.Remote != nil {
+		if s.Format != 2 {
+			stop()
+			s.Release()
+			f.Close()
+			return nil, ErrUpgradeRequired
+		}
+		if opts.Remote.ID() == (Hash32{}) || (s.Meta.Remote != (Hash32{}) && s.Meta.Remote != opts.Remote.ID()) {
+			stop()
+			s.Release()
+			f.Close()
+			return nil, ErrRemoteMismatch
+		}
+		db.remote = opts.Remote
 	}
 	db.current.Store(db.generation(s, names))
 	return db, nil
@@ -167,8 +200,11 @@ func (db *DB) Close() error {
 		}
 		db.writer.Lock()
 		defer db.writer.Unlock()
+		if g := db.current.Load(); g != nil && !db.recovery.Load() && g.store.Format == 2 {
+			db.closeErr = db.flushLocked(context.Background(), g)
+		}
 		if db.uncertain != nil {
-			db.closeErr = db.uncertain.Close()
+			db.closeErr = errors.Join(db.closeErr, db.uncertain.Close())
 		}
 		if g := db.current.Swap(nil); g != nil {
 			db.closeErr = errors.Join(db.closeErr, g.release())
@@ -260,37 +296,50 @@ func (db *DB) Branches() ([]string, error) {
 
 // SnapshotAt pins a previously committed version. The caller must close the snapshot.
 func (db *DB) SnapshotAt(commit Hash32) (Snapshot, error) {
+	return db.SnapshotAtContext(context.Background(), commit)
+}
+
+// SnapshotAtContext pins a commit and uses ctx for subsequent lazy reads.
+func (db *DB) SnapshotAtContext(ctx context.Context, commit Hash32) (Snapshot, error) {
 	g, err := db.acquire()
 	if err != nil {
 		return nil, err
 	}
-	root, err := g.root(commit)
+	if commit == (Hash32{}) {
+		g.release()
+		return nil, ErrCommitNotFound
+	}
+	s, err := db.snapshot(ctx, g, commit)
 	if err != nil {
 		g.release()
 		return nil, err
 	}
-	return &snapshot{g, commit, root}, nil
+	return s, nil
 }
 
 // View pins the current branch while fn runs and closes its snapshot on return.
 func (db *DB) View(branch string, fn func(Snapshot) error) error {
+	return db.ViewContext(context.Background(), branch, fn)
+}
+
+// ViewContext pins a branch and uses ctx for lazy reads during fn.
+func (db *DB) ViewContext(ctx context.Context, branch string, fn func(Snapshot) error) error {
 	g, err := db.acquire()
 	if err != nil {
 		return err
 	}
-	s := snapshot{g: g}
-	defer s.Close()
-	s.head, err = g.head(branch)
+	defer g.release()
+	head, err := g.head(branch)
 	if err != nil {
 		return err
 	}
-	if s.head != (Hash32{}) {
-		s.root, err = g.root(s.head)
-		if err != nil {
-			return err
-		}
+	s, err := db.snapshot(ctx, g, head)
+	if err != nil {
+		return err
 	}
-	return fn(&s)
+	g.refs.Add(1)
+	defer s.Close()
+	return fn(s)
 }
 
 // Update runs fn under the file's writer lock. An error or panic in fn discards its writes.
@@ -319,6 +368,9 @@ func (db *DB) Update(branch string, fn func(WriteTx) error) (Hash32, error) {
 		parents = []Hash32{head}
 	}
 	tx := &transaction{base: g.store, head: head, root: root, changes: make(map[string]prolly.Mutation)}
+	if err = tx.initTables(); err != nil {
+		return Hash32{}, err
+	}
 	err = func() error { defer func() { tx.closed = true }(); return fn(tx) }()
 	if err != nil {
 		return Hash32{}, err
@@ -328,11 +380,15 @@ func (db *DB) Update(branch string, fn func(WriteTx) error) (Hash32, error) {
 	if err != nil {
 		return Hash32{}, err
 	}
-	return db.finishCommit(g, stage, branch, root, parents)
+	sh, tr, err := tx.stageTables(stage)
+	if err != nil {
+		return Hash32{}, err
+	}
+	return db.finishCommit(g, stage, branch, root, tr, sh, parents)
 }
 
-func (db *DB) finishCommit(g *generation, stage *storage.Stage, branch string, root Hash32, parents []Hash32) (Hash32, error) {
-	commit, err := stage.Put(chunk.EncodeCommit(root, db.clock.NowUnixNano(), parents))
+func (db *DB) finishCommit(g *generation, stage *storage.Stage, branch string, root, table, schema Hash32, parents []Hash32) (Hash32, error) {
+	commit, err := stage.Put(chunk.EncodeCommitRoots(root, table, schema, db.clock.NowUnixNano(), parents))
 	if err != nil {
 		return Hash32{}, err
 	}
@@ -391,10 +447,26 @@ func (db *DB) publish(g *generation, stage *storage.Stage, name string, h Hash32
 		return err
 	}
 	names := maps.Clone(g.names)
+	if len(names) == 0 && h != (Hash32{}) && name != "main" {
+		refs, err = prolly.Apply(stage, refs, []prolly.Mutation{{Key: []byte("main"), Val: h[:]}})
+		if err != nil {
+			return err
+		}
+		names["main"] = h
+	}
 	if h == (Hash32{}) {
 		delete(names, name)
 	} else {
 		names[name] = h
+	}
+	return db.persist(g, stage, refs, names)
+}
+func (db *DB) persist(g *generation, stage *storage.Stage, refs Hash32, names map[string]Hash32) error {
+	if g.store.Generation == math.MaxUint64 {
+		return ErrGenerationOverflow
+	}
+	if err := stage.InheritMissing(); err != nil {
+		return err
 	}
 	s, err := stage.Persist(db.file, refs, &db.block)
 	if err != nil {

@@ -1,0 +1,29 @@
+{
+  "branch": "a/b",
+  "name": "YS9i",
+  "hash": "1111111111111111111111111111111111111111111111111111111111111111",
+  "version": "01010101010101010101010101010101",
+  "etag": "\"1\"",
+  "missing_request": "{\"hashes\":[\"1111111111111111111111111111111111111111111111111111111111111111\"]}",
+  "missing_response": "{\"missing\":[\"1111111111111111111111111111111111111111111111111111111111111111\"]}",
+  "ref": "{\"commit\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"version\":\"01010101010101010101010101010101\"}",
+  "create": "{\"expected_etag\":\"\",\"next_commit\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"version\":\"01010101010101010101010101010101\"}",
+  "conflict": "{\"current\":{\"commit\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"version\":\"01010101010101010101010101010101\"}}",
+  "absent_conflict": "{\"current\":null}",
+  "lost_response": "replay the same candidate, expected ETag and version",
+  "aws": {
+    "url": "https://examplebucket.s3.amazonaws.com/test.txt",
+    "date": "20130524T000000Z",
+    "region": "us-east-1",
+    "range": "bytes=0-9",
+    "access_key": "AKIAIOSFODNN7EXAMPLE",
+    "example_secret": "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+    "canonical": "GET\n/test.txt\n\nhost:examplebucket.s3.amazonaws.com\nrange:bytes=0-9\nx-amz-content-sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\nx-amz-date:20130524T000000Z\n\nhost;range;x-amz-content-sha256;x-amz-date\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "string_to_sign": "AWS4-HMAC-SHA256\n20130524T000000Z\n20130524/us-east-1/s3/aws4_request\n7344ae5b7ee6c3e7e6b0fe0640412a37625d1fbfff95c48bbb2dc43964946972",
+    "authorization": "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request,SignedHeaders=host;range;x-amz-content-sha256;x-amz-date,Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"
+  },
+  "replay_request": "{\"expected_etag\":\"\",\"next_commit\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"version\":\"01010101010101010101010101010101\"}",
+  "replay_ref": "{\"commit\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"version\":\"01010101010101010101010101010101\"}",
+  "tombstone": "{\"commit\":null,\"version\":\"02020202020202020202020202020202\"}",
+  "recreate": "{\"expected_etag\":\"\\\"2\\\"\",\"next_commit\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"version\":\"03030303030303030303030303030303\"}"
+}

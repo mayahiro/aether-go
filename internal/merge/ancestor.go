@@ -19,6 +19,7 @@ func Base(r prolly.Reader, a, b chunk.Hash32) (chunk.Hash32, error) {
 		dominated bool
 	}
 	nodes := make(map[chunk.Hash32]*visit)
+	var boundary error
 	for i, head := range [...]chunk.Hash32{a, b} {
 		side := uint8(1 << i)
 		stack := []chunk.Hash32{head}
@@ -43,7 +44,21 @@ func Base(r prolly.Reader, a, b chunk.Hash32) (chunk.Hash32, error) {
 			}
 			n.sides |= side
 			for j := range n.raw.Len() {
-				stack = append(stack, n.raw.Parent(j))
+				parent := n.raw.Parent(j)
+				if pr, ok := r.(interface {
+					Parent(chunk.Hash32, chunk.View, int) (chunk.Hash32, error)
+				}); ok {
+					var err error
+					parent, err = pr.Parent(h, n.raw, j)
+					if errors.Is(err, chunk.ErrHistoryBoundary) {
+						boundary = err
+						continue
+					}
+					if err != nil {
+						return chunk.Hash32{}, err
+					}
+				}
+				stack = append(stack, parent)
 			}
 		}
 	}
@@ -51,6 +66,9 @@ func Base(r prolly.Reader, a, b chunk.Hash32) (chunk.Hash32, error) {
 		if nodes[h].sides == 3 {
 			return h, nil
 		}
+	}
+	if boundary != nil {
+		return chunk.Hash32{}, boundary
 	}
 	for _, n := range nodes {
 		if n.sides == 3 {

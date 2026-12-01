@@ -10,6 +10,9 @@ import (
 
 type snapshot struct {
 	g          *generation
+	reader     prolly.Reader
+	tableRoot  Hash32
+	schema     *Schema
 	head, root Hash32
 }
 
@@ -26,29 +29,37 @@ func (s *snapshot) Get(k []byte) ([]byte, bool, error) {
 	if s.g == nil {
 		return nil, false, ErrClosed
 	}
-	return prolly.Get(s.g.store, s.root, k)
+	return prolly.Get(s.reader, s.root, k)
 }
 
 func (s *snapshot) Count() (uint64, error) {
 	if s.g == nil {
 		return 0, ErrClosed
 	}
-	return prolly.Count(s.g.store, s.root)
+	if lazy, ok := s.reader.(*lazy); ok {
+		return lazy.count(s.root)
+	}
+	return prolly.Count(s.reader, s.root)
 }
 
 func (s *snapshot) Scan(start, end []byte, yield func(Entry) bool) error {
 	if s.g == nil {
 		return ErrClosed
 	}
-	return prolly.Scan(s.g.store, s.root, start, end, func(k, v []byte) bool { return yield(Entry{k, v}) })
+	return prolly.Scan(s.reader, s.root, start, end, func(k, v []byte) bool { return yield(Entry{k, v}) })
 }
 
 type transaction struct {
-	base       *storage.Store
-	head, root Hash32
-	changes    map[string]prolly.Mutation
-	scanning   int
-	closed     bool
+	base                  *storage.Store
+	schema                *Schema
+	schemaHash, tableRoot Hash32
+	schemaRaw             []byte
+	rows                  *transaction
+	baseSchema            *Schema
+	head, root            Hash32
+	changes               map[string]prolly.Mutation
+	scanning              int
+	closed                bool
 }
 
 func (t *transaction) BaseCommitHash() Hash32 { return t.head }

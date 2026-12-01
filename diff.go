@@ -1,6 +1,8 @@
 package aether
 
 import (
+	"context"
+	"github.com/mayahiro/aether-go/internal/chunk"
 	"github.com/mayahiro/aether-go/internal/prolly"
 	"iter"
 )
@@ -25,12 +27,10 @@ type DiffEntry = prolly.DiffEntry
 // Each iteration pins one generation and reports at most one terminal error.
 func (db *DB) DiffCommits(from, to Hash32) iter.Seq2[DiffEntry, error] {
 	return db.diff(func(g *generation) (Hash32, Hash32, error) {
-		a, err := g.root(from)
-		if err != nil {
-			return a, Hash32{}, err
+		if from == (Hash32{}) || to == (Hash32{}) {
+			return Hash32{}, Hash32{}, ErrCommitNotFound
 		}
-		b, err := g.root(to)
-		return a, b, err
+		return from, to, nil
 	})
 }
 
@@ -38,18 +38,11 @@ func (db *DB) DiffCommits(from, to Hash32) iter.Seq2[DiffEntry, error] {
 // An uncommitted main denotes the empty tree. Stop iteration to release the reader.
 func (db *DB) DiffBranches(from, to string) iter.Seq2[DiffEntry, error] {
 	return db.diff(func(g *generation) (Hash32, Hash32, error) {
-		root := func(name string) (Hash32, error) {
-			h, err := g.head(name)
-			if err != nil || h == (Hash32{}) {
-				return h, err
-			}
-			return g.root(h)
-		}
-		a, err := root(from)
+		a, err := g.head(from)
 		if err != nil {
 			return a, Hash32{}, err
 		}
-		b, err := root(to)
+		b, err := g.head(to)
 		return a, b, err
 	})
 }
@@ -67,6 +60,42 @@ func (db *DB) diff(roots func(*generation) (Hash32, Hash32, error)) iter.Seq2[Di
 			yield(DiffEntry{}, err)
 			return
 		}
-		prolly.Diff(g.store, a, b)(yield)
+		var reader prolly.Reader = g.store
+		var partial *lazy
+		if g.store.Flags&1 != 0 {
+			partial = db.lazyReader(context.Background(), g, a)
+			partial.other = b
+			reader = partial
+		}
+		root := func(h Hash32) (Hash32, error) {
+			if h == (Hash32{}) {
+				return h, nil
+			}
+			if partial == nil {
+				return g.root(h)
+			}
+			v, err := partial.Borrow(h)
+			if err != nil {
+				if !g.store.Meta.Target(h) {
+					if _, lookup := g.store.Lookup(h); lookup == ErrChunkNotFound {
+						return Hash32{}, ErrCommitNotFound
+					}
+				}
+				return Hash32{}, err
+			}
+			if v.Kind() != chunk.Commit {
+				return Hash32{}, ErrCommitNotFound
+			}
+			return v.Root(), nil
+		}
+		a, err = root(a)
+		if err == nil {
+			b, err = root(b)
+		}
+		if err != nil {
+			yield(DiffEntry{}, err)
+			return
+		}
+		prolly.Diff(reader, a, b)(yield)
 	}
 }
