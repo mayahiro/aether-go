@@ -14,6 +14,7 @@ var ErrMaxTreeDepth = errors.New("aether: maximum tree depth exceeded")
 type Mutation struct {
 	Key, Val []byte
 	Delete   bool
+	Blob     bool
 }
 
 type edit struct {
@@ -79,7 +80,12 @@ func entries(s Store, mutations []Mutation) ([]edit, error) {
 			return nil, chunk.ErrCorrupt
 		}
 		e := chunk.Item{Key: m.Key, Val: m.Val, Count: 1}
-		if !m.Delete && len(m.Val) > chunk.MaxInlineValueBytes {
+		if m.Blob {
+			if m.Delete || len(m.Val) != 32 || Hash(m.Val) == (Hash{}) {
+				return nil, chunk.ErrCorrupt
+			}
+			e.Hash, e.Val = Hash(m.Val), nil
+		} else if !m.Delete && len(m.Val) > chunk.MaxInlineValueBytes {
 			h, err := s.Put(chunk.EncodeBlob(m.Val))
 			if err != nil {
 				return nil, err

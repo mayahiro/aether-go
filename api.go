@@ -127,6 +127,12 @@ var _ ChunkStore = (*storage.Stage)(nil)
 // FS acquires exclusive ownership of files, including aliases of an existing file.
 type FS = storage.FS
 
+// CompactFS extends FS with optional recovery and replacement operations.
+type CompactFS = storage.CompactFS
+
+// CompactWork owns a durable candidate and its namespace operations.
+type CompactWork = storage.CompactWork
+
 // File is the owned random-access storage and durability boundary.
 type File = storage.File
 
@@ -145,4 +151,6 @@ type Options struct {
 	FS FS
 	// Clock supplies commit timestamps. Nil selects the system clock.
 	Clock Clock
+	// AutoCompact configures optional background file replacement.
+	AutoCompact AutoCompactOptions
 }

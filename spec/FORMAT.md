@@ -53,7 +53,7 @@ The target node size is 4096 bytes. The empty tree has zero address, zero record
 
 ## Commits, blobs and branches
 
-A commit has a 32-byte data root at offset 16, a zero 32-byte schema address at 48, a signed 64-bit Unix nanosecond timestamp at 80, and an ordered sequence of nonzero 32-byte parent addresses starting at 88. The body length is exactly `72 + 32 * parent count`. Initial commits have zero parents, regular commits one, and the format supports two-parent merge commits. Phase 1 creates initial and regular commits. An empty update creates a commit.
+A commit has a 32-byte data root at offset 16, a zero 32-byte schema address at 48, a signed 64-bit Unix nanosecond timestamp at 80, and an ordered sequence of nonzero 32-byte parent addresses starting at 88. The body length is exactly `72 + 32 * parent count`. Initial commits have zero parents, regular commits one, and the format supports two-parent merge commits. Merge commits store target then source. Fast-forward moves a branch reference directly. An empty update creates a commit.
 
 A blob holds one raw value of 2049 through 16777216 bytes in its body.
 
@@ -83,8 +83,14 @@ Validate both superblocks independently and select the highest valid generation.
 
 A crash before the alternate superblock write preserves the prior generation. From the start of that write until successful completion of the second synchronization, either complete generation can survive. After the second synchronization the new generation must survive, including before acknowledgement. An ambiguous publication error requires reopening and checking the branch head. Durability requires a filesystem and device that honor successful synchronization.
 
+A compacted file contains the full history reachable from all public branch heads, including both parents of each merge. A file compacted at generation `G` has valid superblocks for `G` and `G+1`, both pointing at the same refs and tail. Synchronize the replacement before installing it, then persist the namespace change before reporting success. Readers already holding the previous file retain their views across replacement.
+
 ## Conformance fixtures
 
 The unkeyed hash tests cover all input lengths in the [official BLAKE3 1.8.2 vectors](https://github.com/BLAKE3-team/BLAKE3/blob/1.8.2/test_vectors/test_vectors.json).
 
-The four JSON files in [vectors](vectors) contain sorted input entries, an expected data root, and all reachable leaf, internal and blob chunks, deduplicated and ordered by raw hash. Hex strings use lowercase. The bytes exclude padding and the fixture version is 1. Run `go test -run '^TestGoldenVectors$' .` to check the pinned fixtures. Explicit regeneration uses `go test -run '^TestGenerateVectors$' -write-vectors .`.
+The four tree fixtures in [vectors](vectors) contain sorted input entries, an expected data root, and all reachable leaf, internal and blob chunks, deduplicated and ordered by raw hash. Hex strings use lowercase. The bytes exclude padding and the fixture version is 1.
+
+The diff fixture pins ordered changes with separate blob flags and nullable hex values. An empty hex string is a present empty value. The merge fixture pins a criss-cross graph, signed timestamps, ordered parents, the selected maximal common ancestor, conflict order, and outcomes for abort, ours and theirs.
+
+Run `go test -run '^(TestGoldenVectors|TestHistoryVectors)$' .` to check all six fixtures. Explicit regeneration uses `go test -run '^(TestGenerateVectors|TestGenerateHistoryVectors)$' -write-vectors .`.

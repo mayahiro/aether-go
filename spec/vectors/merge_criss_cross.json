@@ -1,0 +1,177 @@
+{
+  "spec_version": 1,
+  "commits": [
+    {
+      "hash": "6b2b0bcd3fd82d472e78652cd1334f04cf212f14a7815f19a31a3203eff041ad",
+      "data_root": "12a53c3b8ef70a7fe2223e3986579544ca7cb97de391882cf8d5a3ae147e258c",
+      "timestamp_ns": 20,
+      "parents": [],
+      "entries": [
+        {
+          "key_hex": "61",
+          "val_hex": "00"
+        },
+        {
+          "key_hex": "62",
+          "val_hex": "00"
+        }
+      ]
+    },
+    {
+      "hash": "8c25e486193824ad0f51b8d584bb915172c2b17cb1fba09710c2ad554a363f18",
+      "data_root": "d70bea4efc29368d5c02930178beb1494c5c5eb458c1ebd6bf2758b4fa847a4e",
+      "timestamp_ns": -2,
+      "parents": [
+        "6b2b0bcd3fd82d472e78652cd1334f04cf212f14a7815f19a31a3203eff041ad"
+      ],
+      "entries": [
+        {
+          "key_hex": "61",
+          "val_hex": "00"
+        },
+        {
+          "key_hex": "62",
+          "val_hex": "00"
+        },
+        {
+          "key_hex": "6c",
+          "val_hex": "01"
+        }
+      ]
+    },
+    {
+      "hash": "53b6c24e9392ea3c05b4cc35c64deadab93688dd5c94c4595488ed334db7c61e",
+      "data_root": "4769d7cfb16b89b96862bb783484ce1f2b55bb7c4cefce88567625733edc4d86",
+      "timestamp_ns": -2,
+      "parents": [
+        "6b2b0bcd3fd82d472e78652cd1334f04cf212f14a7815f19a31a3203eff041ad"
+      ],
+      "entries": [
+        {
+          "key_hex": "61",
+          "val_hex": "00"
+        },
+        {
+          "key_hex": "62",
+          "val_hex": "00"
+        },
+        {
+          "key_hex": "72",
+          "val_hex": "02"
+        }
+      ]
+    },
+    {
+      "hash": "d78f02cfd82065e91dfda275f4e47491ca912df9f51bd1cac90d1a04f27c784d",
+      "data_root": "f57aafed8d511f790c8c897c8966f61cc344d73b997a00c39091a777a4527c3a",
+      "timestamp_ns": 2,
+      "parents": [
+        "8c25e486193824ad0f51b8d584bb915172c2b17cb1fba09710c2ad554a363f18",
+        "53b6c24e9392ea3c05b4cc35c64deadab93688dd5c94c4595488ed334db7c61e"
+      ],
+      "entries": [
+        {
+          "key_hex": "61",
+          "val_hex": "00"
+        },
+        {
+          "key_hex": "62",
+          "val_hex": "00"
+        },
+        {
+          "key_hex": "6c",
+          "val_hex": "01"
+        },
+        {
+          "key_hex": "72",
+          "val_hex": "02"
+        }
+      ]
+    },
+    {
+      "hash": "28cd4d78a1679fd19372dc7f7e206e340c1884ebc0ee967f14b0858a56c24561",
+      "data_root": "f57aafed8d511f790c8c897c8966f61cc344d73b997a00c39091a777a4527c3a",
+      "timestamp_ns": 2,
+      "parents": [
+        "53b6c24e9392ea3c05b4cc35c64deadab93688dd5c94c4595488ed334db7c61e",
+        "8c25e486193824ad0f51b8d584bb915172c2b17cb1fba09710c2ad554a363f18"
+      ],
+      "entries": [
+        {
+          "key_hex": "61",
+          "val_hex": "00"
+        },
+        {
+          "key_hex": "62",
+          "val_hex": "00"
+        },
+        {
+          "key_hex": "6c",
+          "val_hex": "01"
+        },
+        {
+          "key_hex": "72",
+          "val_hex": "02"
+        }
+      ]
+    },
+    {
+      "hash": "73c59cf178181b1741cccdaa8e6a8ec8839bfe3b0565574f22c45a923f8955ef",
+      "data_root": "911aa108c80f1c72398b4f690d74c0b79da63b010fba7aa78bd646f8db820b43",
+      "timestamp_ns": 3,
+      "parents": [
+        "d78f02cfd82065e91dfda275f4e47491ca912df9f51bd1cac90d1a04f27c784d"
+      ],
+      "entries": [
+        {
+          "key_hex": "61",
+          "val_hex": "03"
+        },
+        {
+          "key_hex": "6c",
+          "val_hex": "01"
+        },
+        {
+          "key_hex": "72",
+          "val_hex": "02"
+        }
+      ]
+    },
+    {
+      "hash": "81ed1983e798180c00e3acce2dbe197b1cc77f0b9543f1d87e106c32be0dde80",
+      "data_root": "9e53b815455da504c9910d60513c2e94d31795914884228c928f9c440ae3ecc2",
+      "timestamp_ns": 3,
+      "parents": [
+        "28cd4d78a1679fd19372dc7f7e206e340c1884ebc0ee967f14b0858a56c24561"
+      ],
+      "entries": [
+        {
+          "key_hex": "61",
+          "val_hex": "04"
+        },
+        {
+          "key_hex": "62",
+          "val_hex": "05"
+        },
+        {
+          "key_hex": "6c",
+          "val_hex": "01"
+        },
+        {
+          "key_hex": "72",
+          "val_hex": "02"
+        }
+      ]
+    }
+  ],
+  "expected_lca": "53b6c24e9392ea3c05b4cc35c64deadab93688dd5c94c4595488ed334db7c61e",
+  "conflict_keys_hex": [
+    "61",
+    "62"
+  ],
+  "expected_resolver_results": {
+    "abort": "MergeConflictError",
+    "ours": "911aa108c80f1c72398b4f690d74c0b79da63b010fba7aa78bd646f8db820b43",
+    "theirs": "9e53b815455da504c9910d60513c2e94d31795914884228c928f9c440ae3ecc2"
+  }
+}

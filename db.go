@@ -1,6 +1,7 @@
 package aether
 
 import (
+	"context"
 	"errors"
 	"maps"
 	"math"
@@ -18,29 +19,67 @@ type wallClock struct{}
 
 func (wallClock) NowUnixNano() int64 { return time.Now().UnixNano() }
 
+type writerLock struct {
+	once  sync.Once
+	token chan struct{}
+}
+
+func (w *writerLock) ready() chan struct{} {
+	w.once.Do(func() { w.token = make(chan struct{}, 1) })
+	return w.token
+}
+func (w *writerLock) Lock()   { w.ready() <- struct{}{} }
+func (w *writerLock) Unlock() { <-w.token }
+func (w *writerLock) lockContext(ctx context.Context) error {
+	select {
+	case w.ready() <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 // DB owns a file and serializes writes across all its branches. Use Open to create a DB.
 type DB struct {
-	writer     sync.Mutex
-	file       File
-	clock      Clock
-	current    atomic.Pointer[generation]
-	live       atomic.Int64
-	recovery   atomic.Bool
-	block      [storage.BlockSize]byte
-	checkpoint func(string)
+	writer  writerLock
+	clock   Clock
+	current atomic.Pointer[generation]
+	*physicalFile
+	compactFS    CompactFS
+	auto         AutoCompactOptions
+	baseline     uint64
+	lastCompact  int64
+	hasCompacted bool
+	life         context.Context
+	stop         context.CancelFunc
+	closing      atomic.Bool
+	closeOnce    sync.Once
+	closeErr     error
+	jobMu        sync.Mutex
+	job          chan struct{}
+	pending      bool
+	uncertain    File
+	recovery     atomic.Bool
+	block        [storage.BlockSize]byte
+	checkpoint   func(string)
 }
 
 type generation struct {
-	db    *DB
+	owner *physicalFile
 	store *storage.Store
 	names map[string]Hash32
 	refs  atomic.Int64
 }
 
+type physicalFile struct {
+	file        File
+	generations atomic.Int64
+}
+
 func (db *DB) generation(s *storage.Store, names map[string]Hash32) *generation {
-	g := &generation{db: db, store: s, names: names}
+	g := &generation{owner: db.physicalFile, store: s, names: names}
 	g.refs.Store(1)
-	db.live.Add(1)
+	g.owner.generations.Add(1)
 	return g
 }
 
@@ -49,8 +88,8 @@ func (g *generation) release() error {
 		return nil
 	}
 	err := g.store.Release()
-	if g.db.live.Add(-1) == 0 {
-		return errors.Join(err, g.db.file.Close())
+	if g.owner.generations.Add(-1) == 0 {
+		return errors.Join(err, g.owner.file.Close())
 	}
 	return err
 }
@@ -67,18 +106,47 @@ func Open(path string, opts *Options) (*DB, error) {
 			clock = opts.Clock
 		}
 	}
+	var auto AutoCompactOptions
+	compactFS, _ := fs.(CompactFS)
+	if opts != nil && opts.AutoCompact.Enabled {
+		auto = opts.AutoCompact
+		if err := auto.normalize(); err != nil {
+			return nil, err
+		}
+		if compactFS == nil {
+			return nil, ErrCompactUnsupported
+		}
+	}
 	f, err := fs.OpenOwned(path)
 	if err != nil {
 		return nil, err
+	}
+	if compactFS != nil {
+		if err = compactFS.RecoverCompact(f); err != nil {
+			if !auto.Enabled && errors.Is(err, ErrCompactUnsupported) {
+				compactFS = nil
+			} else {
+				f.Close()
+				return nil, err
+			}
+		}
 	}
 	s, names, err := storage.Recover(f)
 	if err != nil {
 		f.Close()
 		return nil, err
 	}
-	db := &DB{file: f, clock: clock}
-	if c, ok := f.(interface{ Checkpoint(string) }); ok {
-		db.checkpoint = c.Checkpoint
+	life, stop := context.WithCancel(context.Background())
+	db := &DB{physicalFile: &physicalFile{file: f}, clock: clock, compactFS: compactFS, auto: auto, baseline: s.Tail, life: life, stop: stop}
+	type checkpointer interface{ Checkpoint(string) }
+	if _, ok := f.(checkpointer); ok {
+		db.checkpoint = func(point string) {
+			if g := db.current.Load(); g != nil {
+				if c, ok := g.owner.file.(checkpointer); ok {
+					c.Checkpoint(point)
+				}
+			}
+		}
 	}
 	db.current.Store(db.generation(s, names))
 	return db, nil
@@ -86,17 +154,32 @@ func Open(path string, opts *Options) (*DB, error) {
 
 // Close stops new operations. Existing snapshots retain the file until their final Close.
 func (db *DB) Close() error {
-	db.writer.Lock()
-	defer db.writer.Unlock()
-	if g := db.current.Swap(nil); g != nil {
-		return g.release()
-	}
-	return nil
+	db.closeOnce.Do(func() {
+		db.jobMu.Lock()
+		db.closing.Store(true)
+		if db.stop != nil {
+			db.stop()
+		}
+		job := db.job
+		db.jobMu.Unlock()
+		if job != nil {
+			<-job
+		}
+		db.writer.Lock()
+		defer db.writer.Unlock()
+		if db.uncertain != nil {
+			db.closeErr = db.uncertain.Close()
+		}
+		if g := db.current.Swap(nil); g != nil {
+			db.closeErr = errors.Join(db.closeErr, g.release())
+		}
+	})
+	return db.closeErr
 }
 
 func (db *DB) active() (*generation, error) {
 	g := db.current.Load()
-	if g == nil {
+	if g == nil || db.closing.Load() {
 		return nil, ErrClosed
 	}
 	if db.recovery.Load() {
@@ -245,6 +328,10 @@ func (db *DB) Update(branch string, fn func(WriteTx) error) (Hash32, error) {
 	if err != nil {
 		return Hash32{}, err
 	}
+	return db.finishCommit(g, stage, branch, root, parents)
+}
+
+func (db *DB) finishCommit(g *generation, stage *storage.Stage, branch string, root Hash32, parents []Hash32) (Hash32, error) {
 	commit, err := stage.Put(chunk.EncodeCommit(root, db.clock.NowUnixNano(), parents))
 	if err != nil {
 		return Hash32{}, err
@@ -299,21 +386,22 @@ func (db *DB) branch(name, from string, h Hash32, at bool) error {
 }
 
 func (db *DB) publish(g *generation, stage *storage.Stage, name string, h Hash32) error {
-	refs, err := prolly.Apply(stage, g.store.Refs, []prolly.Mutation{{Key: []byte(name), Val: h[:]}})
+	refs, err := prolly.Apply(stage, g.store.Refs, []prolly.Mutation{{Key: []byte(name), Val: h[:], Delete: h == (Hash32{})}})
 	if err != nil {
 		return err
 	}
 	names := maps.Clone(g.names)
-	names[name] = h
-	next := &generation{db: db, names: names}
-	next.refs.Store(1)
+	if h == (Hash32{}) {
+		delete(names, name)
+	} else {
+		names[name] = h
+	}
 	s, err := stage.Persist(db.file, refs, &db.block)
 	if err != nil {
 		db.recovery.Store(true)
 		return err
 	}
-	next.store = s
-	db.live.Add(1)
+	next := db.generation(s, names)
 	if db.checkpoint != nil {
 		db.checkpoint("before-publish")
 	}
@@ -321,6 +409,9 @@ func (db *DB) publish(g *generation, stage *storage.Stage, name string, h Hash32
 	g.release()
 	if db.checkpoint != nil {
 		db.checkpoint("before-response")
+	}
+	if db.auto.Enabled {
+		db.signalCompact()
 	}
 	return nil
 }

@@ -9,6 +9,7 @@ import (
 	"maps"
 	"math/rand"
 	"slices"
+	"strings"
 	"sync"
 
 	"github.com/mayahiro/aether-go/internal/storage"
@@ -36,11 +37,15 @@ type inode struct {
 	pending    []op
 	owner      *file
 	named      bool
+	record     *workRecord
+	workDir    string
 }
 
 type FS struct {
 	mu                   sync.Mutex
 	files                map[string]*inode
+	stable               map[string]*inode
+	epoch, serial        uint64
 	rng                  *rand.Rand
 	Hook                 func(string) error
 	Writes, Maps, Unmaps int
@@ -48,7 +53,7 @@ type FS struct {
 }
 
 func New(seed int64) *FS {
-	return &FS{files: make(map[string]*inode), rng: rand.New(rand.NewSource(seed))}
+	return &FS{files: make(map[string]*inode), stable: make(map[string]*inode), rng: rand.New(rand.NewSource(seed))}
 }
 
 type Clock struct{ Time int64 }
@@ -56,8 +61,10 @@ type Clock struct{ Time int64 }
 func (c *Clock) NowUnixNano() int64 { return c.Time }
 
 type file struct {
-	fs   *FS
-	node *inode
+	fs        *FS
+	node      *inode
+	name      string
+	candidate bool
 }
 
 func (f *FS) OpenOwned(name string) (storage.File, error) {
@@ -71,13 +78,16 @@ func (f *FS) OpenOwned(name string) (storage.File, error) {
 	if n.owner != nil {
 		return nil, storage.ErrAlreadyOpen
 	}
-	h := &file{f, n}
+	h := &file{fs: f, node: n, name: name}
 	n.owner = h
 	return h, nil
 }
 
 func (f *file) fire(point string) error {
 	if h := f.fs.Hook; h != nil {
+		if f.candidate {
+			point = "compact-file-" + point
+		}
 		err := h(point)
 		if errors.Is(err, ErrInjectedCrash) {
 			panic(ErrInjectedCrash)
@@ -193,6 +203,7 @@ func (f *file) Sync() error {
 		}
 		f.fs.mu.Lock()
 		n.named = true
+		f.fs.stable[f.name] = n
 		f.fs.mu.Unlock()
 	}
 	return f.fire("after-sync")
@@ -228,14 +239,28 @@ func (f *FS) Crash(mode Mode) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.Trace = nil
-	// Stable name ordering also fixes the random draw order for multi-file scenarios.
-	for _, name := range slices.Sorted(maps.Keys(f.files)) {
+	f.epoch++
+	names := maps.Clone(f.stable)
+	maps.Copy(names, f.files)
+	visited := map[*inode]bool{}
+	for _, name := range slices.Sorted(maps.Keys(names)) {
 		n := f.files[name]
-		n.owner = nil
-		if !n.named && (mode == Drop || (mode != Full && f.rng.Intn(2) == 0)) {
+		if stable := f.stable[name]; n != stable {
+			if mode == Drop || (mode != Full && f.rng.Intn(2) == 0) {
+				n = stable
+			}
+			f.Trace = append(f.Trace, fmt.Sprintf("name=%s visible=%t", name, n != nil))
+		}
+		if n == nil {
 			delete(f.files, name)
 			continue
 		}
+		f.files[name] = n
+		if visited[n] {
+			continue
+		}
+		visited[n] = true
+		n.owner = nil
 		n.named = true
 		switch mode {
 		case Full:
@@ -278,6 +303,12 @@ func (f *FS) Crash(mode Mode) {
 		n.data = bytes.Clone(n.disk)
 		n.pending = nil
 	}
+	for name, n := range f.files {
+		if n.workDir != "" && strings.TrimSuffix(name, "/candidate") == n.workDir && f.files[n.workDir] == nil {
+			delete(f.files, name)
+		}
+	}
+	f.stable = maps.Clone(f.files)
 }
 
 func (f *FS) Image(name string) []byte {
@@ -290,4 +321,5 @@ func (f *FS) Restore(name string, p []byte) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.files[name] = &inode{data: bytes.Clone(p), disk: bytes.Clone(p), named: true}
+	f.stable[name] = f.files[name]
 }

@@ -13,3 +13,8 @@ func syncDirectory(path string) error {
 	defer dir.Close()
 	return dir.Sync()
 }
+
+func createCandidate(path string) (*os.File, error) {
+	return os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+}
+func replaceFile(from, to string) error { return os.Rename(from, to) }

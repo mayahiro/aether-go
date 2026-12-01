@@ -2,6 +2,7 @@ package storage
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"io"
 
@@ -39,12 +40,17 @@ func parseSuper(p []byte, off, size int64) (Super, bool) {
 }
 
 func Recover(f File) (*Store, map[string]Hash, error) {
+	return recoverFile(context.Background(), f, nil)
+}
+
+func recoverFile(ctx context.Context, f File, expected *Super) (*Store, map[string]Hash, error) {
+	recoverTail := expected == nil
 	size, err := f.Size()
 	if err != nil {
 		return nil, nil, err
 	}
 	var s Super
-	if size == 0 {
+	if size == 0 && recoverTail {
 		if err = f.Truncate(DataStart); err != nil {
 			return nil, nil, err
 		}
@@ -64,6 +70,15 @@ func Recover(f File) (*Store, map[string]Hash, error) {
 		}
 		for off := 0; off < DataStart; off += BlockSize {
 			v, ok := parseSuper(p[off:off+BlockSize], int64(off), size)
+			if expected != nil {
+				want := *expected
+				if want.offset() != int64(off) {
+					want.Generation--
+				}
+				if !ok || v != want {
+					return nil, nil, chunk.ErrCorrupt
+				}
+			}
 			if ok && v.Generation > s.Generation {
 				s = v
 			}
@@ -80,11 +95,15 @@ func Recover(f File) (*Store, map[string]Hash, error) {
 		return nil, nil, chunk.ErrCorrupt
 	}
 	store := &Store{Super: s, region: newRegion(m)}
-	names, err := store.recoverIndex()
-	if err == nil && size > int64(s.Tail) {
+	if ctx.Done() != nil {
+		store.OnBorrow = func(Hash) error { return ctx.Err() }
+	}
+	names, err := store.recoverIndex(ctx)
+	store.OnBorrow = nil
+	if recoverTail && err == nil && size > int64(s.Tail) {
 		err = f.Truncate(int64(s.Tail))
 	}
-	if err == nil {
+	if recoverTail && err == nil {
 		err = f.Sync()
 	}
 	if err != nil {
@@ -94,13 +113,16 @@ func Recover(f File) (*Store, map[string]Hash, error) {
 	return store, names, nil
 }
 
-func (s *Store) recoverIndex() (map[string]Hash, error) {
+func (s *Store) recoverIndex(ctx context.Context) (map[string]Hash, error) {
 	data := s.region.Bytes()
 	if uint64(len(data)) < s.Tail {
 		return nil, chunk.ErrCorrupt
 	}
 	var index table
 	for pos := uint64(DataStart); pos < s.Tail; {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if s.Tail-pos < 16 {
 			return nil, chunk.ErrCorrupt
 		}

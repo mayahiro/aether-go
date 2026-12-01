@@ -53,6 +53,7 @@ type osFile struct {
 	*os.File
 	info      os.FileInfo
 	directory string
+	path      string
 }
 
 func (OSFS) OpenOwned(path string) (File, error) {
@@ -62,18 +63,26 @@ func (OSFS) OpenOwned(path string) (File, error) {
 	if err != nil {
 		return nil, err
 	}
+	canonical, err := filepath.EvalSymlinks(path)
+	if err == nil {
+		canonical, err = filepath.Abs(canonical)
+	}
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
 	st, err := f.Stat()
 	if err != nil {
 		f.Close()
 		return nil, err
 	}
 	for _, o := range owners.files {
-		if os.SameFile(o.info, st) {
+		if o.path == canonical || os.SameFile(o.info, st) {
 			f.Close()
 			return nil, ErrAlreadyOpen
 		}
 	}
-	o := &osFile{File: f, info: st, directory: filepath.Dir(path)}
+	o := &osFile{File: f, info: st, directory: filepath.Dir(canonical), path: canonical}
 	owners.files = append(owners.files, o)
 	return o, nil
 }

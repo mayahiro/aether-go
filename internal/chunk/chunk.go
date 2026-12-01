@@ -117,6 +117,7 @@ func (v View) LowerBound(key []byte) int {
 }
 
 func (v View) Root() Hash32        { return Hash32(v[16:48]) }
+func (v View) TimestampNS() int64  { return int64(le.Uint64(v[80:])) }
 func (v View) Parent(i int) Hash32 { return Hash32(v[88+32*i : 120+32*i]) }
 func (v View) Payload() []byte     { return v[16:len(v):len(v)] }
 

@@ -101,3 +101,54 @@ func TestSyncedResizeFileClone(t *testing.T) {
 		})
 	}
 }
+
+func TestCompactedFileClone(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "live")
+	db, err := Open(path, nil)
+	requireOK(t, err)
+	defer db.Close()
+	h := mustPut(t, db, "main", "v", blobValue)
+	g := db.current.Load().store.Generation
+	probes := 0
+	db.checkpoint = func(point string) {
+		if point == "compact-verified" || point == "compact-before-publish" {
+			done := make(chan error, 1)
+			go func() {
+				other, err := Open(path, nil)
+				if err == nil {
+					other.Close()
+				}
+				done <- err
+			}()
+			wantErr(t, await(t, done), ErrAlreadyOpen)
+			probes++
+		}
+	}
+	_, err = db.Compact(t.Context(), RetentionPolicy{})
+	requireOK(t, err)
+	if probes != 2 {
+		t.Fatal("ownership probes", probes)
+	}
+	for slot := range 2 {
+		copy := cloneLiveFile(t, path)
+		f, err := os.OpenFile(copy, os.O_RDWR, 0)
+		requireOK(t, err)
+		_, err = f.WriteAt([]byte{0}, int64(slot*storage.BlockSize))
+		requireOK(t, err)
+		requireOK(t, f.Sync())
+		requireOK(t, f.Close())
+		recovered, err := Open(copy, nil)
+		requireOK(t, err)
+		want := g + 1
+		if int((want+1)&1) == slot {
+			want--
+		}
+		got, err := recovered.Head("main")
+		requireOK(t, err)
+		if got != h || recovered.current.Load().store.Generation != want {
+			t.Fatal("clone recovered the wrong slot", slot, want)
+		}
+		checkView(t, recovered, "main", 1, func(int) Entry { return Entry{[]byte("v"), blobValue} })
+		requireOK(t, recovered.Close())
+	}
+}
