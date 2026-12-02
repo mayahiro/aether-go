@@ -102,12 +102,77 @@ func TestOwnershipAndRecovery(t *testing.T) {
 				got.Close()
 				t.Fatal("adopted unowned sidecar")
 			}
+			if e := RemoveExisting(fs, path, main); e == nil {
+				t.Fatal("clean accepted unowned sidecar")
+			}
 			after, e := os.ReadFile(check)
 			if e != nil || !bytes.Equal(raw, after) {
 				t.Fatal("changed unowned bytes", e)
 			}
 		})
 	}
+}
+
+type unopenableFS struct {
+	storage.OSFS
+	openErr, ownerErr error
+}
+
+func (fs unopenableFS) OpenExistingOwned(string) (storage.File, error) { return nil, fs.openErr }
+
+func (fs unopenableFS) InspectOwned(f storage.File) (storage.DerivedIdentity, error) {
+	if fs.ownerErr != nil {
+		return storage.DerivedIdentity{}, fs.ownerErr
+	}
+	return fs.OSFS.InspectOwned(f)
+}
+
+func TestRemoveExisting(t *testing.T) {
+	fs := storage.OSFS{}
+	path := filepath.Join(t.TempDir(), "db")
+	main, err := fs.OpenOwned(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer main.Close()
+	if err := RemoveExisting(nil, path, main); err == nil {
+		t.Fatal("accepted unsupported filesystem")
+	}
+	if err := RemoveExisting(unopenableFS{openErr: os.ErrPermission}, path, main); !errors.Is(err, os.ErrPermission) {
+		t.Fatal("sidecar access", err)
+	}
+	s := Open(fs, path, main)
+	if s == nil {
+		t.Fatal("create")
+	}
+	s.Close()
+	for range 2 {
+		if err := RemoveExisting(fs, path, main); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Lstat(path + ".derived"); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("expected absent sidecar", err)
+		}
+	}
+	if err := RemoveExisting(unopenableFS{openErr: os.ErrNotExist, ownerErr: os.ErrNotExist}, path, main); err == nil {
+		t.Fatal("accepted missing database")
+	}
+	t.Run("unlinked while open", func(t *testing.T) {
+		s := Open(fs, path, main)
+		if s == nil {
+			t.Fatal("create")
+		}
+		defer s.Close()
+		if err := os.Remove(path + ".derived"); err != nil {
+			t.Skipf("cannot unlink an open file: %v", err)
+		}
+		if _, err := os.Lstat(path + ".derived"); !errors.Is(err, os.ErrNotExist) {
+			t.Skipf("absence is not observable while open: %v", err)
+		}
+		if err := s.Remove(main); err != nil {
+			t.Fatal(err)
+		}
+	})
 }
 func TestRebindMoveAndCollect(t *testing.T) {
 	fs := storage.OSFS{}

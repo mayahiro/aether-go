@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"iter"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -61,6 +63,16 @@ func TestBorrowedQuery(t *testing.T) {
 		t.Fatal(e)
 	}
 	test := func(reader a.Snapshot) {
+		keys := []s.OrderKey{}
+		for v, err := range s.Orders(reader).Filter(s.OrderPrimaryKey.GE("a"), s.OrderFieldAmount.GE(0)).Where(func(v s.OrderView) bool { return v.Amount() < 20 }).Iter() {
+			if err != nil {
+				t.Fatal(err)
+			}
+			keys = append(keys, v.Key())
+		}
+		if !slices.Equal(keys, []s.OrderKey{"a"}) {
+			t.Fatal(keys)
+		}
 		n, e := s.Orders(reader).Filter(s.OrderFieldID.EQ("z")).Count()
 		if n != 1 || e != nil {
 			t.Fatal(n, e)
@@ -154,7 +166,7 @@ func TestRangeAndEvaluation(t *testing.T) {
 		if e := s.DeleteOrder(tx, "a"); e != nil {
 			return e
 		}
-		n, e := s.OrdersTx(tx).Count()
+		n, e := s.OrdersTx(tx).AllowFullScan().Count()
 		if n != 5 {
 			t.Fatal(n)
 		}
@@ -255,6 +267,18 @@ func BenchmarkGenerated(b *testing.B) {
 	if visited != 1024 || tested != 768 || selected != 512 {
 		b.Fatal(visited, tested, selected)
 	}
+	seq := s.Orders(snap).Filter(s.OrderPrimaryKey.GE("00004000"), s.OrderPrimaryKey.LT("00004400")).Filter(s.OrderFieldAmount.GE(8)).Where(func(v s.OrderView) bool { return v.Amount() < 24 }).Iter()
+	matched := 0
+	for v, err := range seq {
+		i := 0x4000 + matched/16*32 + 8 + matched%16
+		if err != nil || string(v.Key()) != fmt.Sprintf("%08x", i) || v.Amount() != int64(i%32) {
+			b.Fatal("pure selection", matched, err)
+		}
+		matched++
+	}
+	if matched != selected {
+		b.Fatal("pure selection count", matched, selected)
+	}
 	b.Run("Getter", func(b *testing.B) {
 		for b.Loop() {
 			if row.Amount() != 4 || row.Key() != "00004004" {
@@ -277,7 +301,6 @@ func BenchmarkGenerated(b *testing.B) {
 			}
 		}
 	})
-	seq := s.Orders(snap).Filter(s.OrderPrimaryKey.GE("00004000"), s.OrderPrimaryKey.LT("00004400")).Filter(s.OrderFieldAmount.GE(8)).Where(func(v s.OrderView) bool { return v.Amount() < 24 }).Iter()
 	b.Run("Bound", func(b *testing.B) {
 		for b.Loop() {
 			n := 0
@@ -311,6 +334,113 @@ func TestPureAndEffectfulWhereOrder(t *testing.T) {
 		break
 	}
 	if !slices.Equal(seen, []int64{1, 4}) {
+		t.Fatal(seen)
+	}
+}
+
+func TestInt64Iteration(t *testing.T) {
+	db, _ := database(t)
+	values := []int64{math.MinInt64, -5, -1, 0, 2, 5, math.MaxInt64}
+	var rows []s.Order
+	for i, v := range values {
+		rows = append(rows, s.Order{Key: s.OrderKey(string(rune('a' + i))), Amount: v})
+	}
+	h := put(t, db, rows...)
+	snap, err := db.SnapshotAt(h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer snap.Close()
+	base := s.Orders(snap).Filter(s.OrderPrimaryKey.GE("a"))
+	field := s.OrderFieldAmount
+	check := func(seq iter.Seq2[s.OrderView, error], want []int64) {
+		t.Helper()
+		var got []int64
+		for v, err := range seq {
+			if err != nil {
+				t.Fatal(err)
+			}
+			got = append(got, v.Amount())
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("amounts %v, want %v", got, want)
+		}
+	}
+	for _, tc := range []struct {
+		filter, predicate a.Predicate[s.OrderView]
+		want              []int64
+	}{
+		{field.GE(math.MinInt64), field.LE(math.MaxInt64), values},
+		{field.GT(math.MinInt64), field.LT(math.MaxInt64), values[1:6]},
+		{field.LE(-1), field.GE(-5), values[1:3]},
+		{field.GE(-5), field.EQ(-5), values[1:2]},
+		{field.EQ(math.MaxInt64), field.GT(5), values[6:]},
+		{field.GT(math.MaxInt64), field.GE(0), nil},
+		{field.LT(0), field.LT(math.MinInt64), nil},
+		{field.EQ(2), field.EQ(5), nil},
+	} {
+		check(base.Filter(tc.filter).FusedWhere(tc.predicate).FusedIter(), tc.want)
+	}
+	const floor = 5
+	q := base.Filter(field.GE(-5), field.LT(5))
+	check(q.Where(func(v s.OrderView) bool { return v.Amount() >= -floor && v.Amount() < +2 }).Iter(), values[1:4])
+	check(q.Where(func(v s.OrderView) bool { return v.ID() == "" }).Iter(), values[1:5])
+	var effects []int64
+	check(q.Where(func(v s.OrderView) bool { return v.Amount() >= 0 }).Where(func(v s.OrderView) bool {
+		effects = append(effects, v.Amount())
+		return v.Amount() == 2
+	}).Iter(), values[4:5])
+	if !slices.Equal(effects, values[3:5]) {
+		t.Fatal(effects)
+	}
+}
+
+func TestIterationCancelAndBreak(t *testing.T) {
+	db, _ := database(t)
+	h := put(t, db, s.Order{Key: "a", Amount: 1})
+	snap, err := db.SnapshotAt(h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer snap.Close()
+	for _, stop := range []bool{true, false} {
+		ctx, cancel := context.WithCancel(t.Context())
+		q := s.Orders(snap, a.WithQueryContext(ctx)).Filter(s.OrderPrimaryKey.GE("a"), s.OrderFieldAmount.GE(0))
+		seq := q.Where(func(v s.OrderView) bool { return v.Amount() < 2 }).Iter()
+		n, errs := 0, 0
+		for v, err := range seq {
+			if err != nil {
+				if !errors.Is(err, context.Canceled) {
+					t.Fatal(err)
+				}
+				errs++
+				continue
+			}
+			n++
+			if v.Key() != "a" {
+				t.Fatal(v.Key())
+			}
+			cancel()
+			if stop {
+				break
+			}
+		}
+		cancel()
+		if n != 1 || stop && errs != 0 || !stop && errs != 1 {
+			t.Fatal(stop, n, errs)
+		}
+	}
+	q := s.Orders(snap).Filter(s.OrderPrimaryKey.GE("a"), s.OrderFieldAmount.GE(0))
+	seq := q.Where(func(v s.OrderView) bool { return v.Amount() < 2 }).Iter()
+	snap.Close()
+	seen := 0
+	for _, err := range seq {
+		if !errors.Is(err, a.ErrClosed) {
+			t.Fatal(err)
+		}
+		seen++
+	}
+	if seen != 1 {
 		t.Fatal(seen)
 	}
 }

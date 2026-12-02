@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -151,9 +152,20 @@ func TestGenerateCheckAndConcurrency(t *testing.T) {
 		})
 	}
 	wg.Wait()
+	guard := o.Lock + ".guard"
+	info, err := os.Stat(guard)
+	if err != nil || !info.Mode().IsRegular() || info.Size() != 0 {
+		t.Fatal("generation guard", info, err)
+	}
+	if err := os.Remove(guard); err != nil {
+		t.Fatal(err)
+	}
 	o.Check = true
 	if e := Generate(o); e != nil {
 		t.Fatal(e)
+	}
+	if _, err := os.Lstat(guard); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("check created guard", err)
 	}
 	src, _ := os.ReadFile(o.Out)
 	reference, _ := os.ReadFile("../../examples/orders/store_aether.go")

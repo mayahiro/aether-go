@@ -22,6 +22,6 @@ AetherDB はバイト列のキーと値を単一ファイルに保存する組�
 
 `aether-gen` で型付きの行アクセス、スキーマ移行、Snapshot クエリを生成できます。Go コンパイララッパー `aether-fuse` を有効にすると、クエリを最適化し、全件走査、索引列、トランザクションの使い方を検査します。[スキーマ IR と生成方法](spec/SCHEMA.md)
 
-運用 CLI の形式は `aetherctl <command> [action] [flags] <db>` です。inspect、verify、branches、log、diff、export、compact、derived rebuild/clean、sync status/push/pull を使用できます。診断には書き手を停止した DB または整合したコピーを指定します。読み取り系は未確定末尾を含む本体とサイドカーの内容を保持します。`--json` を付けると構造化結果を返します。終了コードは成功が 0、実行失敗が 1、引数エラーが 2、厳密検査で宣言済みの履歴・未取得境界が残る場合が 3 です。HTTP トークンと S3 署名用資格情報は環境変数から取得します
+運用 CLI の形式は `aetherctl <command> [action] [flags] <db>` です。inspect、verify、branches、log、diff、export、compact、derived rebuild/clean、sync status/push/pull を使用できます。診断には書き手を停止した DB または整合したコピーを指定します。読み取り系は未確定末尾を含む本体とサイドカーの内容を保持します。全体の `derived clean` は既存 DB のサイドカーが不在でも成功します。テーブル指定の削除は対象コミットのスキーマから全テーブルの列投影を識別し、そのコミットに未識別の索引があるときは `--definition` を求めます。`--json` を付けると構造化結果を返します。終了コードは成功が 0、実行失敗が 1、引数エラーが 2、厳密検査で宣言済みの履歴・未取得境界が残る場合が 3 です。HTTP トークンと S3 署名用資格情報は環境変数から取得します
 
 Go 1.26 以降の標準ライブラリで動作します。1プロセスがファイルを所有し、同じファイルへの更新を直列化します。バイナリ形式とテストベクタは [Core Format](spec/FORMAT.md) にあります

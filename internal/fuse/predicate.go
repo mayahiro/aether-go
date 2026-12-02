@@ -9,6 +9,28 @@ import (
 	"strings"
 )
 
+func (a *checker) comparisonConstant(e ast.Expr) bool {
+	if a.info.Types[e].Value == nil {
+		return false
+	}
+	for {
+		switch x := ast.Unparen(e).(type) {
+		case *ast.BasicLit:
+			return true
+		case *ast.Ident, *ast.SelectorExpr:
+			_, ok := a.object(x).(*types.Const)
+			return ok
+		case *ast.UnaryExpr:
+			if x.Op != token.ADD && x.Op != token.SUB {
+				return false
+			}
+			e = x.X
+		default:
+			return false
+		}
+	}
+}
+
 func (a *checker) inlineWhere(c *ast.CallExpr, pkg *types.Package) {
 	if len(c.Args) != 1 {
 		return
@@ -87,16 +109,7 @@ func (a *checker) inlineWhere(c *ast.CallExpr, pkg *types.Package) {
 				return false
 			}
 		}
-		if a.info.Types[test.Y].Value == nil {
-			return false
-		}
-		switch y := ast.Unparen(test.Y).(type) {
-		case *ast.BasicLit:
-		case *ast.Ident, *ast.SelectorExpr:
-			if _, ok := a.object(y).(*types.Const); !ok {
-				return false
-			}
-		default:
+		if !a.comparisonConstant(test.Y) {
 			return false
 		}
 		var rhs bytes.Buffer

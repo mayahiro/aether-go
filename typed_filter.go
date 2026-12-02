@@ -1,6 +1,7 @@
 package aether
 
 import (
+	"math"
 	"strings"
 
 	"github.com/mayahiro/aether-go/internal/columnar"
@@ -148,8 +149,12 @@ type boundTest struct {
 	field FieldSchema
 }
 
-func (t *boundTest) matches(row RecordView, fused bool) bool {
-	if fused && t.field.Type == FieldInt64 && t.single && t.scalar.Type == FieldInt64 {
+func (t *boundTest) int64Comparison() bool {
+	return t.single && t.field.Type == FieldInt64 && t.scalar.Type == FieldInt64
+}
+
+func (t *boundTest) matches(row RecordView) bool {
+	if t.int64Comparison() {
 		n, ok, _ := row.Int64(t.Field)
 		if !ok {
 			return false
@@ -173,6 +178,38 @@ func (t *boundTest) matches(row RecordView, fused bool) bool {
 		test.Values = []columnar.Value{t.scalar}
 	}
 	return test.Match(columnar.Read(row, t.field))
+}
+
+type int64Range struct{ lo, hi int64 }
+
+func (r *int64Range) intersect(t *boundTest, field uint16) bool {
+	if t.Field != field || !t.int64Comparison() {
+		return false
+	}
+	v := int64(t.scalar.Bits)
+	switch t.Op {
+	case "=":
+		r.lo, r.hi = max(r.lo, v), min(r.hi, v)
+	case ">=":
+		r.lo = max(r.lo, v)
+	case ">":
+		if v == math.MaxInt64 {
+			r.lo, r.hi = 1, 0
+		} else {
+			r.lo = max(r.lo, v+1)
+		}
+	case "<=":
+		r.hi = min(r.hi, v)
+	case "<":
+		if v == math.MinInt64 {
+			r.lo, r.hi = 1, 0
+		} else {
+			r.hi = min(r.hi, v-1)
+		}
+	default:
+		return false
+	}
+	return true
 }
 
 func (p Predicate[V]) bind(t *TableSchema) (boundTest, error) {

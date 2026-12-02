@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"iter"
+	"math"
 	"slices"
 	"unsafe"
 
@@ -121,7 +122,7 @@ func (w *whereStep[V]) matches(row RecordView, v V) bool {
 	if w.fn != nil {
 		return w.fn(v)
 	}
-	return w.test.matches(row, true)
+	return w.test.matches(row)
 }
 func (q *TypedQuery[V]) hasWhere() bool { return q.predicate.fn != nil || q.predicate.test.Op != "" }
 func (q *TypedQuery[V]) addWhere(step whereStep[V]) {
@@ -218,7 +219,7 @@ func keyBytes(s string) []byte {
 	}
 	return unsafe.Slice(unsafe.StringData(s), len(s))
 }
-func (q *TypedQuery[V]) walk(fused bool, visit func(string, RecordView, V) bool) error {
+func (q *TypedQuery[V]) scanRows(stopped *bool, visit func([]byte, RecordView) bool) error {
 	if err := q.ready(); err != nil {
 		return err
 	}
@@ -226,16 +227,40 @@ func (q *TypedQuery[V]) walk(fused bool, visit func(string, RecordView, V) bool)
 	if r.empty {
 		return nil
 	}
+	if r.point != "" {
+		key := keyBytes(r.point)
+		row, ok, e := q.table.Get(key)
+		if e != nil {
+			return e
+		}
+		if ok {
+			if q.table.tx != nil {
+				q.table.tx.scanning++
+				defer func() { q.table.tx.scanning-- }()
+			}
+			visit(key, row)
+		}
+	} else if e := q.table.scan(keyBytes(r.lo), keyBytes(r.hi), visit); e != nil {
+		return e
+	}
+	if *stopped {
+		return nil
+	}
+	return q.options.ctx.Err()
+}
+
+func (q *TypedQuery[V]) walk(visit func(string, RecordView, V) bool) error {
 	ctx := q.options.ctx
-	accept := func(k []byte, row RecordView) bool {
+	stopped := false
+	return q.scanRows(&stopped, func(k []byte, row RecordView) bool {
 		if ctx.Err() != nil {
 			return false
 		}
-		if q.first.Op != "" && !q.first.matches(row, fused) {
+		if q.first.Op != "" && !q.first.matches(row) {
 			return true
 		}
 		for i := range q.tests {
-			if !q.tests[i].matches(row, fused) {
+			if !q.tests[i].matches(row) {
 				return true
 			}
 		}
@@ -249,26 +274,37 @@ func (q *TypedQuery[V]) walk(fused bool, visit func(string, RecordView, V) bool)
 				return true
 			}
 		}
-		return visit(key, row, v)
-	}
-	if r.point != "" {
-		key := keyBytes(r.point)
-		row, ok, e := q.table.Get(key)
-		if e != nil {
-			return e
-		}
-		if ok {
-			if q.table.tx != nil {
-				q.table.tx.scanning++
-				defer func() { q.table.tx.scanning-- }()
-			}
-			accept(key, row)
-		}
-	} else if e := q.table.scan(keyBytes(r.lo), keyBytes(r.hi), accept); e != nil {
-		return e
-	}
-	return ctx.Err()
+		stopped = !visit(key, row, v)
+		return !stopped
+	})
 }
+
+func (q *TypedQuery[V]) int64Ranges() (filters, predicates int64Range, ok bool) {
+	if q.snap == nil || q.search.FTS != nil || q.search.Vector != nil || q.bounds == (keyRange{}) || q.bounds.point != "" || q.first.field.Nullable || q.predicate.fn != nil {
+		return
+	}
+	field := q.first.Field
+	filters = int64Range{math.MinInt64, math.MaxInt64}
+	if !filters.intersect(&q.first, field) {
+		return
+	}
+	for i := range q.tests {
+		if !filters.intersect(&q.tests[i], field) {
+			return
+		}
+	}
+	predicates = int64Range{math.MinInt64, math.MaxInt64}
+	if !predicates.intersect(&q.predicate.test, field) {
+		return
+	}
+	for i := range q.where {
+		if q.where[i].fn != nil || !predicates.intersect(&q.where[i].test, field) {
+			return
+		}
+	}
+	return filters, predicates, true
+}
+
 func (q *TypedQuery[V]) borrow() (*tableQuery, func(), error) {
 	if e := q.ready(); e != nil {
 		return nil, nil, e
@@ -296,11 +332,11 @@ func (q *TypedQuery[V]) borrow() (*tableQuery, func(), error) {
 }
 
 // Search returns ranked keys and scores from the borrowed snapshot.
-func (q TypedQuery[V]) Search() (SearchResult, error) { return q.searchRows(false) }
+func (q TypedQuery[V]) Search() (SearchResult, error) { return q.searchRows() }
 
 // FusedSearch evaluates compiled residual conditions before ranking.
-func (q TypedQuery[V]) FusedSearch() (SearchResult, error) { return q.searchRows(true) }
-func (q TypedQuery[V]) searchRows(fused bool) (SearchResult, error) {
+func (q TypedQuery[V]) FusedSearch() (SearchResult, error) { return q.searchRows() }
+func (q TypedQuery[V]) searchRows() (SearchResult, error) {
 	p, done, e := q.borrow()
 	if e != nil {
 		return SearchResult{}, e
@@ -319,7 +355,7 @@ func (q TypedQuery[V]) searchRows(fused bool) (SearchResult, error) {
 	if q.bounds != (keyRange{}) || q.hasWhere() {
 		p.selectKeys = func() (map[string]bool, error) {
 			keys := map[string]bool{}
-			e := q.walk(fused, func(k string, _ RecordView, _ V) bool { keys[k] = true; return true })
+			e := q.walk(func(k string, _ RecordView, _ V) bool { keys[k] = true; return true })
 			return keys, e
 		}
 	} else {
@@ -342,11 +378,11 @@ func (q TypedQuery[V]) searchRows(fused bool) (SearchResult, error) {
 		return p.hybrid(h)
 	}
 }
-func (q *TypedQuery[V]) each(fused bool, yield func(V, error) bool) {
+func (q *TypedQuery[V]) each(yield func(V, error) bool) {
 	var e error
 	if q.search.FTS != nil || q.search.Vector != nil {
 		var r SearchResult
-		r, e = q.searchRows(fused)
+		r, e = q.searchRows()
 		if e == nil {
 			for _, h := range r.Hits {
 				if e = q.options.ctx.Err(); e != nil {
@@ -368,7 +404,7 @@ func (q *TypedQuery[V]) each(fused bool, yield func(V, error) bool) {
 			}
 		}
 	} else {
-		e = q.walk(fused, func(_ string, _ RecordView, v V) bool { return yield(v, nil) })
+		e = q.walk(func(_ string, _ RecordView, v V) bool { return yield(v, nil) })
 	}
 	if e != nil {
 		var zero V
@@ -378,14 +414,41 @@ func (q *TypedQuery[V]) each(fused bool, yield func(V, error) bool) {
 
 // Iter yields borrowed views in primary-key order or ranked search order.
 func (q TypedQuery[V]) Iter() iter.Seq2[V, error] {
-	return func(yield func(V, error) bool) { q.each(false, yield) }
+	return func(yield func(V, error) bool) { q.each(yield) }
 }
 
 // FusedIter runs the compiler-selected typed field comparisons.
 func (q TypedQuery[V]) FusedIter() iter.Seq2[V, error] {
-	return func(yield func(V, error) bool) { q.each(true, yield) }
+	return func(yield func(V, error) bool) {
+		filters, predicates, ok := q.int64Ranges()
+		if !ok {
+			q.each(yield)
+			return
+		}
+		ctx := q.options.ctx
+		stopped := false
+		err := q.scanRows(&stopped, func(k []byte, row RecordView) bool {
+			if ctx.Err() != nil {
+				return false
+			}
+			n, ok, _ := row.Int64(q.first.Field)
+			if !ok || n < filters.lo || n > filters.hi {
+				return true
+			}
+			v := q.view(borrowedKey(k), row)
+			if n < predicates.lo || n > predicates.hi {
+				return true
+			}
+			stopped = !yield(v, nil)
+			return !stopped
+		})
+		if err != nil {
+			var zero V
+			yield(zero, err)
+		}
+	}
 }
-func (q *TypedQuery[V]) measure(op string, id uint16, fused bool) (any, error) {
+func (q *TypedQuery[V]) measure(op string, id uint16) (any, error) {
 	if e := q.ready(); e != nil {
 		return nil, e
 	}
@@ -411,7 +474,7 @@ func (q *TypedQuery[V]) measure(op string, id uint16, fused bool) (any, error) {
 		agg.Add(func(i uint16) columnar.Value { return columnar.Read(row, table.Fields[i]) })
 	}
 	if q.search.FTS != nil || q.search.Vector != nil {
-		r, e := q.searchRows(fused)
+		r, e := q.searchRows()
 		if e != nil {
 			return nil, e
 		}
@@ -426,7 +489,7 @@ func (q *TypedQuery[V]) measure(op string, id uint16, fused bool) (any, error) {
 			add(row)
 		}
 	} else {
-		e = q.walk(fused, func(_ string, row RecordView, _ V) bool { add(row); return true })
+		e = q.walk(func(_ string, row RecordView, _ V) bool { add(row); return true })
 		if e != nil {
 			return nil, e
 		}
@@ -440,7 +503,7 @@ func (q *TypedQuery[V]) measure(op string, id uint16, fused bool) (any, error) {
 
 // Count returns the number of eligible rows.
 func (q TypedQuery[V]) Count() (uint64, error) {
-	v, e := q.measure("count(*)", 0, false)
+	v, e := q.measure("count(*)", 0)
 	if e != nil {
 		return 0, e
 	}
@@ -448,16 +511,16 @@ func (q TypedQuery[V]) Count() (uint64, error) {
 }
 
 // Sum returns the exact aggregate value, or nil for SQL NULL.
-func (q TypedQuery[V]) Sum(f Column[V]) (any, error) { return q.measure("sum", f.FieldID(), false) }
+func (q TypedQuery[V]) Sum(f Column[V]) (any, error) { return q.measure("sum", f.FieldID()) }
 
 // Min returns the exact aggregate value, or nil for SQL NULL.
-func (q TypedQuery[V]) Min(f Column[V]) (any, error) { return q.measure("min", f.FieldID(), false) }
+func (q TypedQuery[V]) Min(f Column[V]) (any, error) { return q.measure("min", f.FieldID()) }
 
 // Max returns the exact aggregate value, or nil for SQL NULL.
-func (q TypedQuery[V]) Max(f Column[V]) (any, error) { return q.measure("max", f.FieldID(), false) }
+func (q TypedQuery[V]) Max(f Column[V]) (any, error) { return q.measure("max", f.FieldID()) }
 
 // Avg returns the exact aggregate value, or nil for SQL NULL.
-func (q TypedQuery[V]) Avg(f Column[V]) (any, error) { return q.measure("avg", f.FieldID(), false) }
+func (q TypedQuery[V]) Avg(f Column[V]) (any, error) { return q.measure("avg", f.FieldID()) }
 
 func (q *TypedQuery[V]) conditions() []Condition {
 	if q.first.Op == "" {
@@ -472,20 +535,20 @@ func (q *TypedQuery[V]) conditions() []Condition {
 }
 
 // FusedSum applies compiler-selected residual comparisons to the aggregate.
-func (q TypedQuery[V]) FusedSum(f Column[V]) (any, error) { return q.measure("sum", f.FieldID(), true) }
+func (q TypedQuery[V]) FusedSum(f Column[V]) (any, error) { return q.measure("sum", f.FieldID()) }
 
 // FusedMin applies compiler-selected residual comparisons to the aggregate.
-func (q TypedQuery[V]) FusedMin(f Column[V]) (any, error) { return q.measure("min", f.FieldID(), true) }
+func (q TypedQuery[V]) FusedMin(f Column[V]) (any, error) { return q.measure("min", f.FieldID()) }
 
 // FusedMax applies compiler-selected residual comparisons to the aggregate.
-func (q TypedQuery[V]) FusedMax(f Column[V]) (any, error) { return q.measure("max", f.FieldID(), true) }
+func (q TypedQuery[V]) FusedMax(f Column[V]) (any, error) { return q.measure("max", f.FieldID()) }
 
 // FusedAvg applies compiler-selected residual comparisons to the aggregate.
-func (q TypedQuery[V]) FusedAvg(f Column[V]) (any, error) { return q.measure("avg", f.FieldID(), true) }
+func (q TypedQuery[V]) FusedAvg(f Column[V]) (any, error) { return q.measure("avg", f.FieldID()) }
 
 // FusedCount counts eligible rows using the compiler-selected comparisons.
 func (q TypedQuery[V]) FusedCount() (uint64, error) {
-	v, e := q.measure("count(*)", 0, true)
+	v, e := q.measure("count(*)", 0)
 	if e != nil {
 		return 0, e
 	}

@@ -75,23 +75,30 @@ func decode(b []byte, size int64) (header, bool) {
 	return h, h.generation > 0 && h.root >= start && h.root%8 == 0 && h.length%112 == 0 && h.root <= uint64(size) && h.length <= uint64(size)-h.root && h.tail == h.root+h.length
 }
 func Open(fs FS, path string, main storage.File) *Store {
-	return openStore(fs, path, main, true, false)
-}
-func OpenExisting(fs FS, path string, main storage.File) *Store {
-	return openStore(fs, path, main, false, false)
-}
-func openStore(fs FS, path string, main storage.File, create, readOnly bool) *Store {
 	if fs == nil {
 		return nil
 	}
-	var f storage.File
-	var err error
-	if !create {
-		f, err = fs.OpenExistingOwned(path + ".derived")
-		if err != nil {
-			return nil
-		}
+	return openStore(fs, path, main, nil, false)
+}
+func OpenExisting(fs FS, path string, main storage.File) *Store {
+	s, _ := existingStore(fs, path, main, false)
+	return s
+}
+func existingStore(fs FS, path string, main storage.File, readOnly bool) (*Store, error) {
+	if fs == nil {
+		return nil, invalid
 	}
+	f, err := fs.OpenExistingOwned(path + ".derived")
+	if err != nil {
+		return nil, err
+	}
+	s := openStore(fs, path, main, f, readOnly)
+	if s == nil {
+		return nil, invalid
+	}
+	return s, nil
+}
+func openStore(fs FS, path string, main, f storage.File, readOnly bool) *Store {
 	owner, err := fs.InspectOwned(main)
 	if err != nil || len(owner.Name) > block-146 {
 		if f != nil {
@@ -100,7 +107,7 @@ func openStore(fs FS, path string, main storage.File, create, readOnly bool) *St
 		return nil
 	}
 	s := &Store{fs: fs, entries: make(map[Key]extent)}
-	if create {
+	if f == nil {
 		f, err = fs.CreateExclusive(path + ".derived")
 		if err == nil {
 			s.file = f
@@ -444,7 +451,25 @@ func (s *Store) FilterEntries(keep func(Key, Key) bool) error {
 	installed = true
 	return nil
 }
-func (s *Store) Remove() error {
+
+type remover interface{ RemoveDerived(storage.File) error }
+
+func RemoveExisting(fs FS, path string, main storage.File) error {
+	if _, ok := fs.(remover); !ok {
+		return invalid
+	}
+	s, err := existingStore(fs, path, main, false)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			_, err = fs.InspectOwned(main)
+		}
+		return err
+	}
+	defer s.Close()
+	return s.Remove(main)
+}
+
+func (s *Store) Remove(main storage.File) error {
 	if s == nil {
 		return invalid
 	}
@@ -452,11 +477,20 @@ func (s *Store) Remove() error {
 	defer s.collecting.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	fs, ok := s.fs.(interface{ RemoveDerived(storage.File) error })
-	if !ok || !s.safe() {
+	fs, ok := s.fs.(remover)
+	if !ok || s.file == nil {
 		return invalid
 	}
-	if err := fs.RemoveDerived(s.file); err != nil {
+	id, err := s.fs.InspectOwned(s.file)
+	if errors.Is(err, os.ErrNotExist) {
+		_, err = s.fs.InspectOwned(main)
+	} else if err == nil {
+		if id.Links != 1 {
+			return invalid
+		}
+		err = fs.RemoveDerived(s.file)
+	}
+	if err != nil {
 		return err
 	}
 	s.disable()
@@ -469,7 +503,7 @@ func (observingFS) OpenExistingOwned(path string) (storage.File, error) {
 	return storage.OpenObservationFile(path)
 }
 func Inspect(path string, main storage.File) map[Key]Key {
-	s := openStore(observingFS{}, path, main, false, true)
+	s, _ := existingStore(observingFS{}, path, main, true)
 	if s == nil {
 		return nil
 	}

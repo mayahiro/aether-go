@@ -88,15 +88,21 @@ func schemaAt(o *observation, h a.Hash32) (*a.Schema, a.Hash32, error) {
 }
 func tableAt(o *observation, h a.Hash32, name string) (*a.TableSchema, a.Hash32, error) {
 	s, sh, e := schemaAt(o, h)
-	if e != nil || s == nil {
+	if e != nil {
 		return nil, sh, e
+	}
+	return namedTable(s, name), sh, nil
+}
+func namedTable(s *a.Schema, name string) *a.TableSchema {
+	if s == nil {
+		return nil
 	}
 	for i := range s.Tables {
 		if s.Tables[i].Name == name {
-			return &s.Tables[i], sh, nil
+			return &s.Tables[i]
 		}
 	}
-	return nil, sh, nil
+	return nil
 }
 func bounds(id uint32) ([]byte, []byte) {
 	lo := binary.BigEndian.AppendUint32([]byte{1}, id)

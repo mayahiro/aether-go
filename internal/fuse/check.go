@@ -192,7 +192,8 @@ func (a *checker) queryCall(c *ast.CallExpr, m string, r ast.Expr, pkg *types.Pa
 		}
 	case "Iter", "Count", "Sum", "Avg", "Min", "Max", "Search":
 		p := a.plan(r, 0)
-		if !p.allow && !p.bound && (!p.known || p.opaque || terminal == "Iter" && !p.search) {
+		txAggregate := p.tx != nil && terminal != "Iter" && terminal != "Search"
+		if !p.allow && !p.bound && (!p.known || p.opaque || txAggregate || terminal == "Iter" && !p.search) {
 			a.problem(c, "full table scan requires AllowFullScan() or a physical key constraint")
 			return
 		}
@@ -291,6 +292,22 @@ func (a *checker) same(x, y ast.Expr) bool {
 	_, other := y.(*ast.Ident)
 	return ok && other && a.object(x) != nil && a.object(x) == a.object(y)
 }
+func generatedMutation(obj types.Object) bool {
+	fn, ok := obj.(*types.Func)
+	if !ok || !generated(fn.Pkg()) || fn.Pkg().Scope().Lookup(fn.Name()) != fn {
+		return false
+	}
+	if fn.Name() != "RegisterSchema" {
+		return strings.HasPrefix(fn.Name(), "Put") || strings.HasPrefix(fn.Name(), "Delete")
+	}
+	sig := fn.Signature()
+	if sig.Params().Len() != 1 || sig.Results().Len() != 1 {
+		return false
+	}
+	tx, ok := types.Unalias(sig.Params().At(0).Type()).(*types.Named)
+	return ok && typeIs(tx, "WriteTx") && types.Identical(sig.Results().At(0).Type(), types.Universe.Lookup("error").Type())
+}
+
 func (a *checker) guard(body ast.Node, target ast.Expr, db bool) {
 	if target == nil || body == nil {
 		return
@@ -312,7 +329,7 @@ func (a *checker) guard(body ast.Node, target ast.Expr, db bool) {
 				a.problem(c, "mutation during scan of the same transaction")
 			}
 		}
-		if o := a.object(c.Fun); o != nil && generated(o.Pkg()) && (strings.HasPrefix(o.Name(), "Put") || strings.HasPrefix(o.Name(), "Delete")) && len(c.Args) > 0 && a.same(a.txOf(c.Args[0]), target) {
+		if len(c.Args) > 0 && generatedMutation(a.object(a.resolve(c.Fun))) && a.same(a.txOf(c.Args[0]), target) {
 			a.problem(c, "generated mutation during scan of the same transaction")
 		}
 		return true

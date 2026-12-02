@@ -239,16 +239,32 @@ func execute(ctx context.Context, x options) (value any, err error) {
 			if e != nil {
 				return e
 			}
-			t, sh, e := selected(o, h, x)
+			schema, sh, e := schemaAt(o, h)
 			if e != nil {
 				return e
+			}
+			t := namedTable(schema, x.table)
+			if t == nil {
+				return a.ErrTableNotFound
 			}
 			id = t.TableID
 			target = a.QueryTarget{Commit: h}
 			keys, e = a.DerivedIndexKeys(h, sh, id, def)
 			if e == nil && x.action == "clean" && def == nil {
-				for k, c := range derived.Inspect(x.db, o.File) {
-					if c == derived.Key(h) && k != derived.Key(keys["columnar"]) {
+				entries := derived.Inspect(x.db, o.File)
+				if entries == nil {
+					return errors.New("aether: owned derived file unavailable")
+				}
+				columns := make(map[derived.Key]bool, len(schema.Tables))
+				for _, table := range schema.Tables {
+					k, err := a.DerivedIndexKeys(h, sh, table.TableID, nil)
+					if err != nil {
+						return err
+					}
+					columns[derived.Key(k["columnar"])] = true
+				}
+				for k, c := range entries {
+					if c == derived.Key(h) && !columns[k] {
 						return errors.New("search --definition required to identify derived entries")
 					}
 				}

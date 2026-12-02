@@ -122,6 +122,24 @@ func TestExternalToolchain(t *testing.T) {
 	if out := must(client, true, "go", "build", tool, "./modelonly"); !strings.Contains(out, ".FusedIter") || !strings.Contains(out, ".FusedWhere") {
 		t.Fatal("failed to detect generated-only import", out)
 	}
+	write(source, header+`const floor = 5
+func signed(s a.Snapshot, n int64) {
+	q := m.Orders(s).Filter(m.OrderPrimaryKey.GE("a"))
+	for range q.Where(func(v m.OrderView) bool { return v.Amount() >= -5 && v.Amount() < +floor }).Iter() {}
+	for range q.Where(func(v m.OrderView) bool { return v.Amount() >= -9223372036854775808 }).Iter() {}
+	for range q.Where(func(v m.OrderView) bool { return v.Amount() > -n }).Iter() {}
+	for range q.Where(func(v m.OrderView) bool { return v.Amount() < -get() }).Iter() {}
+}
+func get() int64 { return 5 }
+`)
+	signed := must(client, true, "go", "build", tool, ".")
+	for _, want := range []string{"FusedWhere(m.OrderFieldAmount.GE(-5), m.OrderFieldAmount.LT(+floor))", "FusedWhere(m.OrderFieldAmount.GE(-9223372036854775808))", "return v.Amount() > -n", "return v.Amount() < -get()"} {
+		if !strings.Contains(signed, want) {
+			t.Fatalf("missing %q in signed predicate dump:\n%s", want, signed)
+		}
+	}
+	write(source, header+good)
+
 	alt := filepath.Join(d, "alternate-fuse")
 	must(root, false, "go", "build", "-ldflags=-s -w", "-o", alt, "./cmd/aether-fuse")
 	if output := must(client, true, "go", "build", "-x", "-toolexec="+alt, "."); !strings.Contains(output, " -p example.org/app ") {
@@ -146,6 +164,14 @@ func TestExternalToolchain(t *testing.T) {
 		{"c,_:=tx.Table(1);alias:=c;alias.Scan(nil,nil,func([]byte,a.RecordView)bool{c.Delete(nil);return false})", "mutation during scan"},
 		{"m.OrdersTx(tx).AllowFullScan().Iter()(func(m.OrderView,error)bool{tx.Delete(nil);return false})", "mutation during scan"},
 		{"alias:=tx;for range m.OrdersTx(alias).AllowFullScan().Iter(){m.DeleteOrder(tx,\"a\")}", "mutation during scan"},
+		{"for range m.OrdersTx(tx).AllowFullScan().Iter(){m.RegisterSchema(tx)}", "generated mutation during scan"},
+		{"alias:=tx;register:=m.RegisterSchema;tx.Scan(nil,nil,func(a.Entry)bool{register(alias);return true})", "generated mutation during scan"},
+		{"c,_:=tx.Table(1);c.Scan(nil,nil,func([]byte,a.RecordView)bool{m.RegisterSchema(tx);return true})", "generated mutation during scan"},
+		{"m.OrdersTx(tx).Count()", "full table scan"},
+		{"q:=m.OrdersTx(tx).Filter(m.OrderFieldAmount.GE(0));q.Sum(m.OrderFieldAmount)", "full table scan"},
+		{"m.OrdersTx(tx).Min(m.OrderFieldAmount)", "full table scan"},
+		{"m.OrdersTx(tx).FusedMax(m.OrderFieldAmount)", "full table scan"},
+		{"m.OrdersTx(tx).Avg(m.OrderFieldAmount)", "full table scan"},
 	}
 	for _, tc := range cases {
 		write(source, header+"func bad(s a.Snapshot,d *a.DB,tx a.WriteTx){\n"+tc.body+"\n}\nvar _=m.Order{}\n")
@@ -155,6 +181,23 @@ func TestExternalToolchain(t *testing.T) {
 		}
 	}
 	write(source, header+good+"type other struct{};func(other)Close()error{return nil};func(other)Iter(){};func okay(d,second *a.DB){d.Update(\"main\",func(tx a.WriteTx)error{other{}.Iter();_=other{}.Close();return second.Close()})}")
+	write(filepath.Join(client, "allowed.go"), header+`
+func RegisterSchema(a.WriteTx) error { return nil }
+func allowed(s a.Snapshot, tx, other a.WriteTx) {
+	q := m.OrdersTx(tx)
+	q.AllowFullScan().Count()
+	q.Filter(m.OrderPrimaryKey.EQ("a")).Sum(m.OrderFieldAmount)
+	q.Filter(m.OrderPrimaryKey.GE("a")).Min(m.OrderFieldAmount)
+	q.AllowFullScan().Max(m.OrderFieldAmount)
+	q.AllowFullScan().Avg(m.OrderFieldAmount)
+	m.Orders(s).Filter(m.OrderFieldAmount.GE(0)).Count()
+	m.Orders(s).Sum(m.OrderFieldAmount)
+	for range q.AllowFullScan().Iter() {
+		m.RegisterSchema(other)
+		RegisterSchema(tx)
+	}
+}
+`)
 	must(client, true, "go", "build", tool, ".")
 	location := filepath.Join(client, "location_test.go")
 	write(location, "package app_test\nimport (m \"example.org/app/model\"; \"testing\";a \""+core+"\";\"path/filepath\")\nfunc TestLocation(t *testing.T){db,e:=a.Open(filepath.Join(t.TempDir(),\"db\"),&a.Options{FormatVersion:2});if e!=nil{t.Fatal(e)};defer db.Close();h,e:=db.Update(\"main\",func(tx a.WriteTx)error{if e:=m.RegisterSchema(tx);e!=nil{return e};return m.PutOrder(tx,m.Order{Key:\"k\"})});if e!=nil{t.Fatal(e)};snap,_:=db.SnapshotAt(h);defer snap.Close();\nfor range m.Orders(snap).AllowFullScan().Iter(){panic(\"location probe\")} }")

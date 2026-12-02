@@ -61,11 +61,30 @@ func TestPartialKeyRange(t *testing.T) {
 		if n != 1 || e != nil {
 			t.Fatal("touched out-of-range edge", n, e)
 		}
-		q := s.Orders(reader).Filter(s.OrderPrimaryKey.GE("z"))
-		for _, e := range q.Iter() {
-			if !errors.Is(e, a.ErrRemoteUnavailable) {
-				t.Fatal("lost read error", e)
+		q := s.Orders(reader).Filter(s.OrderPrimaryKey.GE("a"), s.OrderFieldAmount.GE(0))
+		seen := 0
+		for v, err := range q.Where(func(v s.OrderView) bool { return v.Amount() >= 0 }).Iter() {
+			if seen == 0 {
+				if err != nil || v.Key() != "a" {
+					t.Fatal("first local row", v, err)
+				}
+			} else if !errors.Is(err, a.ErrRemoteUnavailable) {
+				t.Fatal("missing in-range edge", err)
 			}
+			seen++
+		}
+		if seen != 2 {
+			t.Fatal("missing result or read error", seen)
+		}
+		seen = 0
+		for _, err := range q.Where(func(v s.OrderView) bool { return v.Amount() < 0 }).Iter() {
+			if !errors.Is(err, a.ErrRemoteUnavailable) {
+				t.Fatal("contradictory filters hid a read error", err)
+			}
+			seen++
+		}
+		if seen != 1 {
+			t.Fatal("expected one read error", seen)
 		}
 	}
 }

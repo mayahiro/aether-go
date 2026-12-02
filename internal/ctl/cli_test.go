@@ -108,6 +108,11 @@ func TestCommandProcess(t *testing.T) {
 		}
 		return out.Bytes()
 	}
+	invoke(0, "derived", "clean", "--json", db)
+	invoke(1, "derived", "clean", "--table", "Order", "--json", db)
+	if _, err := os.Lstat(db + ".derived"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("clean created sidecar", err)
+	}
 	invoke(0, "derived", "rebuild", "--table", "Order", "--definition", def, db)
 	invoke(0, "derived", "rebuild", "--json", "--table", "Order", "--definition", def, db)
 	before := image(t, db)
@@ -157,6 +162,7 @@ func TestCommandProcess(t *testing.T) {
 		t.Fatal(e)
 	}
 	invoke(0, "derived", "clean", "--json", db)
+	invoke(0, "derived", "clean", "--json", db)
 	if _, e := os.Stat(db + ".derived"); !errors.Is(e, os.ErrNotExist) {
 		t.Fatal(e)
 	}
@@ -177,6 +183,10 @@ func TestCommandProcess(t *testing.T) {
 	}
 	p := filepath.Join(t.TempDir(), "absent")
 	invoke(1, "inspect", "--json", p)
+	invoke(1, "derived", "clean", "--json", p)
+	if _, e := os.Stat(p + ".derived"); !errors.Is(e, os.ErrNotExist) {
+		t.Fatal(e)
+	}
 	if _, e := os.Stat(p); !errors.Is(e, os.ErrNotExist) {
 		t.Fatal(e)
 	}
@@ -445,10 +455,26 @@ func TestScopedCleanAndModelMismatch(t *testing.T) {
 		t.Fatal(r)
 	}
 	os.WriteFile(definition, []byte(`{"version":1,"table_id":1,"indexed_fts":[2]}`), 0600)
-	call(0, "derived", "clean", "--table", "Order", "--definition", definition)
-	r = call(0, "inspect")
-	idx := r["result"].(map[string]any)["derived"].(map[string]any)["indexes"].(map[string]any)
-	if idx["Other"].(map[string]any)["columnar"] != true || idx["Order"].(map[string]any)["columnar"] != false {
-		t.Fatal(idx)
+	checkIndexes := func(at string, column, other, fts bool) {
+		t.Helper()
+		r := call(0, "inspect", "--at", at, "--definition", definition)
+		idx := r["result"].(map[string]any)["derived"].(map[string]any)["indexes"].(map[string]any)
+		order := idx["Order"].(map[string]any)
+		if order["columnar"] != column || order["fts.2"] != fts || other && idx["Other"].(map[string]any)["columnar"] != true {
+			t.Fatal(at, idx)
+		}
 	}
+	call(0, "derived", "rebuild", "--table", "Order", "--at", "before", "--kind", "fts", "--definition", definition)
+	call(0, "derived", "clean", "--table", "Order")
+	checkIndexes("main", false, true, false)
+	checkIndexes("before", false, false, true)
+	call(0, "derived", "rebuild", "--table", "Order", "--definition", definition)
+	mainBefore, sideBefore := image(t, path), image(t, path+".derived")
+	r = call(1, "derived", "clean", "--table", "Order")
+	if !strings.Contains(fmt.Sprint(r["error"]), "--definition") || !bytes.Equal(mainBefore, image(t, path)) || !bytes.Equal(sideBefore, image(t, path+".derived")) {
+		t.Fatal("unidentified entry", r)
+	}
+	call(0, "derived", "clean", "--table", "Order", "--definition", definition)
+	checkIndexes("main", false, true, false)
+	checkIndexes("before", false, false, true)
 }

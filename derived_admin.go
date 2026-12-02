@@ -97,6 +97,7 @@ func (db *DB) RebuildDerived(ctx context.Context, target QueryTarget, table uint
 }
 
 // CleanDerived removes the owned sidecar when keys is nil, or only the supplied persisted keys.
+// Whole-file cleanup also succeeds when the sidecar is already absent.
 func (db *DB) CleanDerived(keys map[string]Hash32) error {
 	db.writer.Lock()
 	defer db.writer.Unlock()
@@ -106,17 +107,23 @@ func (db *DB) CleanDerived(keys map[string]Hash32) error {
 	a := &db.analytics
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.disk == nil {
-		return errors.New("aether: owned derived file unavailable")
-	}
 	if keys == nil {
-		if e := a.disk.Remove(); e != nil {
-			return e
+		var err error
+		if a.disk == nil {
+			err = derived.RemoveExisting(a.fs, a.path, a.owner.file)
+		} else {
+			err = a.disk.Remove(a.owner.file)
+		}
+		if err != nil {
+			return err
 		}
 		a.disk = nil
 		a.opened = false
 		clear(a.views)
 		return nil
+	}
+	if a.disk == nil {
+		return errors.New("aether: owned derived file unavailable")
 	}
 	remove := map[derived.Key]bool{}
 	for _, k := range keys {
