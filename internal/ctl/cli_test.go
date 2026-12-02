@@ -1,0 +1,454 @@
+package ctl
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+
+	a "github.com/mayahiro/aether-go"
+	s "github.com/mayahiro/aether-go/examples/orders"
+	"github.com/mayahiro/aether-go/httpcas"
+	"github.com/mayahiro/aether-go/internal/dst"
+	"github.com/mayahiro/aether-go/internal/storage"
+)
+
+func seed(t *testing.T) (string, string) {
+	path := filepath.Join(t.TempDir(), "data")
+	db, e := a.Open(path, &a.Options{FormatVersion: 2})
+	if e != nil {
+		t.Fatal(e)
+	}
+	if _, e = s.MigrateSchema(t.Context(), db, "main"); e != nil {
+		t.Fatal(e)
+	}
+	if e = db.Branch("before", "main"); e != nil {
+		t.Fatal(e)
+	}
+	_, e = db.Update("main", func(tx a.WriteTx) error {
+		if e := tx.Put([]byte("empty"), nil); e != nil {
+			return e
+		}
+		v, _ := a.EncodeVector([]float32{1, 0}, 2, "cosine")
+		n := ""
+		return s.PutOrder(tx, s.Order{Key: "a", ID: "z", Amount: math.MinInt64, Note: &n, Embedding: &v})
+	})
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e = db.Close(); e != nil {
+		t.Fatal(e)
+	}
+	def := filepath.Join(filepath.Dir(path), "search.json")
+	if e = os.WriteFile(def, []byte(`{"version":1,"table_id":1,"indexed_fts":[2],"vector":{"field":3,"dimension":2,"metric":"cosine"}}`), 0600); e != nil {
+		t.Fatal(e)
+	}
+	return path, def
+}
+func image(t *testing.T, p string) []byte {
+	t.Helper()
+	b, e := os.ReadFile(p)
+	if e != nil {
+		t.Fatal(e)
+	}
+	return b
+}
+func TestCommandProcess(t *testing.T) {
+	db, def := seed(t)
+	target := filepath.Join(filepath.Dir(db), "rows")
+	exe := filepath.Join(t.TempDir(), "aetherctl")
+	if runtime.GOOS == "windows" {
+		exe += ".exe"
+	}
+	build := exec.CommandContext(t.Context(), "go", "build", "-o", exe, "../../cmd/aetherctl")
+	if b, e := build.CombinedOutput(); e != nil {
+		t.Fatal(string(b), e)
+	}
+	invoke := func(want int, args ...string) []byte {
+		t.Helper()
+		c := exec.CommandContext(t.Context(), exe, args...)
+		var out, stderr bytes.Buffer
+		c.Stdout = &out
+		c.Stderr = &stderr
+		e := c.Run()
+		code := 0
+		if e != nil {
+			var exit *exec.ExitError
+			if !errors.As(e, &exit) {
+				t.Fatal(e)
+			}
+			code = exit.ExitCode()
+		}
+		if code != want {
+			t.Fatalf("%v: exit %d want %d %s %s", args, code, want, out.String(), stderr.String())
+		}
+		if slices.Contains(args, "--json") {
+			var r struct{ OK bool }
+			if e := json.Unmarshal(out.Bytes(), &r); e != nil || r.OK != (want == 0) {
+				t.Fatal(out.String(), e)
+			}
+			if stderr.Len() != 0 {
+				t.Fatal(stderr.String())
+			}
+		} else if want == 0 && (out.Len() == 0 || stderr.Len() != 0 || json.Valid(out.Bytes())) {
+			t.Fatalf("invalid human output: %q %q", &out, &stderr)
+		}
+		return out.Bytes()
+	}
+	invoke(0, "derived", "rebuild", "--table", "Order", "--definition", def, db)
+	invoke(0, "derived", "rebuild", "--json", "--table", "Order", "--definition", def, db)
+	before := image(t, db)
+	before = append(before, []byte("uncommitted-tail")...)
+	if e := os.WriteFile(db, before, 0600); e != nil {
+		t.Fatal(e)
+	}
+	side := image(t, db+".derived")
+	for _, cmd := range [][]string{{"inspect", "--table", "Order", "--definition", def}, {"verify", "--strict"}, {"branches"}, {"log", "--limit", "2"}, {"diff", "--from", "before", "--to", "main"}, {"diff", "--from", "before", "--to", "main", "--table", "Order"}, {"export", "--at", "main", "--table", "Order", "--out", target}} {
+		for _, jsonMode := range []bool{false, true} {
+			args := slices.Clone(cmd)
+			if jsonMode {
+				args = append(args, "--json")
+			}
+			invoke(0, append(args, db)...)
+			if !bytes.Equal(before, image(t, db)) || !bytes.Equal(side, image(t, db+".derived")) {
+				t.Fatal(cmd, "changed input or sidecar")
+			}
+		}
+	}
+	var row struct {
+		Key    string
+		Fields obj
+	}
+	if e := json.Unmarshal(image(t, target), &row); e != nil || row.Key != "YQ==" || row.Fields["amount"] != "-9223372036854775808" || row.Fields["note"] != "" || row.Fields["embedding"] != "AACAPwAAAAA=" {
+		t.Fatal(row, e)
+	}
+	for _, dest := range []string{db, db + ".derived", filepath.Join(filepath.Dir(db), "linked")} {
+		if strings.HasSuffix(dest, "linked") {
+			if e := os.Link(db, dest); e != nil {
+				t.Fatal(e)
+			}
+		}
+		invoke(1, "export", "--json", "--out", dest, "--table", "Order", db)
+	}
+	invoke(1, "compact", "--keep-last", "1", "--json", db)
+	invoke(1, "compact", "--keep-duration", "1s", "--json", db)
+	invoke(2, "compact", "--keep-last", "-1", "--json", db)
+	if !bytes.Equal(before, image(t, db)) || !bytes.Equal(side, image(t, db+".derived")) {
+		t.Fatal("invalid retention changed bytes")
+	}
+	if e := os.Remove(filepath.Join(filepath.Dir(db), "linked")); e != nil {
+		t.Fatal(e)
+	}
+	invoke(0, "derived", "clean", "--json", "--table", "Order", "--definition", def, db)
+	if _, e := os.Stat(db + ".derived"); e != nil {
+		t.Fatal(e)
+	}
+	invoke(0, "derived", "clean", "--json", db)
+	if _, e := os.Stat(db + ".derived"); !errors.Is(e, os.ErrNotExist) {
+		t.Fatal(e)
+	}
+	invoke(0, "compact", "--keep-all", "--json", db)
+	invoke(0, "compact", "--keep-all", db)
+	invoke(2, "sync", "push", "--partial", "--json", db)
+	invoke(2, "sync", "status", "--secret-access-key", "x", "--json", db)
+	for _, b := range [][]byte{nil, []byte("damaged")} {
+		p := filepath.Join(t.TempDir(), "db")
+		os.WriteFile(p, b, 0600)
+		invoke(1, "verify", "--json", p)
+		if !bytes.Equal(b, image(t, p)) {
+			t.Fatal("modified malformed input")
+		}
+		if _, e := os.Stat(p + ".derived"); !errors.Is(e, os.ErrNotExist) {
+			t.Fatal(e)
+		}
+	}
+	p := filepath.Join(t.TempDir(), "absent")
+	invoke(1, "inspect", "--json", p)
+	if _, e := os.Stat(p); !errors.Is(e, os.ErrNotExist) {
+		t.Fatal(e)
+	}
+	foreign := []byte("unowned")
+	os.WriteFile(db+".derived", foreign, 0600)
+	invoke(1, "derived", "clean", "--json", db)
+	if !bytes.Equal(foreign, image(t, db+".derived")) {
+		t.Fatal("deleted foreign sidecar")
+	}
+}
+
+type serving func(http.ResponseWriter, *http.Request)
+
+func (fn serving) RoundTrip(r *http.Request) (*http.Response, error) {
+	w := httptest.NewRecorder()
+	fn(w, r)
+	return w.Result(), nil
+}
+func TestSyncCommands(t *testing.T) {
+	for _, backend := range []string{"http", "s3"} {
+		t.Run(backend, func(t *testing.T) {
+			db, def := seed(t)
+			other := filepath.Join(t.TempDir(), "partial")
+			prior := http.DefaultTransport
+			defer func() { http.DefaultTransport = prior }()
+			remote := "https://cas.test"
+			var transport serving
+			if backend == "http" {
+				t.Setenv("AETHER_REMOTE_TOKEN", "test-only")
+				handler := httpcas.NewHandler(dst.Sink{Remote: dst.NewRemote()})
+				transport = func(w http.ResponseWriter, r *http.Request) {
+					if r.Header.Get("Authorization") != "Bearer test-only" {
+						t.Error("missing bearer")
+					}
+					handler.ServeHTTP(w, r)
+				}
+			} else {
+				remote = "s3://bucket/data"
+				t.Setenv("AWS_ACCESS_KEY_ID", "test-only")
+				t.Setenv("AWS_SECRET_ACCESS_KEY", "fixture")
+				t.Setenv("AWS_ENDPOINT_URL", "https://objects.test")
+				t.Setenv("AWS_REGION", "auto")
+				type object struct {
+					data []byte
+					tag  string
+				}
+				objects := map[string]object{}
+				var mu sync.Mutex
+				transport = func(w http.ResponseWriter, r *http.Request) {
+					mu.Lock()
+					defer mu.Unlock()
+					if !strings.Contains(r.Header.Get("Authorization"), "/auto/s3/aws4_request") {
+						t.Error("missing SigV4")
+					}
+					key := r.URL.Path
+					if key == "/bucket" {
+						w.WriteHeader(200)
+						return
+					}
+					o, ok := objects[key]
+					if r.Method == "PUT" {
+						if match := r.Header.Get("If-Match"); match != "" && match != o.tag || r.Header.Get("If-None-Match") == "*" && ok {
+							w.WriteHeader(412)
+							return
+						}
+						raw, e := io.ReadAll(r.Body)
+						if e != nil {
+							t.Error(e)
+						}
+						o = object{raw, fmt.Sprintf("\"%d\"", len(objects)+1)}
+						objects[key] = o
+						ok = true
+					}
+					if !ok {
+						w.WriteHeader(404)
+						return
+					}
+					w.Header().Set("ETag", o.tag)
+					if r.Method == "GET" {
+						w.Write(o.data)
+					} else {
+						w.WriteHeader(200)
+					}
+				}
+			}
+			http.DefaultTransport = transport
+			call := func(want int, args ...string) {
+				t.Helper()
+				var out, stderr bytes.Buffer
+				code := Run(t.Context(), args, &out, &stderr)
+				if code != want {
+					t.Fatal(args, code, out.String(), stderr.String())
+				}
+				if slices.Contains(args, "--json") {
+					var r struct{ OK bool }
+					if e := json.Unmarshal(out.Bytes(), &r); e != nil || r.OK != (want == 0) || stderr.Len() != 0 {
+						t.Fatalf("invalid JSON output: %q %q", &out, &stderr)
+					}
+				} else if out.Len() == 0 || stderr.Len() != 0 || json.Valid(out.Bytes()) {
+					t.Fatalf("invalid human output: %q %q", &out, &stderr)
+				}
+			}
+			source, e := a.Open(db, nil)
+			if e != nil {
+				t.Fatal(e)
+			}
+			_, e = source.Update("main", func(tx a.WriteTx) error { return s.PutOrder(tx, s.Order{Key: "z", ID: strings.Repeat("large", 8192)}) })
+			if e != nil {
+				t.Fatal(e)
+			}
+			source.Close()
+			call(0, "sync", "push", "--remote", remote, "--json", db)
+			call(0, "derived", "rebuild", "--table", "Order", "--definition", def, "--json", db)
+			before := image(t, db)
+			side := image(t, db+".derived")
+			call(0, "sync", "status", "--remote", remote, "--json", db)
+			call(0, "sync", "status", "--remote", remote, db)
+			if !bytes.Equal(before, image(t, db)) || !bytes.Equal(side, image(t, db+".derived")) {
+				t.Fatal("status changed db or sidecar")
+			}
+			call(0, "sync", "pull", "--remote", remote, "--partial", "--json", other)
+			partial := image(t, other)
+			call(0, "verify", "--json", other)
+			call(3, "verify", "--strict", "--json", other)
+			dest := other + ".jsonl"
+			os.WriteFile(dest, []byte("preserve"), 0600)
+			call(1, "export", "--table", "Order", "--out", dest, "--json", other)
+			if string(image(t, dest)) != "preserve" {
+				t.Fatal("partial export replaced prior output")
+			}
+			tmp, _ := filepath.Glob(filepath.Join(filepath.Dir(dest), ".aether-export-*"))
+			if len(tmp) != 0 {
+				t.Fatal(tmp)
+			}
+			if !bytes.Equal(partial, image(t, other)) {
+				t.Fatal("strict modified partial DB")
+			}
+		})
+	}
+}
+func TestLosslessExport(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "db")
+	db, e := a.Open(path, &a.Options{FormatVersion: 2})
+	if e != nil {
+		t.Fatal(e)
+	}
+	ts := a.TableSchema{TableID: 7, Name: "T"}
+	for i, typ := range []a.FieldType{a.FieldFloat64, a.FieldBytes, a.FieldHash32, a.FieldTimestampNS, a.FieldUint64} {
+		ts.Fields = append(ts.Fields, a.FieldSchema{FieldID: uint16(i), Name: fmt.Sprint(i), Type: typ, Nullable: true})
+	}
+	_, e = db.Update("main", func(tx a.WriteTx) error {
+		if e := tx.SetSchema(a.Schema{Version: 1, Tables: []a.TableSchema{ts}}); e != nil {
+			return e
+		}
+		c, e := tx.Table(7)
+		if e != nil {
+			return e
+		}
+		for i, v := range []float64{math.NaN(), math.Inf(1), math.Inf(-1)} {
+			if e = c.Put([]byte{byte(i)}, a.RecordBuilder{Values: []any{v, []byte{}, [32]byte{}, int64(-1), uint64(math.MaxUint64)}}); e != nil {
+				return e
+			}
+		}
+		return c.Put([]byte{4}, a.RecordBuilder{})
+	})
+	if e != nil {
+		t.Fatal(e)
+	}
+	db.Close()
+	out := path + ".jsonl"
+	_, e = execute(context.Background(), options{db: path, out: out, table: "T", at: "main", cmd: "export"})
+	if e != nil {
+		t.Fatal(e)
+	}
+	text := string(image(t, out))
+	for _, v := range []string{"\"NaN\"", "\"+Inf\"", "\"-Inf\"", "\"18446744073709551615\"", "\"-1\"", "\"\"", "null", strings.Repeat("0", 64)} {
+		if !strings.Contains(text, v) {
+			t.Fatal(text, v)
+		}
+	}
+}
+
+func TestDeclaredHistoryBoundary(t *testing.T) {
+	path, _ := seed(t)
+	fs := storage.OSFS{}
+	f, e := fs.OpenOwned(path)
+	if e != nil {
+		t.Fatal(e)
+	}
+	store, names, e := storage.RecoverFormat(f, 2)
+	if e != nil {
+		t.Fatal(e)
+	}
+	h := names["main"]
+	v, e := store.Borrow(h)
+	if e != nil {
+		t.Fatal(e)
+	}
+	p := v.Parent(0)
+	edit := storage.EditMeta(store.Meta)
+	edit.Set(storage.HistoryKey(h, 0), string(p[:]))
+	stage := storage.Stage{Base: store, Meta: edit}
+	if e = stage.FinalizeMetadata(); e != nil {
+		t.Fatal(e)
+	}
+	next, e := stage.Persist(f, store.Refs, new([storage.BlockSize]byte))
+	if e != nil {
+		t.Fatal(e)
+	}
+	next.Release()
+	store.Release()
+	f.Close()
+	before := image(t, path)
+	var out bytes.Buffer
+	ctx := t.Context()
+	for _, tc := range []struct {
+		args []string
+		code int
+	}{{[]string{"verify", "--json"}, 0}, {[]string{"verify", "--strict", "--json"}, 3}, {[]string{"log", "--json"}, 0}} {
+		out.Reset()
+		if got := Run(ctx, append(tc.args, path), &out, io.Discard); got != tc.code || !strings.Contains(out.String(), "history_cut") {
+			t.Fatal(tc.args, got, out.String())
+		}
+	}
+	if !bytes.Equal(before, image(t, path)) {
+		t.Fatal("read-only history changed")
+	}
+}
+
+func TestScopedCleanAndModelMismatch(t *testing.T) {
+	path, _ := seed(t)
+	db, e := a.Open(path, nil)
+	if e != nil {
+		t.Fatal(e)
+	}
+	_, e = db.Update("main", func(tx a.WriteTx) error {
+		return tx.SetSchema(a.Schema{Version: 2, Tables: []a.TableSchema{
+			{TableID: 1, Name: "Order", Fields: []a.FieldSchema{{FieldID: 0, Name: "id", Type: a.FieldString}, {FieldID: 1, Name: "amount", Type: a.FieldInt64}, {FieldID: 2, Name: "note", Type: a.FieldString, Nullable: true}, {FieldID: 3, Name: "embedding", Type: a.FieldBytes, Nullable: true}}},
+			{TableID: 2, Name: "Other", Fields: []a.FieldSchema{{Name: "text", Type: a.FieldString}}}}})
+	})
+	if e != nil {
+		t.Fatal(e)
+	}
+	db.Close()
+	call := func(code int, args ...string) obj {
+		t.Helper()
+		var b bytes.Buffer
+		n := Run(t.Context(), append(args, "--json", path), &b, io.Discard)
+		if n != code {
+			t.Fatal(n, args, b.String())
+		}
+		var r obj
+		json.Unmarshal(b.Bytes(), &r)
+		return r
+	}
+	for _, name := range []string{"Order", "Other"} {
+		call(0, "derived", "rebuild", "--kind", "columnar", "--table", name)
+	}
+	model := filepath.Join("..", "..", "internal", "vector", "testdata", "tiny.aemb")
+	definition := path + ".json"
+	text := fmt.Sprintf(`{"version":1,"table_id":1,"indexed_fts":[],"vector":{"auto_embed_from_field":2,"dimension":2,"metric":"cosine","model_id":"local","model_hash":"%s"}}`, strings.Repeat("0", 64))
+	os.WriteFile(definition, []byte(text), 0600)
+	before := image(t, path+".derived")
+	r := call(1, "derived", "rebuild", "--table", "Order", "--kind", "vector", "--definition", definition, "--model", model)
+	if r["error"].(map[string]any)["kind"] != "model_mismatch" || !bytes.Equal(before, image(t, path+".derived")) {
+		t.Fatal(r)
+	}
+	os.WriteFile(definition, []byte(`{"version":1,"table_id":1,"indexed_fts":[2]}`), 0600)
+	call(0, "derived", "clean", "--table", "Order", "--definition", definition)
+	r = call(0, "inspect")
+	idx := r["result"].(map[string]any)["derived"].(map[string]any)["indexes"].(map[string]any)
+	if idx["Other"].(map[string]any)["columnar"] != true || idx["Order"].(map[string]any)["columnar"] != false {
+		t.Fatal(idx)
+	}
+}

@@ -115,6 +115,9 @@ func (db *DB) Aggregate(ctx context.Context, target QueryTarget, tableID uint32,
 		return AggregateResult{}, e
 	}
 	defer q.close()
+	return q.aggregate(arg)
+}
+func (q *tableQuery) aggregate(arg AggregateQuery) (AggregateResult, error) {
 	where, e := query.Compile(q.table.table, arg.Where)
 	if e != nil {
 		return AggregateResult{}, e
@@ -154,7 +157,7 @@ func (q *tableQuery) definition(explicit *SearchDefinition) (SearchDefinition, e
 		if e != nil {
 			return d, e
 		}
-	} else {
+	} else if q.db != nil {
 		a := &q.db.analytics
 		a.mu.Lock()
 		d = a.defs[q.table.table.TableID]
@@ -179,11 +182,23 @@ func (q *tableQuery) definition(explicit *SearchDefinition) (SearchDefinition, e
 	return d, nil
 }
 func (q *tableQuery) eligible(conditions []query.Test) (map[string]bool, error) {
+	var allowed map[string]bool
+	if q.selectKeys != nil {
+		var err error
+		allowed, err = q.selectKeys()
+		if err != nil {
+			return nil, err
+		}
+	}
 	if len(conditions) == 0 {
-		return nil, nil
+		return allowed, nil
 	}
 	keys := map[string]bool{}
-	err := q.walk(conditions, func(k string, _ func(uint16) columnar.Value) { keys[k] = true }, nil, nil)
+	err := q.walk(conditions, func(k string, _ func(uint16) columnar.Value) {
+		if allowed == nil || allowed[k] {
+			keys[k] = true
+		}
+	}, nil, nil)
 	return keys, err
 }
 func validateFTS(d SearchDefinition, f *FTSQuery) error {
@@ -243,7 +258,10 @@ func (db *DB) SearchFTS(ctx context.Context, target QueryTarget, tableID uint32,
 		return SearchResult{}, e
 	}
 	defer q.close()
-	if _, e = query.Window(f.K, 0); e != nil {
+	return q.searchFTS(f)
+}
+func (q *tableQuery) searchFTS(f FTSQuery) (SearchResult, error) {
+	if _, e := query.Window(f.K, 0); e != nil {
 		return SearchResult{}, e
 	}
 	d, e := q.definition(f.Definition)
@@ -279,21 +297,37 @@ type vectorPlan struct {
 	exact  bool
 }
 
-func (q *tableQuery) vectorPlan(d SearchDefinition, arg *VectorQuery) (vectorPlan, error) {
-	p := vectorPlan{def: d.Vector, exact: arg.Exact}
+func (q *tableQuery) vectorIndexPlan(d SearchDefinition) (vectorPlan, error) {
+	p := vectorPlan{def: d.Vector}
 	v := d.Vector
 	if v == nil {
 		return p, ErrInvalidSearchDefinition
 	}
 	if v.AutoEmbedFromField != nil {
-		a := &q.db.analytics
-		a.mu.Lock()
-		p.model = a.models[v.ModelID]
-		a.mu.Unlock()
+		p.model = q.models[v.ModelID]
+		if p.model == nil && q.db != nil {
+			a := &q.db.analytics
+			a.mu.Lock()
+			p.model = a.models[v.ModelID]
+			a.mu.Unlock()
+		}
 		if e := checkModel(v, p.model); e != nil {
 			return p, e
 		}
 	}
+	raw, e := json.Marshal(v)
+	if e != nil {
+		return p, e
+	}
+	p.config = blake3.Sum256(raw)
+	return p, nil
+}
+func (q *tableQuery) vectorPlan(d SearchDefinition, arg *VectorQuery) (vectorPlan, error) {
+	p, e := q.vectorIndexPlan(d)
+	if e != nil {
+		return p, e
+	}
+	p.exact = arg.Exact
 	if arg.Vector != nil {
 		if arg.Text != "" {
 			return p, ErrInvalidQuery
@@ -308,11 +342,9 @@ func (q *tableQuery) vectorPlan(d SearchDefinition, arg *VectorQuery) (vectorPla
 			return p, ErrInvalidQuery
 		}
 	}
-	if e := vectors.Check(p.input, v.Dimension, v.Metric); e != nil {
+	if e := vectors.Check(p.input, p.def.Dimension, p.def.Metric); e != nil {
 		return p, e
 	}
-	raw, _ := json.Marshal(v)
-	p.config = blake3.Sum256(raw)
 	return p, nil
 }
 func (p *vectorPlan) read(v RecordView) ([]float32, error) {
@@ -330,8 +362,15 @@ func (p *vectorPlan) read(v RecordView) ([]float32, error) {
 	return p.model.Embed(s), nil
 }
 func (q *tableQuery) vectors(p vectorPlan, k int, keys map[string]bool) ([]fts.Hit, error) {
+	overlay, e := q.vectorIndex(p)
+	if e != nil {
+		return nil, e
+	}
+	return overlay.Search(q.ctx, p.input, k, p.exact, keys)
+}
+func (q *tableQuery) vectorIndex(p vectorPlan) (*vectors.Overlay, error) {
 	id := q.id('V', p.config)
-	overlay, e := cached(q, id, func(b []byte) (*vectors.Overlay, error) {
+	return cached(q, id, func(b []byte) (*vectors.Overlay, error) {
 		g, e := decodeGob[*vectors.Graph](b)
 		if e != nil || !g.Valid(p.def.Dimension, p.def.Metric) {
 			return nil, ErrCorrupt
@@ -377,10 +416,7 @@ func (q *tableQuery) vectors(p vectorPlan, k int, keys map[string]bool) ([]fts.H
 		}
 		return encodeGob(v.Base)
 	})
-	if e != nil {
-		return nil, e
-	}
-	return overlay.Search(q.ctx, p.input, k, p.exact, keys)
+
 }
 
 // SearchVector ranks eligible vectors with binary64 rescoring of the original components.
@@ -390,7 +426,10 @@ func (db *DB) SearchVector(ctx context.Context, target QueryTarget, tableID uint
 		return SearchResult{}, e
 	}
 	defer q.close()
-	if _, e = query.Window(v.K, 0); e != nil {
+	return q.searchVector(v)
+}
+func (q *tableQuery) searchVector(v VectorQuery) (SearchResult, error) {
+	if _, e := query.Window(v.K, 0); e != nil {
 		return SearchResult{}, e
 	}
 	d, e := q.definition(v.Definition)
@@ -426,6 +465,9 @@ func (db *DB) HybridQuery(ctx context.Context, target QueryTarget, tableID uint3
 		return SearchResult{}, e
 	}
 	defer q.close()
+	return q.hybrid(arg)
+}
+func (q *tableQuery) hybrid(arg HybridQuery) (SearchResult, error) {
 	w, e := query.Window(arg.K, arg.Window)
 	if e != nil {
 		return SearchResult{}, e

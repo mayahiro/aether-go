@@ -1,0 +1,606 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "input": {
+        "spec_version": 1,
+        "schema_version": 1,
+        "package": "store",
+        "tables": [
+          {
+            "id": 4294967295,
+            "name": "last",
+            "fields": [
+              {
+                "id": 0,
+                "name": "v",
+                "type": "string",
+                "nullable": true,
+                "deprecated": false
+              }
+            ],
+            "primary_key": {
+              "source": "collection_key",
+              "type": "bytes"
+            }
+          },
+          {
+            "id": 1,
+            "name": "rows",
+            "fields": [
+              {
+                "id": 7,
+                "name": "hash",
+                "type": "hash32",
+                "nullable": true,
+                "deprecated": false
+              },
+              {
+                "id": 6,
+                "name": "text",
+                "type": "string",
+                "nullable": true,
+                "deprecated": false
+              },
+              {
+                "id": 5,
+                "name": "bytes",
+                "type": "bytes",
+                "nullable": true,
+                "deprecated": false
+              },
+              {
+                "id": 4,
+                "name": "time",
+                "type": "timestamp_ns",
+                "nullable": false,
+                "deprecated": false
+              },
+              {
+                "id": 3,
+                "name": "float",
+                "type": "float64",
+                "nullable": false,
+                "deprecated": false
+              },
+              {
+                "id": 2,
+                "name": "uint",
+                "type": "uint64",
+                "nullable": false,
+                "deprecated": false
+              },
+              {
+                "id": 1,
+                "name": "int",
+                "type": "int64",
+                "nullable": false,
+                "deprecated": false
+              },
+              {
+                "id": 0,
+                "name": "bool",
+                "type": "bool",
+                "nullable": false,
+                "deprecated": false
+              }
+            ],
+            "primary_key": {
+              "source": "collection_key",
+              "type": "bytes"
+            }
+          }
+        ],
+        "search": [
+          {
+            "version": 1,
+            "table_id": 1,
+            "indexed_fts": [
+              6
+            ],
+            "vector": {
+              "field": 5,
+              "dimension": 2,
+              "metric": "dot"
+            }
+          }
+        ]
+      },
+      "ir": {
+        "physical": {
+          "version": 1,
+          "tables": [
+            {
+              "id": 1,
+              "name": "rows",
+              "fields": [
+                {
+                  "id": 0,
+                  "name": "bool",
+                  "type": "bool",
+                  "nullable": false,
+                  "deprecated": false
+                },
+                {
+                  "id": 1,
+                  "name": "int",
+                  "type": "int64",
+                  "nullable": false,
+                  "deprecated": false
+                },
+                {
+                  "id": 2,
+                  "name": "uint",
+                  "type": "uint64",
+                  "nullable": false,
+                  "deprecated": false
+                },
+                {
+                  "id": 3,
+                  "name": "float",
+                  "type": "float64",
+                  "nullable": false,
+                  "deprecated": false
+                },
+                {
+                  "id": 4,
+                  "name": "time",
+                  "type": "timestamp_ns",
+                  "nullable": false,
+                  "deprecated": false
+                },
+                {
+                  "id": 5,
+                  "name": "bytes",
+                  "type": "bytes",
+                  "nullable": true,
+                  "deprecated": false
+                },
+                {
+                  "id": 6,
+                  "name": "text",
+                  "type": "string",
+                  "nullable": true,
+                  "deprecated": false
+                },
+                {
+                  "id": 7,
+                  "name": "hash",
+                  "type": "hash32",
+                  "nullable": true,
+                  "deprecated": false
+                }
+              ]
+            },
+            {
+              "id": 4294967295,
+              "name": "last",
+              "fields": [
+                {
+                  "id": 0,
+                  "name": "v",
+                  "type": "string",
+                  "nullable": true,
+                  "deprecated": false
+                }
+              ]
+            }
+          ],
+          "hash": "95521f75c6c016e7b5cea16a48b37a6f457a48afed185e46e7646224ab16f3b4"
+        },
+        "primary_keys": [
+          {
+            "table_id": 1,
+            "source": "collection_key",
+            "type": "bytes"
+          },
+          {
+            "table_id": 4294967295,
+            "source": "collection_key",
+            "type": "bytes"
+          }
+        ],
+        "search": [
+          {
+            "version": 1,
+            "table_id": 1,
+            "indexed_fts": [
+              6
+            ],
+            "vector": {
+              "field": 5,
+              "dimension": 2,
+              "metric": "dot"
+            }
+          }
+        ],
+        "go_package": "store",
+        "go_names": [
+          {
+            "table_id": 1,
+            "table": "Rows",
+            "fields": [
+              "Bool",
+              "Int",
+              "Uint",
+              "Float",
+              "Time",
+              "Bytes",
+              "Text",
+              "Hash"
+            ]
+          },
+          {
+            "table_id": 4294967295,
+            "table": "Last",
+            "fields": [
+              "V"
+            ]
+          }
+        ]
+      },
+      "chunk": "7bae020500000200780000000000000001000000020000000100000004000800726f7773000001000400626f6f6c010002000300696e7402000300040075696e74030004000500666c6f617404000500040074696d6505000601050062797465730600070104007465787407000801040068617368ffffffff040001006c61737400000701010076"
+    },
+    {
+      "input": {
+        "spec_version": 1,
+        "schema_version": 2,
+        "package": "store",
+        "tables": [
+          {
+            "id": 4294967295,
+            "name": "last",
+            "fields": [
+              {
+                "id": 0,
+                "name": "v",
+                "type": "string",
+                "nullable": true,
+                "deprecated": false
+              }
+            ],
+            "primary_key": {
+              "source": "collection_key",
+              "type": "bytes"
+            }
+          },
+          {
+            "id": 1,
+            "name": "rows",
+            "fields": [
+              {
+                "id": 8,
+                "name": "extra",
+                "type": "string",
+                "nullable": true,
+                "deprecated": false
+              },
+              {
+                "id": 7,
+                "name": "hash",
+                "type": "hash32",
+                "nullable": true,
+                "deprecated": false
+              },
+              {
+                "id": 6,
+                "name": "text",
+                "type": "string",
+                "nullable": true,
+                "deprecated": false
+              },
+              {
+                "id": 5,
+                "name": "bytes",
+                "type": "bytes",
+                "nullable": true,
+                "deprecated": false
+              },
+              {
+                "id": 4,
+                "name": "time",
+                "type": "timestamp_ns",
+                "nullable": false,
+                "deprecated": false
+              },
+              {
+                "id": 3,
+                "name": "float",
+                "type": "float64",
+                "nullable": false,
+                "deprecated": false
+              },
+              {
+                "id": 2,
+                "name": "uint",
+                "type": "uint64",
+                "nullable": false,
+                "deprecated": false
+              },
+              {
+                "id": 1,
+                "name": "int",
+                "type": "int64",
+                "nullable": false,
+                "deprecated": false
+              },
+              {
+                "id": 0,
+                "name": "bool",
+                "type": "bool",
+                "nullable": false,
+                "deprecated": false
+              }
+            ],
+            "primary_key": {
+              "source": "collection_key",
+              "type": "bytes"
+            }
+          }
+        ],
+        "search": [
+          {
+            "version": 1,
+            "table_id": 1,
+            "indexed_fts": [
+              6
+            ],
+            "vector": {
+              "field": 5,
+              "dimension": 2,
+              "metric": "dot"
+            }
+          }
+        ]
+      },
+      "ir": {
+        "physical": {
+          "version": 2,
+          "tables": [
+            {
+              "id": 1,
+              "name": "rows",
+              "fields": [
+                {
+                  "id": 0,
+                  "name": "bool",
+                  "type": "bool",
+                  "nullable": false,
+                  "deprecated": false
+                },
+                {
+                  "id": 1,
+                  "name": "int",
+                  "type": "int64",
+                  "nullable": false,
+                  "deprecated": false
+                },
+                {
+                  "id": 2,
+                  "name": "uint",
+                  "type": "uint64",
+                  "nullable": false,
+                  "deprecated": false
+                },
+                {
+                  "id": 3,
+                  "name": "float",
+                  "type": "float64",
+                  "nullable": false,
+                  "deprecated": false
+                },
+                {
+                  "id": 4,
+                  "name": "time",
+                  "type": "timestamp_ns",
+                  "nullable": false,
+                  "deprecated": false
+                },
+                {
+                  "id": 5,
+                  "name": "bytes",
+                  "type": "bytes",
+                  "nullable": true,
+                  "deprecated": false
+                },
+                {
+                  "id": 6,
+                  "name": "text",
+                  "type": "string",
+                  "nullable": true,
+                  "deprecated": false
+                },
+                {
+                  "id": 7,
+                  "name": "hash",
+                  "type": "hash32",
+                  "nullable": true,
+                  "deprecated": false
+                },
+                {
+                  "id": 8,
+                  "name": "extra",
+                  "type": "string",
+                  "nullable": true,
+                  "deprecated": false
+                }
+              ]
+            },
+            {
+              "id": 4294967295,
+              "name": "last",
+              "fields": [
+                {
+                  "id": 0,
+                  "name": "v",
+                  "type": "string",
+                  "nullable": true,
+                  "deprecated": false
+                }
+              ]
+            }
+          ],
+          "hash": "a6cc2a69a04df91565df39dc129f1072d5f6bcf65ccc67a60a60c9cee8c9017d"
+        },
+        "primary_keys": [
+          {
+            "table_id": 1,
+            "source": "collection_key",
+            "type": "bytes"
+          },
+          {
+            "table_id": 4294967295,
+            "source": "collection_key",
+            "type": "bytes"
+          }
+        ],
+        "search": [
+          {
+            "version": 1,
+            "table_id": 1,
+            "indexed_fts": [
+              6
+            ],
+            "vector": {
+              "field": 5,
+              "dimension": 2,
+              "metric": "dot"
+            }
+          }
+        ],
+        "go_package": "store",
+        "go_names": [
+          {
+            "table_id": 1,
+            "table": "Rows",
+            "fields": [
+              "Bool",
+              "Int",
+              "Uint",
+              "Float",
+              "Time",
+              "Bytes",
+              "Text",
+              "Hash",
+              "Extra"
+            ]
+          },
+          {
+            "table_id": 4294967295,
+            "table": "Last",
+            "fields": [
+              "V"
+            ]
+          }
+        ]
+      },
+      "chunk": "7bae020500000200830000000000000002000000020000000100000004000900726f7773000001000400626f6f6c010002000300696e7402000300040075696e74030004000500666c6f617404000500040074696d65050006010500627974657306000701040074657874070008010400686173680800070105006578747261ffffffff040001006c61737400000701010076"
+    }
+  ],
+  "rejected": [
+    {
+      "spec_version": 1,
+      "schema_version": 1,
+      "package": "store",
+      "tables": [
+        {
+          "id": 4294967295,
+          "name": "last",
+          "fields": [
+            {
+              "id": 1,
+              "name": "v",
+              "type": "string",
+              "nullable": true,
+              "deprecated": false
+            }
+          ],
+          "primary_key": {
+            "source": "collection_key",
+            "type": "bytes"
+          }
+        },
+        {
+          "id": 1,
+          "name": "rows",
+          "fields": [
+            {
+              "id": 7,
+              "name": "hash",
+              "type": "hash32",
+              "nullable": true,
+              "deprecated": false
+            },
+            {
+              "id": 6,
+              "name": "text",
+              "type": "string",
+              "nullable": true,
+              "deprecated": false
+            },
+            {
+              "id": 5,
+              "name": "bytes",
+              "type": "bytes",
+              "nullable": true,
+              "deprecated": false
+            },
+            {
+              "id": 4,
+              "name": "time",
+              "type": "timestamp_ns",
+              "nullable": false,
+              "deprecated": false
+            },
+            {
+              "id": 3,
+              "name": "float",
+              "type": "float64",
+              "nullable": false,
+              "deprecated": false
+            },
+            {
+              "id": 2,
+              "name": "uint",
+              "type": "uint64",
+              "nullable": false,
+              "deprecated": false
+            },
+            {
+              "id": 1,
+              "name": "int",
+              "type": "int64",
+              "nullable": false,
+              "deprecated": false
+            },
+            {
+              "id": 0,
+              "name": "bool",
+              "type": "bool",
+              "nullable": false,
+              "deprecated": false
+            }
+          ],
+          "primary_key": {
+            "source": "collection_key",
+            "type": "bytes"
+          }
+        }
+      ],
+      "search": [
+        {
+          "version": 1,
+          "table_id": 1,
+          "indexed_fts": [
+            6
+          ],
+          "vector": {
+            "field": 5,
+            "dimension": 2,
+            "metric": "dot"
+          }
+        }
+      ]
+    }
+  ]
+}

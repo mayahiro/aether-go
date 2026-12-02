@@ -414,3 +414,24 @@ func (b *received) download(ctx context.Context, r Remote, head Hash32, depth fe
 	}
 	return b.verify(head)
 }
+
+type localReader struct{ l *lazy }
+
+func (r localReader) Borrow(h Hash32) (chunk.View, error) {
+	l := r.l
+	if e := l.ctx.Err(); e != nil {
+		return nil, e
+	}
+	if v, e := l.b.base.Lookup(h); e != ErrChunkNotFound {
+		return v, e
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if raw := l.b.chunks[h]; raw != nil {
+		return raw, nil
+	}
+	if l.b.meta.Target(h) {
+		return nil, ErrRemoteUnavailable
+	}
+	return nil, ErrCorrupt
+}

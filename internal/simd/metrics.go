@@ -79,9 +79,18 @@ func checked(a, b []float32, metric string) (float32, error) {
 	}
 	return float32(x), nil
 }
-func DotF32(a, b []float32) (float32, error)            { return checked(a, b, Dot) }
-func L2SqF32(a, b []float32) (float32, error)           { return checked(a, b, L2) }
-func CosineDistanceF32(a, b []float32) (float32, error) { return checked(a, b, Cosine) }
+func DotF32(a, b []float32) (float32, error)  { return checked(a, b, Dot) }
+func L2SqF32(a, b []float32) (float32, error) { return checked(a, b, L2) }
+func CosineDistanceF32(a, b []float32) (float32, error) {
+	if len(a) != len(b) {
+		return 0, ErrInvalid
+	}
+	distance := Score(a, b, Cosine)
+	if math.IsNaN(distance) {
+		return 0, ErrInvalid
+	}
+	return float32(distance), nil
+}
 func intScalar(a, b []int8) int32 {
 	var v int32
 	for i, x := range a {

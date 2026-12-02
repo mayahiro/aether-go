@@ -98,16 +98,21 @@ func (a *analyticsState) shutdown() {
 	a.views = nil
 	a.mu.Unlock()
 }
-func (a *analyticsState) replaced(f *physicalFile, s *storage.Store) {
+func (a *analyticsState) replaced(f *physicalFile, s *storage.Store) func() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.owner = f
-	a.disk.Rebind(f.file)
-	a.disk.Collect(func(k derived.Key) bool { _, e := s.Lookup(Hash32(k)); return e == nil })
+	disk := a.disk
 	for k := range a.views {
 		if _, e := s.Lookup(k.Commit); e != nil {
 			delete(a.views, k)
 		}
+	}
+	s.Retain()
+	return func() {
+		defer s.Release()
+		disk.Rebind(f.file)
+		disk.Collect(func(k derived.Key) bool { _, e := s.Lookup(Hash32(k)); return e == nil })
 	}
 }
 func (a *analyticsState) sidecar() *derived.Store {
@@ -122,12 +127,15 @@ func (a *analyticsState) sidecar() *derived.Store {
 func (a *analyticsState) memory(k viewID) any { a.mu.Lock(); defer a.mu.Unlock(); return a.views[k] }
 
 type tableQuery struct {
-	ctx    context.Context
-	cancel context.CancelFunc
-	stop   func() bool
-	db     *DB
-	s      *snapshot
-	table  Collection
+	rebuild    bool
+	models     map[string]*StaticEmbedder
+	selectKeys func() (map[string]bool, error)
+	ctx        context.Context
+	cancel     context.CancelFunc
+	stop       func() bool
+	db         *DB
+	s          *snapshot
+	table      Collection
 }
 
 func (db *DB) openQuery(ctx context.Context, target QueryTarget, tableID uint32) (*tableQuery, error) {
@@ -179,6 +187,38 @@ func (q *tableQuery) id(kind byte, config Hash32) viewID {
 	return viewID{q.s.head, q.s.schemaID, config, q.table.table.TableID, kind}
 }
 func cached[T any](q *tableQuery, k viewID, decode func([]byte) (T, error), build func() (T, error), encode func(T) ([]byte, error)) (T, error) {
+	if q.db == nil {
+		return build()
+	}
+	if q.rebuild {
+		var zero T
+		v, e := build()
+		if e != nil {
+			return zero, e
+		}
+		if e = q.ctx.Err(); e != nil {
+			return zero, e
+		}
+		raw, e := encode(v)
+		if e != nil {
+			return zero, e
+		}
+		if raw == nil {
+			return zero, ErrCorrupt
+		}
+		a := &q.db.analytics
+		disk := a.sidecar()
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		if disk == nil || a.disk != disk || a.owner != q.s.g.owner {
+			return zero, ErrInvalidQuery
+		}
+		if !disk.Put(k.digest(), derived.Key(k.Commit), raw) {
+			return zero, errors.New("aether: failed to publish derived index")
+		}
+		a.views[k] = v
+		return v, nil
+	}
 	a := &q.db.analytics
 	var zero T
 	for {
@@ -262,6 +302,9 @@ func decodeGob[T any](p []byte) (T, error) {
 }
 
 func (q *tableQuery) base(k viewID, usable func(any) bool) (*snapshot, any) {
+	if q.db == nil || q.rebuild {
+		return nil, nil
+	}
 	s := q.s
 	g := s.g
 	h := s.head
@@ -299,7 +342,7 @@ func (q *tableQuery) scan(fn func(string, RecordView) error) error {
 	if err != nil {
 		return err
 	}
-	if cause == nil {
+	if cause == nil && q.db != nil {
 		q.db.scanned(q.s.head, q.table.table.TableID, q.s.schemaID, rows)
 	}
 	return cause
@@ -431,6 +474,9 @@ type tableDelta struct {
 }
 
 func (q *tableQuery) projected() (*tableDelta, error) {
+	if q.db == nil {
+		return nil, nil
+	}
 	k := q.id('C', Hash32{})
 	a := &q.db.analytics
 	if v := a.memory(k); v != nil {
@@ -465,6 +511,9 @@ func (q *tableQuery) projected() (*tableDelta, error) {
 	}, nil)
 }
 func (q *tableQuery) stats() *tableStats {
+	if q.db == nil {
+		return &tableStats{}
+	}
 	return q.db.analytics.tableStats(q.table.table.TableID)
 }
 func (a *analyticsState) tableStats(id uint32) *tableStats {

@@ -224,3 +224,76 @@ func sequential(a, b []float32, metric string) float64 {
 	}
 	return d
 }
+
+func TestCheckedCosineMatchesReferenceBits(t *testing.T) {
+	rng := rand.New(rand.NewPCG(23, 5))
+	for _, n := range []int{256, 384} {
+		a, b := make([]float32, n), make([]float32, n)
+		for range 32 {
+			for i := range a {
+				a[i] = float32(rng.NormFloat64())
+				b[i] = float32(rng.NormFloat64())
+			}
+			dot, aa, bb := scalarCosine(a, b)
+			want := float32(1 - min(1, max(-1, dot/(math.Sqrt(aa)*math.Sqrt(bb)))))
+			got, e := CosineDistanceF32(a, b)
+			if e != nil || math.Float32bits(want) != math.Float32bits(got) {
+				t.Fatal(n, want, got, e)
+			}
+		}
+		for _, bad := range []float32{float32(math.Inf(-1)), float32(math.Inf(1)), float32(math.NaN())} {
+			for _, i := range []int{0, n - 1} {
+				a[i] = bad
+				for _, other := range []float32{0, -1, 1, bad} {
+					b[i] = other
+					if _, e := CosineDistanceF32(a, b); e != ErrInvalid {
+						t.Fatal(i, bad, other, e)
+					}
+				}
+				a[i], b[i] = 1, 1
+			}
+		}
+	}
+}
+func BenchmarkCheckedCosine(b *testing.B) {
+	for _, n := range []int{256, 384} {
+		x, y := make([]float32, n), make([]float32, n)
+		for i := range x {
+			x[i] = float32(i%13 + 1)
+			y[i] = float32(i%7 + 1)
+		}
+		b.Run(fmt.Sprintf("%d/SeparateValidation", n), func(b *testing.B) {
+			for b.Loop() {
+				if _, e := checked(x, y, Cosine); e != nil {
+					b.Fatal(e)
+				}
+			}
+		})
+		b.Run(fmt.Sprintf("%d/Distance", n), func(b *testing.B) {
+			for b.Loop() {
+				if _, e := CosineDistanceF32(x, y); e != nil {
+					b.Fatal(e)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkCheckedHamming(b *testing.B) {
+	for _, dimension := range []int{256, 384} {
+		x, y := make([]uint64, dimension/64), make([]uint64, dimension/64)
+		for i := range x {
+			x[i] = 0x9999753135798888 + uint64(i)
+			y[i] = 0x5555555555555555 - uint64(i)
+		}
+		want := hamScalar(x, y)
+		b.Run(strconv.Itoa(dimension), func(b *testing.B) {
+			for b.Loop() {
+				got, err := HammingU64(x, y, dimension)
+				if err != nil || got != want {
+					b.Fatal(got, err)
+				}
+			}
+		})
+	}
+}

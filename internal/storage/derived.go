@@ -81,3 +81,19 @@ func ownDerived(path string, create bool) (File, error) {
 	}
 	return owned, err
 }
+
+func (OSFS) RemoveDerived(file File) error {
+	owners.Lock()
+	defer owners.Unlock()
+	f, ok := file.(*osFile)
+	if !ok || !f.derived {
+		return os.ErrInvalid
+	}
+	if err := checkTarget(f, f.path); err != nil {
+		return err
+	}
+	if err := os.Remove(f.path); err != nil {
+		return err
+	}
+	return syncDirectory(filepath.Dir(f.path))
+}

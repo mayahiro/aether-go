@@ -144,13 +144,28 @@ func NewStaticEmbedder(data []byte) (*StaticEmbedder, error) {
 }
 
 // Hash returns the BLAKE3 digest of the model file.
-func (m *StaticEmbedder) Hash() Hash32 { return Hash32(m.model.Hash()) }
+func (m *StaticEmbedder) Hash() Hash32 {
+	if m == nil || m.model == nil {
+		return Hash32{}
+	}
+	return Hash32(m.model.Hash())
+}
 
 // Dimension returns the number of output components.
-func (m *StaticEmbedder) Dimension() int { return m.model.Dimension() }
+func (m *StaticEmbedder) Dimension() int {
+	if m == nil || m.model == nil {
+		return 0
+	}
+	return m.model.Dimension()
+}
 
 // Embed returns an owned unit vector, or nil when no direction can be computed.
-func (m *StaticEmbedder) Embed(text string) []float32 { return m.model.Embed(text) }
+func (m *StaticEmbedder) Embed(text string) []float32 {
+	if m == nil || m.model == nil {
+		return nil
+	}
+	return m.model.Embed(text)
+}
 
 // EncodeVector returns owned little-endian binary32 bytes for a direct vector column.
 func EncodeVector(values []float32, dimension int, metric string) ([]byte, error) {

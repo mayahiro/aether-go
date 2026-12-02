@@ -30,7 +30,7 @@ Align the following sections to eight bytes with zero padding. The key section c
 | 6 | n+1 uint32 offsets and concatenated values |
 | 7 | uint32 dictionary count, dictionary offsets and bytes, then n uint16 codes in row order |
 
-Integer NULL placeholders use the group's ordered minimum. Strings use the canonical sorted unique non-NULL dictionary. Compare aligned sizes and select the smaller encoding, with ties going to codec 1 or 6. Groups accept at most 65,536 rows. Their total aligned size and each variable region must fit uint32.
+Integer NULL placeholders use the group's ordered minimum. String and bytes columns use equal adjacent offsets for NULL in codec 6, or code zero in codec 7. The NULL bitmap distinguishes these placeholders from present empty values. The dictionary contains sorted unique non-NULL values. Compare aligned sizes and select the smaller encoding, with ties going to codec 1 or 6. Groups accept at most 65,536 rows. Their total aligned size and each variable region must fit uint32.
 
 ## AEMB version one
 

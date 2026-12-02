@@ -1,0 +1,55 @@
+{
+  "spec_version": 1,
+  "schema_version": 1,
+  "package": "store",
+  "tables": [
+    {
+      "id": 1,
+      "name": "Order",
+      "primary_key": {
+        "source": "collection_key",
+        "type": "bytes"
+      },
+      "fields": [
+        {
+          "id": 0,
+          "name": "id",
+          "type": "string",
+          "nullable": false
+        },
+        {
+          "id": 1,
+          "name": "amount",
+          "type": "int64",
+          "nullable": false
+        },
+        {
+          "id": 2,
+          "name": "note",
+          "type": "string",
+          "nullable": true
+        },
+        {
+          "id": 3,
+          "name": "embedding",
+          "type": "bytes",
+          "nullable": true
+        }
+      ]
+    }
+  ],
+  "search": [
+    {
+      "version": 1,
+      "table_id": 1,
+      "indexed_fts": [
+        2
+      ],
+      "vector": {
+        "field": 3,
+        "dimension": 2,
+        "metric": "cosine"
+      }
+    }
+  ]
+}

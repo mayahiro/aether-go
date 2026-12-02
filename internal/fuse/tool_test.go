@@ -1,0 +1,191 @@
+package fuse
+
+import (
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"slices"
+	"strings"
+	"testing"
+)
+
+func TestVersionAndResponse(t *testing.T) {
+	release, e := version("compile version go1.27.4\n", []byte("one"), true)
+	if e != nil || !strings.Contains(release, "aether-fuse=") {
+		t.Fatal(release, e)
+	}
+	a, _ := version("compile version devel x buildID=a/b", []byte("one"), true)
+	b, _ := version("compile version devel x buildID=a/b", []byte("two"), true)
+	if a == b || !strings.Contains(a, " buildID=a/") || strings.HasSuffix(a, "/b") {
+		t.Fatal(a, b)
+	}
+	if _, e := version("compile version devel x", nil, true); e == nil {
+		t.Fatal("invalid identity")
+	}
+	if _, e := version("link version x", nil, false); e == nil {
+		t.Fatal("wrong tool")
+	}
+	if args := splitArgs("  -p 'a b' \"a\\\"b\" '' a\\ b\n"); !slices.Equal(args, []string{"-p", "a b", "a\"b", "", "a b"}) {
+		t.Fatal(args)
+	}
+}
+func TestExternalToolchain(t *testing.T) {
+	root, e := filepath.Abs("../..")
+	if e != nil {
+		t.Fatal(e)
+	}
+	d := t.TempDir()
+	client := filepath.Join(d, "client")
+	pkg := filepath.Join(client, "model")
+	if e = os.MkdirAll(pkg, 0700); e != nil {
+		t.Fatal(e)
+	}
+	bin := filepath.Join(d, "aether-fuse")
+	gen := filepath.Join(d, "aether-gen")
+	if runtime.GOOS == "windows" {
+		bin += ".exe"
+		gen += ".exe"
+	}
+	write := func(p, s string) {
+		t.Helper()
+		if e := os.WriteFile(p, []byte(s), 0600); e != nil {
+			t.Fatal(e)
+		}
+	}
+	execIn := func(dir string, cold bool, args ...string) (string, error) {
+		t.Helper()
+		c := exec.CommandContext(t.Context(), args[0], args[1:]...)
+		c.Dir = dir
+		c.Env = append(os.Environ(), "GOWORK=off", "GOTOOLCHAIN=local", "GOPROXY=off", "CGO_ENABLED=0", "AETHER_FUSE_DUMP=1")
+		if cold {
+			c.Env = append(c.Env, "GOCACHE="+filepath.Join(d, "cache"))
+		}
+		out, e := c.CombinedOutput()
+		return string(out), e
+	}
+	must := func(dir string, cold bool, args ...string) string {
+		t.Helper()
+		out, e := execIn(dir, cold, args...)
+		if e != nil {
+			t.Fatalf("%v: %v\n%s", args, e, out)
+		}
+		return out
+	}
+	must(root, false, "go", "build", "-o", bin, "./cmd/aether-fuse")
+	must(root, false, "go", "build", "-o", gen, "./cmd/aether-gen")
+	write(filepath.Join(client, "go.mod"), "module example.org/app\n\ngo 1.26\n\nrequire "+core+" v0.0.0\nreplace "+core+" => "+filepath.ToSlash(root)+"\n")
+	schema := filepath.Join(pkg, "input.json")
+	data, e := os.ReadFile(filepath.Join(root, "examples/orders/orders.aether.schema.json"))
+	if e != nil {
+		t.Fatal(e)
+	}
+	write(schema, string(data))
+	generate := func(extra ...string) {
+		args := []string{gen, "--in", schema, "--out", filepath.Join(pkg, "store.go")}
+		must(client, false, append(args, extra...)...)
+	}
+	generate()
+	generate("--check")
+	source := filepath.Join(client, "client.go")
+	header := "package app\nimport (m \"example.org/app/model\"; a \"" + core + "\")\n"
+	good := "func rows(s a.Snapshot)int{n:=0;for _,e:=range m.Orders(s).Filter(m.OrderPrimaryKey.GE(\"a\")).Iter(){if e!=nil{panic(e)};n++};return n}\n"
+	only := filepath.Join(client, "modelonly")
+	if e = os.Mkdir(only, 0700); e != nil {
+		t.Fatal(e)
+	}
+	write(filepath.Join(only, "reader.go"), "package modelonly\nimport m \"example.org/app/model\"\nfunc read(){for range m.Orders(nil).AllowFullScan().Where(func(v m.OrderView)bool{return v.Amount()>=4}).Iter(){}}")
+	write(source, header+good)
+	testSrc := "package app_test\nimport(\"testing\";m \"example.org/app/model\"; a \"" + core + "\"; \"path/filepath\")\nfunc TestRead(t *testing.T){db,e:=a.Open(filepath.Join(t.TempDir(),\"db\"),&a.Options{FormatVersion:2});if e!=nil{t.Fatal(e)};defer db.Close();h,e:=db.Update(\"main\",func(tx a.WriteTx)error{if e:=m.RegisterSchema(tx);e!=nil{return e};return m.PutOrder(tx,m.Order{Key:\"a\",ID:\"z\",Amount:5})});if e!=nil{t.Fatal(e)};r,e:=db.SnapshotAt(h);if e!=nil{t.Fatal(e)};defer r.Close();seen:=0;for v,e:=range m.Orders(r).AllowFullScan().Where(func(v m.OrderView)bool{seen++;return v.ID()==\"z\"}).Iter(){if e!=nil||v.Key()!=\"a\"||v.Amount()!=5{t.Fatal(v,e)}};if seen!=1{t.Fatal(seen)}}"
+	write(filepath.Join(client, "client_test.go"), testSrc)
+	tool := "-toolexec=" + bin
+	must(client, false, "go", "build", ".")
+	must(client, false, "go", "test", ".")
+	dump := must(client, true, "go", "build", "-x", tool, ".")
+	if !strings.Contains(dump, ".FusedIter") {
+		t.Fatal("missing build transformation")
+	}
+	count := func(s string) int {
+		n := 0
+		for line := range strings.SplitSeq(s, "\n") {
+			if strings.Contains(line, bin) && strings.Contains(line, "/compile ") && strings.Contains(line, " -p example.org/app ") {
+				n++
+			}
+		}
+		return n
+	}
+	if count(dump) == 0 || count(must(client, true, "go", "build", "-x", tool, ".")) != 0 {
+		t.Fatal("unexpected compiler cache behavior")
+	}
+	if out := must(client, true, "go", "build", tool, "./modelonly"); !strings.Contains(out, ".FusedIter") || !strings.Contains(out, ".FusedWhere") {
+		t.Fatal("failed to detect generated-only import", out)
+	}
+	alt := filepath.Join(d, "alternate-fuse")
+	must(root, false, "go", "build", "-ldflags=-s -w", "-o", alt, "./cmd/aether-fuse")
+	if output := must(client, true, "go", "build", "-x", "-toolexec="+alt, "."); !strings.Contains(output, " -p example.org/app ") {
+		t.Fatal("compiler cache survived wrapper content change")
+	}
+	if v := must(client, true, "go", "test", "-trimpath", tool, "."); !strings.Contains(v, "client_test.go") || !strings.Contains(v, ".FusedIter") {
+		t.Fatal("missing test transformation")
+	}
+	write(source, header+strings.Replace(good, "n++", "n+=2", 1))
+	if count(must(client, true, "go", "build", "-x", tool, ".")) == 0 {
+		t.Fatal("cached changed query")
+	}
+	cases := []struct{ body, reason string }{
+		{"for range m.Orders(s).Iter(){}", "full table scan"},
+		{"m.Orders(s).MatchFTS(m.OrderFieldID,\"x\")", "not indexed for FTS"},
+		{"m.Orders(s).NearVector(m.OrderFieldNote,[]float32{1,0})", "not indexed for Vector"},
+		{"m.Orders(s).NearVector(m.OrderFieldEmbedding,[]float32{1})", "vector dimension 1"},
+		{"var raw [3]float32; m.Orders(s).NearVector(m.OrderFieldEmbedding,raw[:])", "vector dimension 3"},
+		{"d.Update(\"main\",func(tx a.WriteTx)error{alias:=d;return alias.Close()})", "reentrant Close"},
+		{"d.Update(\"main\",func(tx a.WriteTx)error{_,e:=d.Update(\"main\",nil);return e})", "reentrant Update"},
+		{"alias:=tx;alias.Scan(nil,nil,func(a.Entry)bool{tx.Put(nil,nil);return false})", "mutation during scan"},
+		{"c,_:=tx.Table(1);alias:=c;alias.Scan(nil,nil,func([]byte,a.RecordView)bool{c.Delete(nil);return false})", "mutation during scan"},
+		{"m.OrdersTx(tx).AllowFullScan().Iter()(func(m.OrderView,error)bool{tx.Delete(nil);return false})", "mutation during scan"},
+		{"alias:=tx;for range m.OrdersTx(alias).AllowFullScan().Iter(){m.DeleteOrder(tx,\"a\")}", "mutation during scan"},
+	}
+	for _, tc := range cases {
+		write(source, header+"func bad(s a.Snapshot,d *a.DB,tx a.WriteTx){\n"+tc.body+"\n}\nvar _=m.Order{}\n")
+		out, e := execIn(client, true, "go", "build", tool, ".")
+		if e == nil || !strings.Contains(out, tc.reason) || !regexp.MustCompile(`client.go:4:[0-9]+: aether-fuse:`).MatchString(out) {
+			t.Fatalf("%s: %s %v", tc.body, out, e)
+		}
+	}
+	write(source, header+good+"type other struct{};func(other)Close()error{return nil};func(other)Iter(){};func okay(d,second *a.DB){d.Update(\"main\",func(tx a.WriteTx)error{other{}.Iter();_=other{}.Close();return second.Close()})}")
+	must(client, true, "go", "build", tool, ".")
+	location := filepath.Join(client, "location_test.go")
+	write(location, "package app_test\nimport (m \"example.org/app/model\"; \"testing\";a \""+core+"\";\"path/filepath\")\nfunc TestLocation(t *testing.T){db,e:=a.Open(filepath.Join(t.TempDir(),\"db\"),&a.Options{FormatVersion:2});if e!=nil{t.Fatal(e)};defer db.Close();h,e:=db.Update(\"main\",func(tx a.WriteTx)error{if e:=m.RegisterSchema(tx);e!=nil{return e};return m.PutOrder(tx,m.Order{Key:\"k\"})});if e!=nil{t.Fatal(e)};snap,_:=db.SnapshotAt(h);defer snap.Close();\nfor range m.Orders(snap).AllowFullScan().Iter(){panic(\"location probe\")} }")
+	loc, err := execIn(client, true, "go", "test", "-trimpath", tool, "-run", "TestLocation", ".")
+	if err == nil || !strings.Contains(loc, "example.org/app/location_test.go:4") {
+		t.Fatalf("lost source location: %s", loc)
+	}
+	os.Remove(location)
+	data = []byte(strings.Replace(string(data), "\"dimension\": 2", "\"dimension\": 3", 1))
+	write(schema, string(data))
+	generate("--allow-search-change")
+	write(source, header+"func query(s a.Snapshot){m.Orders(s).NearVector(m.OrderFieldEmbedding,[]float32{1,0})}")
+	os.Remove(schema)
+	os.Remove(filepath.Join(pkg, "schema.lock.json"))
+	out, e := execIn(client, true, "go", "build", tool, ".")
+	if e == nil || !strings.Contains(out, "expected 3") {
+		t.Fatal("stale archive metadata", out, e)
+	}
+	write(source, header+good)
+	rsp := filepath.Join(d, "response")
+	write(rsp, "-V=full\n")
+	compiler := filepath.Join(runtime.GOROOT(), "pkg", "tool", runtime.GOOS+"_"+runtime.GOARCH, "compile")
+	if runtime.GOOS == "windows" {
+		compiler += ".exe"
+	}
+	if s := must(client, false, bin, compiler, "@"+rsp); !strings.Contains(s, "aether-fuse=") {
+		t.Fatal(s)
+	}
+	_, e = execIn(client, false, bin, compiler, "-unknown-aether-flag")
+	var exit *exec.ExitError
+	if !errors.As(e, &exit) {
+		t.Fatal("missing exit code", e)
+	}
+}

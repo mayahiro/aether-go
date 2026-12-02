@@ -1,0 +1,399 @@
+package ctl
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"maps"
+	"net/http"
+	"net/url"
+	"os"
+	"slices"
+	"strings"
+	"time"
+
+	a "github.com/mayahiro/aether-go"
+	"github.com/mayahiro/aether-go/httpcas"
+	"github.com/mayahiro/aether-go/internal/derived"
+	"github.com/mayahiro/aether-go/internal/storage"
+	"github.com/mayahiro/aether-go/s3remote"
+)
+
+type usage string
+
+func (e usage) Error() string { return string(e) }
+
+type options struct {
+	cmd, action, db, table, at, branch, from, to, out, kind, definition, model, remote, endpoint, region string
+	limit, keep                                                                                          int
+	duration                                                                                             time.Duration
+	strict, json, all, partial                                                                           bool
+}
+
+func parse(args []string) (options, error) {
+	var x options
+	if len(args) < 1 {
+		return x, usage("expected a command and database path")
+	}
+	x.cmd, args = args[0], args[1:]
+	if x.cmd == "derived" || x.cmd == "sync" {
+		if len(args) < 1 {
+			return x, usage("missing action")
+		}
+		x.action, args = args[0], args[1:]
+	}
+	f := flag.NewFlagSet(x.cmd, flag.ContinueOnError)
+	f.SetOutput(io.Discard)
+	str := func(dst *string, name, def string) { f.StringVar(dst, name, def, name) }
+	f.BoolVar(&x.json, "json", false, "JSON output")
+	table := func() { str(&x.table, "table", "") }
+	at := func() { str(&x.at, "at", "main") }
+	def := func() { str(&x.definition, "definition", "") }
+	branch := func() { str(&x.branch, "branch", "main") }
+	switch x.cmd {
+	case "inspect":
+		table()
+		at()
+		def()
+	case "verify":
+		f.BoolVar(&x.strict, "strict", false, "complete closure")
+	case "branches":
+	case "log":
+		branch()
+		f.IntVar(&x.limit, "limit", 20, "maximum commits")
+	case "diff":
+		str(&x.from, "from", "")
+		str(&x.to, "to", "")
+		table()
+		f.IntVar(&x.limit, "limit", 100, "maximum changes")
+	case "export":
+		table()
+		at()
+		str(&x.out, "out", "")
+	case "compact":
+		f.BoolVar(&x.all, "keep-all", false, "retain all history")
+		f.IntVar(&x.keep, "keep-last", 0, "commit count")
+		f.DurationVar(&x.duration, "keep-duration", 0, "history duration")
+	case "derived":
+		if x.action != "rebuild" && x.action != "clean" {
+			return x, usage("expected derived rebuild or clean")
+		}
+		table()
+		at()
+		def()
+		if x.action == "rebuild" {
+			str(&x.kind, "kind", "all")
+			str(&x.model, "model", "")
+		}
+	case "sync":
+		if !slices.Contains([]string{"status", "push", "pull"}, x.action) {
+			return x, usage("expected sync status, push or pull")
+		}
+		branch()
+		str(&x.remote, "remote", "")
+		str(&x.endpoint, "endpoint", os.Getenv("AWS_ENDPOINT_URL"))
+		str(&x.region, "region", os.Getenv("AWS_REGION"))
+		if x.action == "pull" {
+			f.BoolVar(&x.partial, "partial", false, "fetch partial history")
+		}
+	default:
+		return x, usage("unknown command " + x.cmd)
+	}
+	if e := f.Parse(args); e != nil {
+		return x, usage(e.Error())
+	}
+	if f.NArg() != 1 {
+		return x, usage("expected one database path after flags")
+	}
+	x.db = f.Arg(0)
+	if x.cmd == "derived" && x.action == "clean" && x.table == "" {
+		var scoped bool
+		f.Visit(func(f *flag.Flag) {
+			if f.Name == "at" || f.Name == "definition" || f.Name == "table" {
+				scoped = true
+			}
+		})
+		if scoped {
+			return x, usage("scoped clean requires --table")
+		}
+	}
+	switch {
+	case x.limit < 0 || x.keep < 0 || x.duration < 0 || x.all && (x.keep > 0 || x.duration > 0):
+		return x, usage("negative or conflicting limit")
+	case x.cmd == "diff" && (x.from == "" || x.to == ""):
+		return x, usage("diff requires --from and --to")
+	case x.cmd == "export" && (x.out == "" || x.table == ""):
+		return x, usage("export requires --out and --table")
+	case x.cmd == "derived" && x.action == "rebuild":
+		if x.table == "" || !slices.Contains([]string{"all", "columnar", "fts", "vector"}, x.kind) || x.kind != "columnar" && x.definition == "" {
+			return x, usage("rebuild requires --table, a valid --kind and a search --definition for indexed kinds")
+		}
+	case x.cmd == "sync" && x.remote == "":
+		return x, usage("sync requires --remote")
+	}
+	return x, nil
+}
+func (x options) loadDefinition() (*a.SearchDefinition, error) {
+	if x.definition == "" {
+		return nil, nil
+	}
+	b, e := os.ReadFile(x.definition)
+	if e != nil {
+		return nil, e
+	}
+	var d a.SearchDefinition
+	e = json.Unmarshal(b, &d)
+	return &d, e
+}
+
+type bearer struct{ token string }
+
+func (b bearer) RoundTrip(r *http.Request) (*http.Response, error) {
+	r = r.Clone(r.Context())
+	r.Header.Set("Authorization", "Bearer "+b.token)
+	return http.DefaultTransport.RoundTrip(r)
+}
+func (x options) client() (a.Remote, error) {
+	u, e := url.Parse(x.remote)
+	if e != nil || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return nil, usage("invalid remote URL")
+	}
+	if u.Scheme == "s3" {
+		region := x.region
+		if region == "" {
+			region = "us-east-1"
+		}
+		endpoint := x.endpoint
+		if endpoint == "" {
+			endpoint = "https://s3." + region + ".amazonaws.com"
+		}
+		return s3remote.NewClient(s3remote.Config{Endpoint: endpoint, Region: region, Bucket: u.Host, Prefix: strings.TrimPrefix(u.Path, "/"), PathStyle: x.endpoint != "", Credentials: s3remote.Credentials{AccessKeyID: os.Getenv("AWS_ACCESS_KEY_ID"), SecretAccessKey: os.Getenv("AWS_SECRET_ACCESS_KEY"), SessionToken: os.Getenv("AWS_SESSION_TOKEN")}})
+	}
+	var cfg httpcas.Config
+	if token := os.Getenv("AETHER_REMOTE_TOKEN"); token != "" {
+		cfg.HTTPClient = &http.Client{Transport: bearer{token}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	}
+	return httpcas.NewClient(x.remote, cfg)
+}
+
+var strictBoundary = errors.New("aether: incomplete closure at declared boundaries")
+
+func execute(ctx context.Context, x options) (value any, err error) {
+	var remote a.Remote
+	if x.cmd == "sync" {
+		remote, err = x.client()
+		if err != nil {
+			return nil, err
+		}
+	}
+	if x.cmd == "compact" && (x.keep > 0 || x.duration > 0) {
+		return nil, a.ErrRetentionUnsupported
+	}
+	if x.cmd != "compact" && (x.cmd != "sync" || x.action == "status") && x.cmd != "derived" {
+		o, e := storage.Observe(ctx, x.db)
+		if e != nil {
+			return nil, e
+		}
+		defer o.Close()
+		switch x.cmd {
+		case "inspect":
+			return inspect(o, x)
+		case "verify":
+			b := boundaries(o)
+			r := obj{"boundaries": b, "generation": o.Generation}
+			if x.strict && len(b) > 0 {
+				return r, strictBoundary
+			}
+			return r, nil
+		case "branches":
+			return branches(o)
+		case "log":
+			return history(o, x)
+		case "diff":
+			return diff(o, x)
+		case "export":
+			return export(o, x)
+		case "sync":
+			return status(ctx, o, x, remote)
+		}
+	}
+	var target a.QueryTarget
+	var id uint32
+	var keys map[string]a.Hash32
+	var model *a.StaticEmbedder
+	def, e := x.loadDefinition()
+	if e != nil {
+		return nil, e
+	}
+	if x.cmd == "derived" && x.table != "" {
+		e = func() error {
+			o, e := storage.Observe(ctx, x.db)
+			if e != nil {
+				return e
+			}
+			defer o.Close()
+			h, e := resolve(o, x.at)
+			if e != nil {
+				return e
+			}
+			t, sh, e := selected(o, h, x)
+			if e != nil {
+				return e
+			}
+			id = t.TableID
+			target = a.QueryTarget{Commit: h}
+			keys, e = a.DerivedIndexKeys(h, sh, id, def)
+			if e == nil && x.action == "clean" && def == nil {
+				for k, c := range derived.Inspect(x.db, o.File) {
+					if c == derived.Key(h) && k != derived.Key(keys["columnar"]) {
+						return errors.New("search --definition required to identify derived entries")
+					}
+				}
+			}
+			return e
+		}()
+		if e != nil {
+			return nil, e
+		}
+		if x.model != "" {
+			raw, e := os.ReadFile(x.model)
+			if e != nil {
+				return nil, e
+			}
+			model, e = a.NewStaticEmbedder(raw)
+			if e != nil {
+				return nil, e
+			}
+		}
+	}
+	if x.cmd != "sync" || x.action != "pull" {
+		if _, e = os.Stat(x.db); e != nil {
+			return nil, e
+		}
+	}
+	db, e := a.Open(x.db, &a.Options{FormatVersion: 2})
+	if e != nil {
+		return nil, e
+	}
+	defer func() { err = errors.Join(err, db.Close()) }()
+	switch x.cmd {
+	case "compact":
+		return db.Compact(ctx, a.RetentionPolicy{KeepAllHistory: true})
+	case "derived":
+		if x.action == "clean" {
+			return obj{"table": x.table}, db.CleanDerived(keys)
+		}
+		return obj{"commit": address(target.Commit), "table": x.table}, db.RebuildDerived(ctx, target, id, x.kind, def, model)
+	case "sync":
+		var result a.SyncResult
+		if x.action == "push" {
+			result, e = db.Push(ctx, remote, x.branch, a.SyncOptions{})
+		} else {
+			var opts a.SyncOptions
+			if x.partial {
+				opts.Mode = a.SyncPartial
+			}
+			result, e = db.Pull(ctx, remote, x.branch, opts)
+		}
+		r := obj{"branch": x.branch, "local_head": address(result.LocalHead), "operation_id": result.Remote.Version}
+		var unknown *a.SyncOutcomeUnknownError
+		if errors.As(e, &unknown) {
+			r["operation_id"] = unknown.Version
+		}
+		return r, e
+	}
+	return nil, usage("unknown command")
+}
+func kind(e error) string {
+	for _, v := range []struct {
+		e error
+		k string
+	}{{a.ErrRetentionUnsupported, "retention_unsupported"}, {a.ErrRefConflict, "ref_conflict"}, {a.ErrSyncOutcomeUnknown, "sync_outcome_unknown"}, {a.ErrCorrupt, "corrupt"}, {os.ErrNotExist, "not_found"}, {a.ErrChunkNotFound, "missing_chunk"}, {a.ErrModelMismatch, "model_mismatch"}, {strictBoundary, "incomplete_closure"}} {
+		if errors.Is(e, v.e) {
+			return v.k
+		}
+	}
+	return "execution"
+}
+func Run(ctx context.Context, args []string, out, stderr io.Writer) int {
+	x, e := parse(args)
+	jsonMode := x.json || slices.Contains(args, "--json") || slices.Contains(args, "-json")
+	var result any
+	if e == nil {
+		result, e = execute(ctx, x)
+	}
+	code := 0
+	state := obj{"ok": e == nil, "result": result}
+	if e != nil {
+		code = 1
+		k := kind(e)
+		var arg usage
+		if errors.As(e, &arg) {
+			code = 2
+			k = "arguments"
+		} else if errors.Is(e, strictBoundary) {
+			code = 3
+		}
+		state["error"] = obj{"kind": k, "message": e.Error()}
+	}
+	if jsonMode {
+		if json.NewEncoder(out).Encode(state) != nil {
+			return 1
+		}
+	} else if e != nil {
+		fmt.Fprintln(stderr, e)
+	} else {
+		if human(out, result) != nil {
+			return 1
+		}
+	}
+	return code
+}
+
+func human(w io.Writer, v any) error {
+	b, e := json.Marshal(v)
+	if e != nil {
+		return e
+	}
+	var data any
+	d := json.NewDecoder(strings.NewReader(string(b)))
+	d.UseNumber()
+	if e = d.Decode(&data); e != nil {
+		return e
+	}
+	var lines func(any, string) error
+	lines = func(v any, indent string) error {
+		switch x := v.(type) {
+		case map[string]any:
+			for _, k := range slices.Sorted(maps.Keys(x)) {
+				if _, e := fmt.Fprintf(w, "%s%s  ", indent, k); e != nil {
+					return e
+				}
+				if e := lines(x[k], indent+"  "); e != nil {
+					return e
+				}
+			}
+		case []any:
+			if len(x) == 0 {
+				_, e := fmt.Fprintln(w, "[]")
+				return e
+			}
+			for _, row := range x {
+				if _, e := fmt.Fprintln(w); e != nil {
+					return e
+				}
+				if e := lines(row, indent); e != nil {
+					return e
+				}
+			}
+		default:
+			_, e := fmt.Fprintln(w, v)
+			return e
+		}
+		return nil
+	}
+	return lines(data, "")
+}

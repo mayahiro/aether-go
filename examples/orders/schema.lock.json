@@ -1,0 +1,66 @@
+{
+  "lock_version": 1,
+  "schemas": [
+    {
+      "version": 1,
+      "tables": [
+        {
+          "id": 1,
+          "name": "Order",
+          "fields": [
+            {
+              "id": 0,
+              "name": "id",
+              "type": "string",
+              "nullable": false,
+              "deprecated": false
+            },
+            {
+              "id": 1,
+              "name": "amount",
+              "type": "int64",
+              "nullable": false,
+              "deprecated": false
+            },
+            {
+              "id": 2,
+              "name": "note",
+              "type": "string",
+              "nullable": true,
+              "deprecated": false
+            },
+            {
+              "id": 3,
+              "name": "embedding",
+              "type": "bytes",
+              "nullable": true,
+              "deprecated": false
+            }
+          ]
+        }
+      ],
+      "hash": "87fecf8a339d15afb770553129cfed6fa6bdb3c02f03e570368a14ec73f94661"
+    }
+  ],
+  "primary_keys": [
+    {
+      "table_id": 1,
+      "source": "collection_key",
+      "type": "bytes"
+    }
+  ],
+  "search": [
+    {
+      "version": 1,
+      "table_id": 1,
+      "indexed_fts": [
+        2
+      ],
+      "vector": {
+        "field": 3,
+        "dimension": 2,
+        "metric": "cosine"
+      }
+    }
+  ]
+}

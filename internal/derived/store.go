@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"maps"
 	"math"
 	"os"
 	"slices"
@@ -33,11 +34,13 @@ var le = binary.LittleEndian
 var invalid = errors.New("aether: invalid derived cache")
 
 type Store struct {
-	mu      sync.Mutex
-	fs      FS
-	file    storage.File
-	h       header
-	entries map[Key]extent
+	mu         sync.Mutex
+	collecting sync.Mutex
+	pinned     storage.File
+	fs         FS
+	file       storage.File
+	h          header
+	entries    map[Key]extent
 }
 
 func encode(h header) []byte {
@@ -72,12 +75,12 @@ func decode(b []byte, size int64) (header, bool) {
 	return h, h.generation > 0 && h.root >= start && h.root%8 == 0 && h.length%112 == 0 && h.root <= uint64(size) && h.length <= uint64(size)-h.root && h.tail == h.root+h.length
 }
 func Open(fs FS, path string, main storage.File) *Store {
-	return openStore(fs, path, main, true)
+	return openStore(fs, path, main, true, false)
 }
 func OpenExisting(fs FS, path string, main storage.File) *Store {
-	return openStore(fs, path, main, false)
+	return openStore(fs, path, main, false, false)
 }
-func openStore(fs FS, path string, main storage.File, create bool) *Store {
+func openStore(fs FS, path string, main storage.File, create, readOnly bool) *Store {
 	if fs == nil {
 		return nil
 	}
@@ -169,12 +172,12 @@ func openStore(fs FS, path string, main storage.File, create bool) *Store {
 		if !ok {
 			continue
 		}
-		if fs.RecoverCompact(f) != nil {
+		if !readOnly && fs.RecoverCompact(f) != nil {
 			break
 		}
 		s.h = h
 		s.entries = entries
-		if owner.File != h.owner.File || owner.Parent != h.owner.Parent || owner.Name != h.owner.Name {
+		if !readOnly && (owner.File != h.owner.File || owner.Parent != h.owner.Parent || owner.Name != h.owner.Name) {
 			s.rebind(owner)
 		}
 		return s
@@ -229,7 +232,9 @@ func (s *Store) Rebind(main storage.File) {
 }
 func (s *Store) disable() {
 	if s.file != nil {
-		s.file.Close()
+		if s.file != s.pinned {
+			s.file.Close()
+		}
 		s.file = nil
 	}
 }
@@ -242,16 +247,8 @@ func (s *Store) Close() {
 	s.disable()
 }
 func (s *Store) Get(k Key) []byte {
-	if s == nil {
-		return nil
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.read(k)
-}
-func (s *Store) read(k Key) []byte {
 	var out []byte
-	s.visit(k, func(raw []byte) bool { out = bytes.Clone(raw); return true })
+	s.Load(k, func(raw []byte) bool { out = bytes.Clone(raw); return true })
 	return out
 }
 func (s *Store) Load(k Key, fn func([]byte) bool) bool {
@@ -259,64 +256,51 @@ func (s *Store) Load(k Key, fn func([]byte) bool) bool {
 		return false
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.visit(k, fn)
-}
-func (s *Store) visit(k Key, fn func([]byte) bool) bool {
 	e, ok := s.entries[k]
 	if !ok || !s.safe() {
+		s.mu.Unlock()
 		return false
 	}
 	m, err := s.file.MapReadOnly(int64(e.Offset + e.Length))
+	s.mu.Unlock()
 	if err != nil {
 		return false
 	}
 	defer m.Close()
 	raw := m.Bytes()[e.Offset : e.Offset+e.Length]
-	if blake3.Sum256(raw) != e.Sum {
-		return false
-	}
-	return fn(raw)
+	return blake3.Sum256(raw) == e.Sum && fn(raw)
 }
-func (s *Store) Put(k, commit Key, raw []byte) {
+func (s *Store) Put(k, commit Key, raw []byte) bool {
 	if s == nil {
-		return
+		return false
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.safe() {
-		return
+		return false
 	}
 	h := s.h
 	off := h.tail
 	end := off + uint64(len(raw))
 	root := (end + 7) &^ 7
 	if root > math.MaxInt64 || root < off {
-		return
+		return false
 	}
 	if storage.WriteAt(s.file, raw, int64(off)) != nil {
 		s.disable()
-		return
+		return false
 	}
 	if root > end {
 		if storage.WriteAt(s.file, make([]byte, root-end), int64(end)) != nil {
 			s.disable()
-			return
+			return false
 		}
 	}
 	s.entries[k] = extent{off, uint64(len(raw)), blake3.Sum256(raw), commit}
-	dir := make([]byte, 0, 112*len(s.entries))
-	for _, key := range sortedKeys(s.entries) {
-		v := s.entries[key]
-		dir = append(dir, key[:]...)
-		dir = append(dir, v.Commit[:]...)
-		dir = le.AppendUint64(dir, v.Offset)
-		dir = le.AppendUint64(dir, v.Length)
-		dir = append(dir, v.Sum[:]...)
-	}
+	dir := directory(s.entries)
 	if storage.WriteAt(s.file, dir, int64(root)) != nil {
 		s.disable()
-		return
+		return false
 	}
 	h.root = root
 	h.length = uint64(len(dir))
@@ -324,7 +308,21 @@ func (s *Store) Put(k, commit Key, raw []byte) {
 	h.sum = blake3.Sum256(dir)
 	if s.publish(h) != nil {
 		s.disable()
+		return false
 	}
+	return true
+}
+func directory(entries map[Key]extent) []byte {
+	dir := make([]byte, 0, 112*len(entries))
+	for _, key := range sortedKeys(entries) {
+		v := entries[key]
+		dir = append(dir, key[:]...)
+		dir = append(dir, v.Commit[:]...)
+		dir = le.AppendUint64(dir, v.Offset)
+		dir = le.AppendUint64(dir, v.Length)
+		dir = append(dir, v.Sum[:]...)
+	}
+	return dir
 }
 func sortedKeys(entries map[Key]extent) []Key {
 	keys := make([]Key, 0, len(entries))
@@ -346,59 +344,139 @@ func (s *Store) Has(k Key) bool {
 }
 
 func (s *Store) Collect(live func(Key) bool) {
+	s.FilterEntries(func(_ Key, c Key) bool { return live(c) })
+}
+func (s *Store) FilterEntries(keep func(Key, Key) bool) error {
 	if s == nil {
-		return
+		return nil
+	}
+	s.collecting.Lock()
+	defer s.collecting.Unlock()
+	s.mu.Lock()
+	if !s.safe() {
+		s.mu.Unlock()
+		return invalid
+	}
+	src, base, entries := s.file, s.h, maps.Clone(s.entries)
+	s.pinned = src
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.pinned = nil
+		if s.file != src {
+			src.Close()
+		}
+	}()
+	before := len(entries)
+	for k, e := range entries {
+		if !keep(k, e.Commit) {
+			delete(entries, k)
+		}
+	}
+	if len(entries) == before {
+		return nil
+	}
+	work, err := s.fs.BeginCompact(src)
+	if err != nil {
+		return err
+	}
+	defer work.Cleanup()
+	candidate := work.Candidate()
+	installed := false
+	defer func() {
+		if !installed {
+			candidate.Close()
+		}
+	}()
+	mapping, err := src.MapReadOnly(int64(base.tail))
+	if err != nil {
+		return err
+	}
+	defer mapping.Close()
+	offset := uint64(start)
+	for _, k := range sortedKeys(entries) {
+		e := entries[k]
+		raw := mapping.Bytes()[e.Offset : e.Offset+e.Length]
+		if blake3.Sum256(raw) != e.Sum {
+			delete(entries, k)
+			continue
+		}
+		if err = storage.WriteAt(candidate, raw, int64(offset)); err != nil {
+			return err
+		}
+		e.Offset = offset
+		entries[k] = e
+		offset = (offset + e.Length + 7) &^ 7
+	}
+	dir := directory(entries)
+	h := header{generation: 1, root: offset, length: uint64(len(dir)), tail: offset + uint64(len(dir)), owner: base.owner, sum: blake3.Sum256(dir)}
+	if err = candidate.Truncate(int64(h.tail)); err != nil {
+		return err
+	}
+	if err = storage.WriteAt(candidate, dir, int64(h.root)); err != nil {
+		return err
+	}
+	if err = storage.WriteAt(candidate, encode(h), block); err != nil {
+		return err
+	}
+	h.generation++
+	if err = storage.WriteAt(candidate, encode(h), 0); err != nil {
+		return err
+	}
+	if err = candidate.Sync(); err != nil {
+		return err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.safe() {
-		return
-	}
-	needed := false
-	for _, e := range s.entries {
-		if !live(e.Commit) {
-			needed = true
-			break
-		}
-	}
-	if !needed {
-		return
-	}
-	work, err := s.fs.BeginCompact(s.file)
-	if err != nil {
-		return
-	}
-	defer work.Cleanup()
-	next := &Store{fs: s.fs, file: work.Candidate(), entries: map[Key]extent{}, h: header{root: start, tail: start, owner: s.h.owner, sum: blake3.Sum256(nil)}}
-	defer func() {
-		if next.file != nil {
-			next.file.Close()
-		}
-	}()
-	if next.file.Truncate(start) != nil || next.publish(next.h) != nil || next.publish(next.h) != nil {
-		return
-	}
-	for _, k := range sortedKeys(s.entries) {
-		e := s.entries[k]
-		if !live(e.Commit) {
-			continue
-		}
-		if raw := s.read(k); raw != nil {
-			next.Put(k, e.Commit, raw)
-			if next.file == nil {
-				return
-			}
-		}
+	if s.file != src || s.h != base || !s.safe() {
+		return errors.New("aether: derived generation changed")
 	}
 	if err = work.Replace(); err != nil {
 		if errors.Is(err, storage.ErrCompactUnknown) {
 			s.disable()
 		}
-		return
+		return err
+	}
+	s.file = candidate
+	s.h = h
+	s.entries = entries
+	installed = true
+	return nil
+}
+func (s *Store) Remove() error {
+	if s == nil {
+		return invalid
+	}
+	s.collecting.Lock()
+	defer s.collecting.Unlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	fs, ok := s.fs.(interface{ RemoveDerived(storage.File) error })
+	if !ok || !s.safe() {
+		return invalid
+	}
+	if err := fs.RemoveDerived(s.file); err != nil {
+		return err
 	}
 	s.disable()
-	s.file = next.file
-	next.file = nil
-	s.h = next.h
-	s.entries = next.entries
+	return nil
+}
+
+type observingFS struct{ storage.OSFS }
+
+func (observingFS) OpenExistingOwned(path string) (storage.File, error) {
+	return storage.OpenObservationFile(path)
+}
+func Inspect(path string, main storage.File) map[Key]Key {
+	s := openStore(observingFS{}, path, main, false, true)
+	if s == nil {
+		return nil
+	}
+	defer s.Close()
+	out := make(map[Key]Key, len(s.entries))
+	for k, e := range s.entries {
+		out[k] = e.Commit
+	}
+	return out
 }

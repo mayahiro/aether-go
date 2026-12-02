@@ -225,6 +225,13 @@ func (db *DB) compact(ctx context.Context) (stats CompactStats, err error) {
 }
 func (db *DB) replaceFile(ctx context.Context, upgrade bool) (stats CompactStats, err error) {
 	start := time.Now()
+	var maintain func()
+	defer func() {
+		if maintain != nil {
+			maintain()
+			stats.Duration = time.Since(start)
+		}
+	}()
 	if upgrade {
 		if err = db.writer.lockContext(ctx); err != nil {
 			return stats, err
@@ -262,9 +269,6 @@ func (db *DB) replaceFile(ctx context.Context, upgrade bool) (stats CompactStats
 		}
 		if e := work.Cleanup(); e != nil {
 			err = errors.Join(err, e)
-		}
-		if installed {
-			stats.Duration = time.Since(start)
 		}
 	}()
 	copy := storage.Copier{File: candidate}
@@ -335,7 +339,7 @@ func (db *DB) replaceFile(ctx context.Context, upgrade bool) (stats CompactStats
 				db.checkpoint("compact-before-publish")
 			}
 			db.physicalFile = &physicalFile{file: candidate}
-			db.analytics.replaced(db.physicalFile, next)
+			maintain = db.analytics.replaced(db.physicalFile, next)
 			db.current.Store(db.generation(next, names))
 			installed = true
 			db.jobMu.Lock()

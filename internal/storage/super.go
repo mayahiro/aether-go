@@ -62,7 +62,9 @@ func RecoverFormat(f File, format uint32) (*Store, map[string]Hash, error) {
 }
 
 func recoverFile(ctx context.Context, f File, expected *Super, format uint32) (*Store, map[string]Hash, error) {
-	recoverTail := expected == nil
+	return readGeneration(ctx, f, expected, format, expected == nil)
+}
+func readGeneration(ctx context.Context, f File, expected *Super, format uint32, recoverTail bool) (*Store, map[string]Hash, error) {
 	size, err := f.Size()
 	if err != nil {
 		return nil, nil, err

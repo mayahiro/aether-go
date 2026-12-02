@@ -190,9 +190,11 @@ func (t *transaction) stageTables(stage *storage.Stage) (Hash32, Hash32, error) 
 
 // Collection reads one table. Keys and rows returned by Scan are borrowed.
 type Collection struct {
-	snap  *snapshot
-	tx    *transaction
-	table *TableSchema
+	localOnly bool
+	typed     bool
+	snap      *snapshot
+	tx        *transaction
+	table     *TableSchema
 }
 
 // WriteCollection reads and mutates one table within an Update callback.
@@ -245,6 +247,15 @@ func (c Collection) active() error {
 	}
 	return ErrClosed
 }
+func (c Collection) localRead() bool {
+	return c.localOnly || c.typed && c.snap.db != nil && c.snap.db.closing.Load()
+}
+func (c Collection) reader() prolly.Reader {
+	if l, ok := c.snap.reader.(*lazy); ok && c.localRead() {
+		return localReader{l}
+	}
+	return c.snap.reader
+}
 func (c Collection) definition() *TableSchema {
 	if c.tx != nil {
 		return c.tx.schema.Table(c.table.TableID)
@@ -266,7 +277,7 @@ func (c Collection) Get(key []byte) (RecordView, bool, error) {
 	var ok bool
 	var err error
 	if c.snap != nil {
-		raw, ok, err = prolly.Get(c.snap.reader, c.snap.tableRoot, k)
+		raw, ok, err = prolly.Get(c.reader(), c.snap.tableRoot, k)
 	} else {
 		raw, ok, err = c.tx.rows.Get(k)
 	}
@@ -282,13 +293,13 @@ func (c Collection) Get(key []byte) (RecordView, bool, error) {
 
 // Scan visits primary keys in [start,end). Nil bounds cover the whole table.
 func (c Collection) Scan(start, end []byte, yield func([]byte, RecordView) bool) error {
-	if c.snap == nil || c.snap.db == nil || start != nil || end != nil {
+	if c.snap == nil || c.snap.db == nil || start != nil || end != nil || c.localRead() {
 		return c.scan(start, end, yield)
 	}
 	var count uint64
 	full := true
 	err := c.scan(nil, nil, func(k []byte, v RecordView) bool { count++; full = yield(k, v); return full })
-	if err == nil && full {
+	if err == nil && full && !c.localRead() {
 		c.snap.db.scanned(c.snap.head, c.table.TableID, c.snap.schemaID, count)
 	}
 	return err
@@ -329,7 +340,7 @@ func (c Collection) scan(start, end []byte, yield func([]byte, RecordView) bool)
 	if c.snap != nil {
 		var a, b [MaxKeyBytes]byte
 		lo, hi := bounds(a[:0], b[:0])
-		err = prolly.Scan(c.snap.reader, c.snap.tableRoot, lo, hi, visit)
+		err = prolly.Scan(c.reader(), c.snap.tableRoot, lo, hi, visit)
 	} else {
 		c.tx.scanning++
 		defer func() { c.tx.scanning-- }()
