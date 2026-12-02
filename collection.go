@@ -82,7 +82,7 @@ func (db *DB) snapshot(ctx context.Context, g *generation, h Hash32) (*snapshot,
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	s := &snapshot{g: g, head: h, reader: g.store}
+	s := &snapshot{db: db, g: g, head: h, reader: g.store}
 	if g.store.Flags&1 != 0 {
 		s.reader = db.lazyReader(ctx, g, h)
 	}
@@ -101,7 +101,8 @@ func (db *DB) snapshot(ctx context.Context, g *generation, h Hash32) (*snapshot,
 	}
 	s.root = v.Root()
 	s.tableRoot = v.TableRoot()
-	s.schema, err = loadSchema(s.reader, v.SchemaHash())
+	s.schemaID = v.SchemaHash()
+	s.schema, err = loadSchema(s.reader, s.schemaID)
 	return s, err
 }
 func (s *snapshot) Schema() (*Schema, error) {
@@ -281,6 +282,19 @@ func (c Collection) Get(key []byte) (RecordView, bool, error) {
 
 // Scan visits primary keys in [start,end). Nil bounds cover the whole table.
 func (c Collection) Scan(start, end []byte, yield func([]byte, RecordView) bool) error {
+	if c.snap == nil || c.snap.db == nil || start != nil || end != nil {
+		return c.scan(start, end, yield)
+	}
+	var count uint64
+	full := true
+	err := c.scan(nil, nil, func(k []byte, v RecordView) bool { count++; full = yield(k, v); return full })
+	if err == nil && full {
+		c.snap.db.scanned(c.snap.head, c.table.TableID, c.snap.schemaID, count)
+	}
+	return err
+}
+
+func (c Collection) scan(start, end []byte, yield func([]byte, RecordView) bool) error {
 	if err := c.active(); err != nil {
 		return err
 	}

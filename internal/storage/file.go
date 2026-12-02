@@ -50,6 +50,7 @@ var owners struct {
 }
 
 type osFile struct {
+	derived bool
 	*os.File
 	info      os.FileInfo
 	directory string
@@ -63,6 +64,10 @@ func (OSFS) OpenOwned(path string) (File, error) {
 	if err != nil {
 		return nil, err
 	}
+	return registerFile(path, f)
+}
+
+func registerFile(path string, f *os.File) (File, error) {
 	canonical, err := filepath.EvalSymlinks(path)
 	if err == nil {
 		canonical, err = filepath.Abs(canonical)

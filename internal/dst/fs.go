@@ -33,6 +33,8 @@ type op struct {
 }
 
 type inode struct {
+	symlink    string
+	id         uint64
 	data, disk []byte
 	pending    []op
 	owner      *file
@@ -42,6 +44,7 @@ type inode struct {
 }
 
 type FS struct {
+	directories          map[string]uint64
 	mu                   sync.Mutex
 	files                map[string]*inode
 	stable               map[string]*inode
@@ -71,6 +74,13 @@ func (f *FS) OpenOwned(name string) (storage.File, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	n := f.files[name]
+	for hops := 0; n != nil && n.symlink != ""; hops++ {
+		if hops >= 40 {
+			return nil, errors.New("symbolic link cycle")
+		}
+		name = n.symlink
+		n = f.files[name]
+	}
 	if n == nil {
 		n = &inode{}
 		f.files[name] = n
@@ -85,6 +95,9 @@ func (f *FS) OpenOwned(name string) (storage.File, error) {
 
 func (f *file) fire(point string) error {
 	if h := f.fs.Hook; h != nil {
+		if strings.HasSuffix(f.name, ".derived") {
+			point = "derived-" + point
+		}
 		if f.candidate {
 			point = "compact-file-" + point
 		}

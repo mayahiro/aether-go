@@ -156,6 +156,10 @@ type Clock interface {
 
 // Options overrides default OS storage and wall-clock timestamps.
 type Options struct {
+	// SearchDefinitions configures optional table-local search indexes.
+	SearchDefinitions []SearchDefinition
+	// Models maps application model names to immutable offline embedders.
+	Models map[string]*StaticEmbedder
 	// FormatVersion selects the format for a new database. Zero creates format one.
 	FormatVersion uint32
 	// Remote supplies the fetch source when opening a partial database.

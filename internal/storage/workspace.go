@@ -232,7 +232,12 @@ func (fs OSFS) BeginCompact(f File) (_ CompactWork, err error) {
 		}
 	}()
 	path := filepath.Join(dir, "candidate")
-	next, err := createCandidate(path)
+	var next *os.File
+	if o.derived {
+		next, err = openDerived(path, true)
+	} else {
+		next, err = createCandidate(path)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -254,7 +259,7 @@ func (fs OSFS) BeginCompact(f File) (_ CompactWork, err error) {
 	if err = next.Chmod(mode.Mode().Perm()); err != nil {
 		return nil, err
 	}
-	w := &workspace{dir: dir, target: o.path, old: o, next: &osFile{File: next, info: st, path: path}}
+	w := &workspace{dir: dir, target: o.path, old: o, next: &osFile{File: next, info: st, path: path, derived: o.derived}}
 	r := workRecord{Format: "aether-work-v1", ID: filepath.Base(dir), Target: filepath.Base(o.path)}
 	for _, item := range []struct {
 		path string

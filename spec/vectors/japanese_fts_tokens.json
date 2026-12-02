@@ -1,0 +1,187 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "input": "ＡＢＣ｡東京",
+      "normalized": "abc 東京",
+      "tokens": [
+        {
+          "kind": 1,
+          "word": "abc",
+          "pos": 0
+        },
+        {
+          "kind": 2,
+          "word": "東",
+          "pos": 4
+        },
+        {
+          "kind": 3,
+          "word": "東京",
+          "pos": 4
+        },
+        {
+          "kind": 2,
+          "word": "京",
+          "pos": 5
+        }
+      ]
+    },
+    {
+      "input": "ｶﾞ･ﾊﾟ  ゝゞ々ー",
+      "normalized": "ガ パ ゝゞ々ー",
+      "tokens": [
+        {
+          "kind": 2,
+          "word": "ガ",
+          "pos": 0
+        },
+        {
+          "kind": 2,
+          "word": "パ",
+          "pos": 2
+        },
+        {
+          "kind": 2,
+          "word": "ゝ",
+          "pos": 4
+        },
+        {
+          "kind": 3,
+          "word": "ゝゞ",
+          "pos": 4
+        },
+        {
+          "kind": 2,
+          "word": "ゞ",
+          "pos": 5
+        },
+        {
+          "kind": 3,
+          "word": "ゞ々",
+          "pos": 5
+        },
+        {
+          "kind": 2,
+          "word": "々",
+          "pos": 6
+        },
+        {
+          "kind": 3,
+          "word": "々ー",
+          "pos": 6
+        },
+        {
+          "kind": 2,
+          "word": "ー",
+          "pos": 7
+        }
+      ]
+    },
+    {
+      "input": "ﾞ東京都ﾟ",
+      "normalized": "東京都",
+      "tokens": [
+        {
+          "kind": 2,
+          "word": "東",
+          "pos": 0
+        },
+        {
+          "kind": 3,
+          "word": "東京",
+          "pos": 0
+        },
+        {
+          "kind": 2,
+          "word": "京",
+          "pos": 1
+        },
+        {
+          "kind": 3,
+          "word": "京都",
+          "pos": 1
+        },
+        {
+          "kind": 2,
+          "word": "都",
+          "pos": 2
+        }
+      ]
+    },
+    {
+      "input": "x都9",
+      "normalized": "x都9",
+      "tokens": [
+        {
+          "kind": 1,
+          "word": "x",
+          "pos": 0
+        },
+        {
+          "kind": 2,
+          "word": "都",
+          "pos": 1
+        },
+        {
+          "kind": 1,
+          "word": "9",
+          "pos": 2
+        }
+      ]
+    },
+    {
+      "input": "ㇰ𲎰",
+      "normalized": "ㇰ𲎰",
+      "tokens": [
+        {
+          "kind": 2,
+          "word": "ㇰ",
+          "pos": 0
+        },
+        {
+          "kind": 3,
+          "word": "ㇰ𲎰",
+          "pos": 0
+        },
+        {
+          "kind": 2,
+          "word": "𲎰",
+          "pos": 1
+        }
+      ]
+    },
+    {
+      "input": "｡ﾞ",
+      "normalized": "",
+      "tokens": []
+    }
+  ],
+  "phrases": [
+    [
+      "東京都",
+      "都",
+      true
+    ],
+    [
+      "東京 京都",
+      "東京都",
+      false
+    ],
+    [
+      "東京x東京",
+      "東京 東京",
+      false
+    ],
+    [
+      "xabc 東京",
+      "abc 東京",
+      false
+    ],
+    [
+      "ＡＢＣ｡東京",
+      "abc 東京",
+      true
+    ]
+  ]
+}

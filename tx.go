@@ -9,9 +9,11 @@ import (
 )
 
 type snapshot struct {
+	db         *DB
 	g          *generation
 	reader     prolly.Reader
 	tableRoot  Hash32
+	schemaID   Hash32
 	schema     *Schema
 	head, root Hash32
 }

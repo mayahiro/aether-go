@@ -335,6 +335,7 @@ func (db *DB) replaceFile(ctx context.Context, upgrade bool) (stats CompactStats
 				db.checkpoint("compact-before-publish")
 			}
 			db.physicalFile = &physicalFile{file: candidate}
+			db.analytics.replaced(db.physicalFile, next)
 			db.current.Store(db.generation(next, names))
 			installed = true
 			db.jobMu.Lock()

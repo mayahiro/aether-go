@@ -89,64 +89,105 @@ func (c *diffCursor) take() ([]byte, bool) {
 
 // Diff visits differing stored values in key order and skips matching subtrees.
 func Diff(r Reader, from, to Hash) iter.Seq2[DiffEntry, error] {
-	return func(yield func(DiffEntry, error) bool) {
-		if from == to {
-			return
+	return func(yield func(DiffEntry, error) bool) { diffRange(r, r, from, to, nil, nil, yield) }
+}
+
+func (c *diffCursor) trim(start, end []byte) {
+	for c.depth > 0 {
+		level, key, _ := c.front()
+		if start != nil && bytes.Compare(key, start) < 0 {
+			c.advance()
+			continue
 		}
-		var a, b diffCursor
-		for _, side := range [...]struct {
-			c    *diffCursor
-			root Hash
-		}{{&a, from}, {&b, to}} {
-			if side.root != (Hash{}) {
-				if err := side.c.open(r, side.root, -1); err != nil {
-					yield(DiffEntry{}, err)
-					return
-				}
-				side.c.root = side.root
-			}
-		}
-		for a.depth+b.depth > 0 {
-			al, ak, ah := a.front()
-			bl, bk, bh := b.front()
-			if al >= 0 && al == bl && ah == bh {
-				a.advance()
-				b.advance()
-				continue
-			}
-			if al >= 0 || bl >= 0 {
-				var err error
-				if al > bl || (al == bl && bytes.Compare(ak, bk) <= 0) {
-					err = a.open(r, ah, al)
-				} else {
-					err = b.open(r, bh, bl)
-				}
-				if err != nil {
-					yield(DiffEntry{}, err)
-					return
-				}
-				continue
-			}
-			var e DiffEntry
-			cmp := bytes.Compare(ak, bk)
-			switch {
-			case b.depth == 0 || (a.depth != 0 && cmp < 0):
-				e.Op, e.Key = DiffDelete, ak
-				e.OldVal, e.OldIsBlob = a.take()
-			case a.depth == 0 || cmp > 0:
-				e.Op, e.Key = DiffAdd, bk
-				e.NewVal, e.NewIsBlob = b.take()
-			default:
-				e.Op, e.Key = DiffModify, ak
-				e.OldVal, e.OldIsBlob = a.take()
-				e.NewVal, e.NewIsBlob = b.take()
-				if e.OldIsBlob == e.NewIsBlob && bytes.Equal(e.OldVal, e.NewVal) {
-					continue
-				}
-			}
-			if !yield(e, nil) {
+		if end != nil {
+			if level < 0 && bytes.Compare(key, end) >= 0 {
+				c.depth = 0
 				return
 			}
+			for i := c.depth - 1; i >= 0; i-- {
+				f := &c.path[i]
+				if f.index > 0 && bytes.Compare(f.node.Key(f.index-1), end) >= 0 {
+					c.depth = 0
+					return
+				}
+			}
+		}
+		break
+	}
+}
+
+func DiffRange(left, right Reader, from, to Hash, start, end []byte) iter.Seq2[DiffEntry, error] {
+	return func(yield func(DiffEntry, error) bool) { diffRange(left, right, from, to, start, end, yield) }
+}
+func diffRange(left, right Reader, from, to Hash, start, end []byte, yield func(DiffEntry, error) bool) {
+	if from == to {
+		return
+	}
+	var a, b diffCursor
+	if err := a.init(left, from); err != nil {
+		yield(DiffEntry{}, err)
+		return
+	}
+	if err := b.init(right, to); err != nil {
+		yield(DiffEntry{}, err)
+		return
+	}
+	for a.depth+b.depth > 0 {
+		a.trim(start, end)
+		b.trim(start, end)
+		if a.depth+b.depth == 0 {
+			break
+		}
+		al, ak, ah := a.front()
+		bl, bk, bh := b.front()
+		if al >= 0 && al == bl && ah == bh {
+			a.advance()
+			b.advance()
+			continue
+		}
+		if al >= 0 || bl >= 0 {
+			var err error
+			if al > bl || (al == bl && bytes.Compare(ak, bk) <= 0) {
+				err = a.open(left, ah, al)
+			} else {
+				err = b.open(right, bh, bl)
+			}
+			if err != nil {
+				yield(DiffEntry{}, err)
+				return
+			}
+			continue
+		}
+		var e DiffEntry
+		cmp := bytes.Compare(ak, bk)
+		switch {
+		case b.depth == 0 || (a.depth != 0 && cmp < 0):
+			e.Op, e.Key = DiffDelete, ak
+			e.OldVal, e.OldIsBlob = a.take()
+		case a.depth == 0 || cmp > 0:
+			e.Op, e.Key = DiffAdd, bk
+			e.NewVal, e.NewIsBlob = b.take()
+		default:
+			e.Op, e.Key = DiffModify, ak
+			e.OldVal, e.OldIsBlob = a.take()
+			e.NewVal, e.NewIsBlob = b.take()
+			if e.OldIsBlob == e.NewIsBlob && bytes.Equal(e.OldVal, e.NewVal) {
+				continue
+			}
+		}
+		if !yield(e, nil) {
+			return
 		}
 	}
+}
+
+func (c *diffCursor) init(r Reader, h Hash) error {
+	if h == (Hash{}) {
+		return nil
+	}
+	if err := c.open(r, h, -1); err != nil {
+		return err
+	}
+	c.root = h
+	return nil
 }

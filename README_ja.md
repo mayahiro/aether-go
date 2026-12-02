@@ -18,4 +18,6 @@ AetherDB はバイト列のキーと値を単一ファイルに保存する組�
 
 既定で全履歴を取得します。`SyncOptions{Mode: SyncPartial}` で部分取得を選べます。再オープン時に `Options.Remote` を指定すれば遅延取得を続けられ、オフラインでは取得済みの範囲を読めます。`FlushCache` または正常な Close で取得済みの読み取り結果を永続化します。競合した先端は `Conflicts` で列挙し、`ResolveConflict` でマージできます。遠隔更新の成否が不明なときは同じ同期先とブランチで再試行します。どちらの形式でも、正の件数・期間を指定した履歴保持は `ErrRetentionUnsupported` を返します
 
+`Aggregate`、`ProjectColumnar`、`SearchFTS`、`SearchVector`、`HybridQuery` では `QueryTarget{Branch: "main"}` または `QueryTarget{Commit: hash}` で対象を選びます。形式2のテーブルで厳密なグループ集計、日本語 BM25、ローカルの AEMB モデルによる埋め込み、ベクトル検索を利用できます。再オープン時に `Options.SearchDefinitions` と `Options.Models` を渡すか、`RegisterSearchDefinition` または問い合わせ固有の定義を使います。結果には評価したコミットと所有された主キーが含まれます。再生成可能な索引は `<path>.derived` に保存します。独自 FS では `DerivedFS` で索引を永続化できます。[検索形式と固定ベクタ](spec/SEARCH.md)
+
 Go 1.26 以降の標準ライブラリで動作します。1プロセスがファイルを所有し、同じファイルへの更新を直列化します。バイナリ形式とテストベクタは [Core Format](spec/FORMAT.md) にあります

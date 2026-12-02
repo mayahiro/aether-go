@@ -41,6 +41,7 @@ func (w *writerLock) lockContext(ctx context.Context) error {
 
 // DB owns a file and serializes writes across all its branches. Use Open to create a DB.
 type DB struct {
+	analytics analyticsState
 	remote    Remote
 	fetch     fetchCache
 	syncMu    sync.Mutex
@@ -181,6 +182,12 @@ func Open(path string, opts *Options) (*DB, error) {
 		}
 		db.remote = opts.Remote
 	}
+	if err := db.analytics.init(fs, path, opts, db); err != nil {
+		stop()
+		s.Release()
+		f.Close()
+		return nil, err
+	}
 	db.current.Store(db.generation(s, names))
 	return db, nil
 }
@@ -198,6 +205,7 @@ func (db *DB) Close() error {
 		if job != nil {
 			<-job
 		}
+		db.analytics.shutdown()
 		db.writer.Lock()
 		defer db.writer.Unlock()
 		if g := db.current.Load(); g != nil && !db.recovery.Load() && g.store.Format == 2 {
