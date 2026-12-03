@@ -4,14 +4,16 @@ import (
 	"context"
 	"errors"
 	"math"
+	"time"
 
 	"github.com/mayahiro/aether-go/internal/chunk"
 )
 
 var (
-	ErrCompactUnsupported = errors.New("aether: storage does not support compaction")
-	ErrCompactUnknown     = errors.New("aether: replacement outcome unknown")
-	ErrMultipleHardLinks  = errors.New("aether: database has multiple hard links")
+	ErrRetentionUnsupported = errors.New("aether: retention limit unsupported")
+	ErrCompactUnsupported   = errors.New("aether: storage does not support compaction")
+	ErrCompactUnknown       = errors.New("aether: replacement outcome unknown")
+	ErrMultipleHardLinks    = errors.New("aether: database has multiple hard links")
 )
 
 // CompactFS is an optional extension to FS for durable, same-volume replacement.
@@ -70,6 +72,7 @@ type CopyPlan struct {
 	order, refNodes, heads []Hash
 	source                 *Store
 	metaStage              *Stage
+	retention              *retainedHistory
 	metaRoot               Hash
 	flags                  uint64
 	ctx                    context.Context
@@ -172,8 +175,14 @@ func (p *CopyPlan) commit(h Hash, parents []Hash) ([]Hash, error) {
 		}
 	}
 	for i := v.Len() - 1; i >= 0; i-- {
-		if !p.source.Meta.Skip(chunk.Edge{Owner: h, Role: chunk.ParentRole, Slot: uint16(i)}, v.Parent(i)) {
-			parents = append(parents, v.Parent(i))
+		parent := v.Parent(i)
+		edge := chunk.Edge{Owner: h, Role: chunk.ParentRole, Slot: uint16(i)}
+		if p.retention != nil && !p.retention.keep[parent] {
+			p.retention.cut(p.source.Meta, edge, parent)
+			continue
+		}
+		if !p.source.Meta.Skip(edge, parent) {
+			parents = append(parents, parent)
 		}
 	}
 	p.parentCapacity = max(p.parentCapacity, cap(parents))
@@ -182,6 +191,13 @@ func (p *CopyPlan) commit(h Hash, parents []Hash) ([]Hash, error) {
 
 // Mark traces each tree role independently and orders branch data ahead of history.
 func Mark(ctx context.Context, s *Store) (*CopyPlan, error) {
+	return MarkWithRetention(ctx, s, 0, 0, 0)
+}
+
+func MarkWithRetention(ctx context.Context, s *Store, count int, age time.Duration, now int64) (*CopyPlan, error) {
+	if (count > 0 || age > 0) && s.Format != 2 {
+		return nil, ErrRetentionUnsupported
+	}
 	if s.Generation == math.MaxUint64 {
 		return nil, ErrGenerationOverflow
 	}
@@ -192,8 +208,14 @@ func Mark(ctx context.Context, s *Store) (*CopyPlan, error) {
 	if s.MetaRoot != (Hash{}) {
 		p.heads = append(p.heads, s.Meta.Heads()...)
 	}
-	var parents []Hash
 	var err error
+	if count > 0 || age > 0 {
+		p.retention, err = planHistory(ctx, s, p.heads, count, age, now)
+		if err != nil {
+			return nil, err
+		}
+	}
+	var parents []Hash
 	for _, h := range p.heads {
 		parents, err = p.commit(h, parents)
 		if err != nil {
@@ -207,7 +229,7 @@ func Mark(ctx context.Context, s *Store) (*CopyPlan, error) {
 			return nil, err
 		}
 	}
-	if s.MetaRoot != (Hash{}) {
+	if s.MetaRoot != (Hash{}) || p.retention != nil {
 		if err := p.markMetadata(); err != nil {
 			return nil, err
 		}
@@ -217,7 +239,12 @@ func Mark(ctx context.Context, s *Store) (*CopyPlan, error) {
 }
 
 func (p *CopyPlan) markMetadata() error {
-	e := EditMeta(p.source.Meta)
+	var e *MetaEdit
+	if p.retention != nil {
+		e = p.retention.edits
+	} else {
+		e = EditMeta(p.source.Meta)
+	}
 	for _, kind := range []byte{2, 3} {
 		for key := range e.Entries(string([]byte{kind})) {
 			owner := Hash([]byte(key[1:33]))
@@ -293,7 +320,7 @@ func (c *Copier) append(p *CopyPlan, h Hash) (slot, error) {
 	}
 	size := uint64(len(v))
 	end := (c.tail + size + 7) &^ 7
-	if end > math.MaxInt64 {
+	if end > math.MaxInt64-65535 {
 		return slot{}, chunk.ErrCorrupt
 	}
 	loc := slot{hash: h, offset: c.tail, length: uint32(size)}

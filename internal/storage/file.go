@@ -58,13 +58,35 @@ type osFile struct {
 }
 
 func (OSFS) OpenOwned(path string) (File, error) {
+	return openOwned(path, openFile)
+}
+
+func (OSFS) OpenExistingDatabase(path string) (File, error) {
+	return openOwned(path, openExistingFile)
+}
+
+func openOwned(path string, open func(string) (*os.File, error)) (File, error) {
 	owners.Lock()
 	defer owners.Unlock()
-	f, err := openFile(path)
-	if err != nil {
-		return nil, err
+	for attempt := 0; attempt < 8; attempt++ {
+		f, err := open(path)
+		if err != nil {
+			return nil, err
+		}
+		if err = lockFile(f); err != nil {
+			f.Close()
+			return nil, err
+		}
+		same, err := matchesHandle(f, path)
+		if err == nil && same {
+			return registerFile(path, f)
+		}
+		f.Close()
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
 	}
-	return registerFile(path, f)
+	return nil, ErrAlreadyOpen
 }
 
 func registerFile(path string, f *os.File) (File, error) {

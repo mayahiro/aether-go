@@ -29,63 +29,83 @@ func TestPartialKeyRange(t *testing.T) {
 		t.Fatal(e)
 	}
 	db.Close()
-	db, e = a.Open(path, nil)
-	if e != nil {
-		t.Fatal(e)
-	}
-	defer db.Close()
-	snap, e := db.SnapshotAt(r.LocalHead)
-	if e != nil {
-		t.Fatal(e)
-	}
-	defer snap.Close()
-	c, e := snap.Table(1)
-	if e != nil {
-		t.Fatal(e)
-	}
-	e = c.Scan([]byte("a"), []byte("z"), func(k []byte, _ a.RecordView) bool {
-		if string(k) != "a" {
-			t.Fatal(k)
-		}
-		return true
-	})
-	if e != nil {
-		t.Fatal(e)
-	}
-	e = c.Scan([]byte("z"), nil, func([]byte, a.RecordView) bool { return true })
-	if !errors.Is(e, a.ErrRemoteUnavailable) {
-		t.Fatal("missing test edge", e)
-	}
-	for _, reader := range []a.Snapshot{snap, wrapped{snap}} {
-		n, e := s.Orders(reader).Filter(s.OrderPrimaryKey.GE("a"), s.OrderPrimaryKey.LT("z")).Count()
-		if n != 1 || e != nil {
-			t.Fatal("touched out-of-range edge", n, e)
-		}
-		q := s.Orders(reader).Filter(s.OrderPrimaryKey.GE("a"), s.OrderFieldAmount.GE(0))
-		seen := 0
-		for v, err := range q.Where(func(v s.OrderView) bool { return v.Amount() >= 0 }).Iter() {
-			if seen == 0 {
-				if err != nil || v.Key() != "a" {
-					t.Fatal("first local row", v, err)
+	for _, kind := range []string{"offline", "read-only"} {
+		t.Run(kind, func(t *testing.T) {
+			var reader interface {
+				SnapshotAt(a.Hash32) (a.Snapshot, error)
+				Close() error
+			}
+			var err error
+			if kind == "read-only" {
+				reader, err = a.OpenReadOnly(path)
+			} else {
+				reader, err = a.Open(path, nil)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reader.Close()
+			snap, e := reader.SnapshotAt(r.LocalHead)
+			if e != nil {
+				t.Fatal(e)
+			}
+			defer snap.Close()
+			c, e := snap.Table(1)
+			if e != nil {
+				t.Fatal(e)
+			}
+			e = c.Scan([]byte("a"), []byte("z"), func(k []byte, _ a.RecordView) bool {
+				if string(k) != "a" {
+					t.Fatal(k)
 				}
-			} else if !errors.Is(err, a.ErrRemoteUnavailable) {
-				t.Fatal("missing in-range edge", err)
+				return true
+			})
+			if e != nil {
+				t.Fatal(e)
 			}
-			seen++
-		}
-		if seen != 2 {
-			t.Fatal("missing result or read error", seen)
-		}
-		seen = 0
-		for _, err := range q.Where(func(v s.OrderView) bool { return v.Amount() < 0 }).Iter() {
-			if !errors.Is(err, a.ErrRemoteUnavailable) {
-				t.Fatal("contradictory filters hid a read error", err)
+			n, e := s.Orders(snap).Filter(s.OrderPrimaryKey.GE("a"), s.OrderPrimaryKey.LT("z")).Desc().Count()
+			if n != 1 || e != nil {
+				t.Fatal(n, e)
 			}
-			seen++
-		}
-		if seen != 1 {
-			t.Fatal("expected one read error", seen)
-		}
+			if e = c.ReverseScan([]byte("z"), nil, func([]byte, a.RecordView) bool { return true }); !errors.Is(e, a.ErrRemoteUnavailable) {
+				t.Fatal(e)
+			}
+			e = c.Scan([]byte("z"), nil, func([]byte, a.RecordView) bool { return true })
+			if !errors.Is(e, a.ErrRemoteUnavailable) {
+				t.Fatal("missing test edge", e)
+			}
+			for _, reader := range []a.Snapshot{snap, wrapped{snap}} {
+				n, e := s.Orders(reader).Filter(s.OrderPrimaryKey.GE("a"), s.OrderPrimaryKey.LT("z")).Count()
+				if n != 1 || e != nil {
+					t.Fatal("touched out-of-range edge", n, e)
+				}
+				q := s.Orders(reader).Filter(s.OrderPrimaryKey.GE("a"), s.OrderFieldAmount.GE(0))
+				seen := 0
+				for v, err := range q.Where(func(v s.OrderView) bool { return v.Amount() >= 0 }).Iter() {
+					if seen == 0 {
+						if err != nil || v.Key() != "a" {
+							t.Fatal("first local row", v, err)
+						}
+					} else if !errors.Is(err, a.ErrRemoteUnavailable) {
+						t.Fatal("missing in-range edge", err)
+					}
+					seen++
+				}
+				if seen != 2 {
+					t.Fatal("missing result or read error", seen)
+				}
+				seen = 0
+				for _, err := range q.Where(func(v s.OrderView) bool { return v.Amount() < 0 }).Iter() {
+					if !errors.Is(err, a.ErrRemoteUnavailable) {
+						t.Fatal("contradictory filters hid a read error", err)
+					}
+					seen++
+				}
+				if seen != 1 {
+					t.Fatal("expected one read error", seen)
+				}
+			}
+		})
 	}
 }
 func TestAggregatePaths(t *testing.T) {

@@ -213,8 +213,12 @@ var ErrCommitUnknown = errors.New("aether: commit outcome unknown")
 var ErrGenerationOverflow = errors.New("aether: generation overflow")
 
 func (s *Stage) Persist(f File, refs Hash, block *[BlockSize]byte) (*Store, error) {
+	return s.PersistGeneration(f, refs, block, s.Base.Generation+1, true)
+}
+
+func (s *Stage) PersistGeneration(f File, refs Hash, block *[BlockSize]byte, generation uint64, syncData bool) (*Store, error) {
 	base := s.Base
-	if base.Generation == math.MaxUint64 {
+	if generation <= base.Generation {
 		return nil, ErrGenerationOverflow
 	}
 	tail := base.Tail + uint64(len(s.log))
@@ -224,7 +228,7 @@ func (s *Stage) Persist(f File, refs Hash, block *[BlockSize]byte) (*Store, erro
 	length := int64(tail)
 	old := base.region
 	next := &Store{Super: base.Super, index: publishTable(base.index, s.additions), Meta: base.Meta}
-	next.Generation++
+	next.Generation = generation
 	next.Refs = refs
 	next.Tail = tail
 	if s.Meta != nil && s.metaRoot != base.MetaRoot {
@@ -245,8 +249,10 @@ func (s *Stage) Persist(f File, refs Hash, block *[BlockSize]byte) (*Store, erro
 			return nil, err
 		}
 	}
-	if err := f.Sync(); err != nil {
-		return nil, err
+	if syncData {
+		if err := f.Sync(); err != nil {
+			return nil, err
+		}
 	}
 	var r *region
 	if old.live && tail <= uint64(len(old.Bytes())) {
@@ -268,7 +274,7 @@ func (s *Stage) Persist(f File, refs Hash, block *[BlockSize]byte) (*Store, erro
 	}
 	next.region = r
 	err := WriteAt(f, block[:], next.Super.offset())
-	if err == nil {
+	if err == nil && syncData {
 		err = f.Sync()
 	}
 	if err != nil {

@@ -98,7 +98,7 @@ func TestExternalToolchain(t *testing.T) {
 	}
 	write(filepath.Join(only, "reader.go"), "package modelonly\nimport m \"example.org/app/model\"\nfunc read(){for range m.Orders(nil).AllowFullScan().Where(func(v m.OrderView)bool{return v.Amount()>=4}).Iter(){}}")
 	write(source, header+good)
-	testSrc := "package app_test\nimport(\"testing\";m \"example.org/app/model\"; a \"" + core + "\"; \"path/filepath\")\nfunc TestRead(t *testing.T){db,e:=a.Open(filepath.Join(t.TempDir(),\"db\"),&a.Options{FormatVersion:2});if e!=nil{t.Fatal(e)};defer db.Close();h,e:=db.Update(\"main\",func(tx a.WriteTx)error{if e:=m.RegisterSchema(tx);e!=nil{return e};return m.PutOrder(tx,m.Order{Key:\"a\",ID:\"z\",Amount:5})});if e!=nil{t.Fatal(e)};r,e:=db.SnapshotAt(h);if e!=nil{t.Fatal(e)};defer r.Close();seen:=0;for v,e:=range m.Orders(r).AllowFullScan().Where(func(v m.OrderView)bool{seen++;return v.ID()==\"z\"}).Iter(){if e!=nil||v.Key()!=\"a\"||v.Amount()!=5{t.Fatal(v,e)}};if seen!=1{t.Fatal(seen)}}"
+	testSrc := "package app_test\nimport(\"testing\";m \"example.org/app/model\"; a \"" + core + "\"; \"path/filepath\")\nfunc TestRead(t *testing.T){db,e:=a.Open(filepath.Join(t.TempDir(),\"db\"),&a.Options{FormatVersion:2});if e!=nil{t.Fatal(e)};defer db.Close();h,e:=db.Update(\"main\",func(tx a.WriteTx)error{if e:=m.RegisterSchema(tx);e!=nil{return e};return m.PutOrder(tx,m.Order{Key:\"a\",ID:\"z\",Amount:5})});if e!=nil{t.Fatal(e)};r,e:=db.SnapshotAt(h);if e!=nil{t.Fatal(e)};defer r.Close();seen:=0;for v,e:=range m.Orders(r).AllowFullScan().Desc().Where(func(v m.OrderView)bool{seen++;return v.ID()==\"z\"}).Iter(){if e!=nil||v.Key()!=\"a\"||v.Amount()!=5{t.Fatal(v,e)}};if seen!=1{t.Fatal(seen)}}"
 	write(filepath.Join(client, "client_test.go"), testSrc)
 	tool := "-toolexec=" + bin
 	must(client, false, "go", "build", ".")
@@ -125,7 +125,7 @@ func TestExternalToolchain(t *testing.T) {
 	write(source, header+`const floor = 5
 func signed(s a.Snapshot, n int64) {
 	q := m.Orders(s).Filter(m.OrderPrimaryKey.GE("a"))
-	for range q.Where(func(v m.OrderView) bool { return v.Amount() >= -5 && v.Amount() < +floor }).Iter() {}
+	for range q.Desc().Where(func(v m.OrderView) bool { return v.Amount() >= -5 && v.Amount() < +floor }).Desc().Iter() {}
 	for range q.Where(func(v m.OrderView) bool { return v.Amount() >= -9223372036854775808 }).Iter() {}
 	for range q.Where(func(v m.OrderView) bool { return v.Amount() > -n }).Iter() {}
 	for range q.Where(func(v m.OrderView) bool { return v.Amount() < -get() }).Iter() {}
@@ -153,7 +153,7 @@ func get() int64 { return 5 }
 		t.Fatal("cached changed query")
 	}
 	cases := []struct{ body, reason string }{
-		{"for range m.Orders(s).Iter(){}", "full table scan"},
+		{"for range m.Orders(s).Desc().Iter(){}", "full table scan"},
 		{"m.Orders(s).MatchFTS(m.OrderFieldID,\"x\")", "not indexed for FTS"},
 		{"m.Orders(s).NearVector(m.OrderFieldNote,[]float32{1,0})", "not indexed for Vector"},
 		{"m.Orders(s).NearVector(m.OrderFieldEmbedding,[]float32{1})", "vector dimension 1"},
@@ -164,7 +164,7 @@ func get() int64 { return 5 }
 		{"c,_:=tx.Table(1);alias:=c;alias.Scan(nil,nil,func([]byte,a.RecordView)bool{c.Delete(nil);return false})", "mutation during scan"},
 		{"m.OrdersTx(tx).AllowFullScan().Iter()(func(m.OrderView,error)bool{tx.Delete(nil);return false})", "mutation during scan"},
 		{"alias:=tx;for range m.OrdersTx(alias).AllowFullScan().Iter(){m.DeleteOrder(tx,\"a\")}", "mutation during scan"},
-		{"for range m.OrdersTx(tx).AllowFullScan().Iter(){m.RegisterSchema(tx)}", "generated mutation during scan"},
+		{"for range m.OrdersTx(tx).AllowFullScan().Desc().Iter(){m.RegisterSchema(tx)}", "generated mutation during scan"},
 		{"alias:=tx;register:=m.RegisterSchema;tx.Scan(nil,nil,func(a.Entry)bool{register(alias);return true})", "generated mutation during scan"},
 		{"c,_:=tx.Table(1);c.Scan(nil,nil,func([]byte,a.RecordView)bool{m.RegisterSchema(tx);return true})", "generated mutation during scan"},
 		{"m.OrdersTx(tx).Count()", "full table scan"},

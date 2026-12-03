@@ -83,6 +83,9 @@ func (db *DB) snapshot(ctx context.Context, g *generation, h Hash32) (*snapshot,
 		return nil, err
 	}
 	s := &snapshot{db: db, g: g, head: h, reader: g.store}
+	if db.readOnly {
+		s.db = nil
+	}
 	if g.store.Flags&1 != 0 {
 		s.reader = db.lazyReader(ctx, g, h)
 	}
@@ -305,7 +308,16 @@ func (c Collection) Scan(start, end []byte, yield func([]byte, RecordView) bool)
 	return err
 }
 
+// ReverseScan visits borrowed rows in descending primary-key order over [start,end).
+func (c Collection) ReverseScan(start, end []byte, yield func([]byte, RecordView) bool) error {
+	return c.scanOrder(start, end, true, yield)
+}
+
 func (c Collection) scan(start, end []byte, yield func([]byte, RecordView) bool) error {
+	return c.scanOrder(start, end, false, yield)
+}
+
+func (c Collection) scanOrder(start, end []byte, desc bool, yield func([]byte, RecordView) bool) error {
 	if err := c.active(); err != nil {
 		return err
 	}
@@ -340,12 +352,16 @@ func (c Collection) scan(start, end []byte, yield func([]byte, RecordView) bool)
 	if c.snap != nil {
 		var a, b [MaxKeyBytes]byte
 		lo, hi := bounds(a[:0], b[:0])
-		err = prolly.Scan(c.reader(), c.snap.tableRoot, lo, hi, visit)
+		if desc {
+			err = prolly.ReverseScan(c.reader(), c.snap.tableRoot, lo, hi, visit)
+		} else {
+			err = prolly.Scan(c.reader(), c.snap.tableRoot, lo, hi, visit)
+		}
 	} else {
 		c.tx.scanning++
 		defer func() { c.tx.scanning-- }()
 		lo, hi := bounds(nil, nil)
-		err = c.tx.rows.Scan(lo, hi, func(e Entry) bool { return visit(e.Key, e.Value) })
+		err = c.tx.rows.scan(lo, hi, desc, func(e Entry) bool { return visit(e.Key, e.Value) })
 	}
 	if err != nil {
 		return err

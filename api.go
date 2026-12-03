@@ -4,6 +4,7 @@ package aether
 import (
 	"errors"
 	"iter"
+	"time"
 
 	"github.com/mayahiro/aether-go/internal/chunk"
 	"github.com/mayahiro/aether-go/internal/prolly"
@@ -28,7 +29,7 @@ const (
 )
 
 var (
-	// ErrAlreadyOpen indicates that the same file is already owned in this process.
+	// ErrAlreadyOpen indicates that another writer owns the file.
 	ErrAlreadyOpen = storage.ErrAlreadyOpen
 	// ErrCorrupt indicates an invalid persistent structure or a missing reference.
 	ErrCorrupt = chunk.ErrCorrupt
@@ -156,6 +157,12 @@ type Clock interface {
 
 // Options overrides default OS storage and wall-clock timestamps.
 type Options struct {
+	// Durability selects the crash guarantee for local updates.
+	Durability Durability
+	// MaxBatchSize limits callbacks per group. Zero selects 128.
+	MaxBatchSize int
+	// MaxBatchDelay limits the coalescing delay before acquiring the writer. Zero selects 5 ms.
+	MaxBatchDelay time.Duration
 	// SearchDefinitions configures optional table-local search indexes.
 	SearchDefinitions []SearchDefinition
 	// Models maps application model names to immutable offline embedders.

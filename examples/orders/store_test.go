@@ -48,6 +48,34 @@ func put(t testing.TB, db *a.DB, rows ...s.Order) a.Hash32 {
 
 type wrapped struct{ a.Snapshot }
 
+func TestReadOnlyGenerated(t *testing.T) {
+	db, path := database(t)
+	h := put(t, db, s.Order{Key: "k", Amount: 19})
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	r, err := a.OpenReadOnly(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, err := r.SnapshotAt(h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer snap.Close()
+	if err = r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	v, ok, err := s.GetOrder(snap, "k")
+	if err != nil || !ok || v.Amount() != 19 {
+		t.Fatal(v, ok, err)
+	}
+	n, err := s.Orders(snap).Desc().Count()
+	if err != nil || n != 1 {
+		t.Fatal(n, err)
+	}
+}
+
 func TestBorrowedQuery(t *testing.T) {
 	db, path := database(t)
 	text := "東京"
@@ -301,6 +329,20 @@ func BenchmarkGenerated(b *testing.B) {
 			}
 		}
 	})
+	b.Run("Desc", func(b *testing.B) {
+		for b.Loop() {
+			n := 0
+			for _, e := range s.Orders(snap).Filter(s.OrderPrimaryKey.GE("00004000"), s.OrderPrimaryKey.LT("00004400")).Filter(s.OrderFieldAmount.GE(8)).Where(func(v s.OrderView) bool { return v.Amount() < 24 }).Desc().Iter() {
+				if e != nil {
+					b.Fatal(e)
+				}
+				n++
+			}
+			if n != 512 {
+				b.Fatal(n)
+			}
+		}
+	})
 	b.Run("Bound", func(b *testing.B) {
 		for b.Loop() {
 			n := 0
@@ -385,6 +427,28 @@ func TestInt64Iteration(t *testing.T) {
 	q := base.Filter(field.GE(-5), field.LT(5))
 	check(q.Where(func(v s.OrderView) bool { return v.Amount() >= -floor && v.Amount() < +2 }).Iter(), values[1:4])
 	check(q.Where(func(v s.OrderView) bool { return v.ID() == "" }).Iter(), values[1:5])
+	check(q.Where(func(v s.OrderView) bool { return v.Amount() >= -5 }).Desc().Iter(), []int64{2, 0, -1, -5})
+	var descending []int64
+	for _, e := range q.Desc().Where(func(v s.OrderView) bool { descending = append(descending, v.Amount()); return true }).Iter() {
+		if e != nil {
+			t.Fatal(e)
+		}
+		break
+	}
+	if !slices.Equal(descending, []int64{2}) {
+		t.Fatal(descending)
+	}
+	n, e := q.Desc().Count()
+	if n != 4 || e != nil {
+		t.Fatal(n, e)
+	}
+	if _, e := q.Desc().MatchFTS(s.OrderFieldNote, "x").Search(); !errors.Is(e, a.ErrInvalidQuery) {
+		t.Fatal(e)
+	}
+	if _, e := q.NearVector(s.OrderFieldEmbedding, []float32{1, 0}).Desc().Search(); !errors.Is(e, a.ErrInvalidQuery) {
+		t.Fatal(e)
+	}
+
 	var effects []int64
 	check(q.Where(func(v s.OrderView) bool { return v.Amount() >= 0 }).Where(func(v s.OrderView) bool {
 		effects = append(effects, v.Amount())

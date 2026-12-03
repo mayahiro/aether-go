@@ -11,7 +11,7 @@ import (
 
 var (
 	// ErrRetentionUnsupported indicates a count or age limit unsupported by compaction.
-	ErrRetentionUnsupported = errors.New("aether: retention limit unsupported")
+	ErrRetentionUnsupported = storage.ErrRetentionUnsupported
 	// ErrCompactUnsupported indicates missing storage replacement capabilities.
 	ErrCompactUnsupported = storage.ErrCompactUnsupported
 	// ErrCompactUnknown requires reopening to determine the outcome of replacement.
@@ -24,7 +24,7 @@ var (
 	ErrMultipleHardLinks = storage.ErrMultipleHardLinks
 )
 
-// RetentionPolicy selects the history to preserve. Compaction keeps every reachable ancestor up to an explicit history boundary.
+// RetentionPolicy selects the history to preserve. Count and age limits on format two retain the union of both histories.
 type RetentionPolicy struct {
 	// KeepAllHistory explicitly selects the zero-value policy.
 	KeepAllHistory bool
@@ -39,11 +39,10 @@ func (p RetentionPolicy) validate() error {
 	if p.KeepLastCommits < 0 || p.KeepDuration < 0 || (p.KeepAllHistory && limited) {
 		return ErrInvalidRetentionPolicy
 	}
-	if limited {
-		return ErrRetentionUnsupported
-	}
 	return nil
 }
+
+func (p RetentionPolicy) limited() bool { return p.KeepLastCommits > 0 || p.KeepDuration > 0 }
 
 // CompactStats describes a durably installed replacement.
 type CompactStats struct {
@@ -136,7 +135,7 @@ func (db *DB) startAuto() {
 		}
 		var stats CompactStats
 		if due {
-			stats, err = db.compact(db.life)
+			stats, err = db.replaceFile(db.life, false, db.auto.Policy)
 		}
 		db.finishJob()
 		if db.auto.OnComplete != nil && (due || err != nil) {
@@ -156,18 +155,22 @@ func (db *DB) finishJob() {
 	db.pending = false
 }
 
-// Compact reclaims unreachable chunks and retains every ancestor of every public head.
+// Compact reclaims unreachable chunks according to policy. Limited retention requires format two.
 // Readers already iterating or holding snapshots may continue on their original file.
 // Cancellation before replacement discards the candidate. A cleanup error can accompany
 // confirmed statistics. ErrCompactUnknown requires closing and reopening the database.
 func (db *DB) Compact(ctx context.Context, policy RetentionPolicy) (CompactStats, error) {
-	if _, err := db.active(); err != nil {
+	g, err := db.active()
+	if err != nil {
 		return CompactStats{}, err
 	}
 	if err := policy.validate(); err != nil {
 		return CompactStats{}, err
 	}
-	return db.replaceJob(ctx, false)
+	if policy.limited() && g.store.Format != 2 {
+		return CompactStats{}, ErrRetentionUnsupported
+	}
+	return db.replaceJob(ctx, false, policy)
 }
 
 // UpgradeFormat atomically installs format two and preserves every committed log record.
@@ -179,13 +182,13 @@ func (db *DB) UpgradeFormat(ctx context.Context) error {
 	v := g.store.Format
 	g.release()
 	if v == 2 {
-		return nil
+		return db.SyncToDisk(ctx)
 	}
-	_, err = db.replaceJob(ctx, true)
+	_, err = db.replaceJob(ctx, true, RetentionPolicy{})
 	return err
 }
 
-func (db *DB) replaceJob(ctx context.Context, upgrade bool) (CompactStats, error) {
+func (db *DB) replaceJob(ctx context.Context, upgrade bool, policy RetentionPolicy) (CompactStats, error) {
 	if db.compactFS == nil {
 		return CompactStats{}, ErrCompactUnsupported
 	}
@@ -217,13 +220,21 @@ func (db *DB) replaceJob(ctx context.Context, upgrade bool) (CompactStats, error
 	ctx, cancel := context.WithCancel(ctx)
 	stop := context.AfterFunc(db.life, cancel)
 	defer func() { stop(); cancel() }()
-	return db.replaceFile(ctx, upgrade)
+	return db.replaceFile(ctx, upgrade, policy)
 }
 
-func (db *DB) compact(ctx context.Context) (stats CompactStats, err error) {
-	return db.replaceFile(ctx, false)
+func (db *DB) retentionTime(ctx context.Context, policy RetentionPolicy) (int64, error) {
+	if !policy.limited() {
+		return 0, nil
+	}
+	if err := db.writer.lockContext(ctx); err != nil {
+		return 0, err
+	}
+	defer db.writer.Unlock()
+	return db.clock.NowUnixNano(), nil
 }
-func (db *DB) replaceFile(ctx context.Context, upgrade bool) (stats CompactStats, err error) {
+
+func (db *DB) replaceFile(ctx context.Context, upgrade bool, policy RetentionPolicy) (stats CompactStats, err error) {
 	start := time.Now()
 	var maintain func()
 	defer func() {
@@ -250,7 +261,11 @@ func (db *DB) replaceFile(ctx context.Context, upgrade bool) (stats CompactStats
 		return stats, ErrGenerationOverflow
 	}
 	if upgrade && g.store.Format == 2 {
-		return stats, nil
+		return stats, db.syncLocked(g)
+	}
+	now, err := db.retentionTime(ctx, policy)
+	if err != nil {
+		return stats, err
 	}
 	work, err := db.compactFS.BeginCompact(g.owner.file)
 	if err != nil {
@@ -279,7 +294,7 @@ func (db *DB) replaceFile(ctx context.Context, upgrade bool) (stats CompactStats
 		if upgrade {
 			next, names, err = storage.Upgrade(ctx, g.store, candidate)
 		} else {
-			plan, markErr := storage.Mark(ctx, g.store)
+			plan, markErr := storage.MarkWithRetention(ctx, g.store, policy.KeepLastCommits, policy.KeepDuration, now)
 			err = markErr
 			if err != nil {
 				return stats, err
@@ -339,6 +354,7 @@ func (db *DB) replaceFile(ctx context.Context, upgrade bool) (stats CompactStats
 				db.checkpoint("compact-before-publish")
 			}
 			db.physicalFile = &physicalFile{file: candidate}
+			db.durableGen = next.Generation
 			maintain = db.analytics.replaced(db.physicalFile, next)
 			db.current.Store(db.generation(next, names))
 			installed = true

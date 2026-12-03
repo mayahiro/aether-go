@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"io"
 
 	"github.com/mayahiro/aether-go/internal/blake3"
@@ -62,14 +63,67 @@ func RecoverFormat(f File, format uint32) (*Store, map[string]Hash, error) {
 }
 
 func recoverFile(ctx context.Context, f File, expected *Super, format uint32) (*Store, map[string]Hash, error) {
-	return readGeneration(ctx, f, expected, format, expected == nil)
+	return readGeneration(ctx, f, expected, format, expected == nil, false)
 }
-func readGeneration(ctx context.Context, f File, expected *Super, format uint32, recoverTail bool) (*Store, map[string]Hash, error) {
+func RecoverDatabase(f File, format uint32, fallback bool) (*Store, map[string]Hash, error) {
+	return readGeneration(context.Background(), f, nil, format, true, fallback)
+}
+func fileFormat(f File, emptyFormat uint32) (uint32, error) {
+	size, err := f.Size()
+	if err != nil || size == 0 {
+		return emptyFormat, err
+	}
+	latest, _, err := readSupers(f, size, nil)
+	return latest.Format, err
+}
+
+func readSupers(f File, size int64, expected *Super) (Super, Super, error) {
+	var s, older Super
+	if size < DataStart {
+		return Super{}, Super{}, chunk.ErrCorrupt
+	}
+	var p [DataStart]byte
+	if _, err := io.ReadFull(io.NewSectionReader(f, 0, DataStart), p[:]); err != nil {
+		return Super{}, Super{}, err
+	}
+	for off := 0; off < DataStart; off += BlockSize {
+		block := p[off : off+BlockSize]
+		if string(block[:8]) == "AETHERDB" && binary.LittleEndian.Uint32(block[8:]) > 2 {
+			return Super{}, Super{}, chunk.ErrCorrupt
+		}
+		v, ok := parseSuper(block, int64(off), size)
+		if ok && s.Generation != 0 && s.Format != v.Format {
+			return Super{}, Super{}, chunk.ErrCorrupt
+		}
+		if expected != nil {
+			want := *expected
+			if want.offset() != int64(off) {
+				want.Generation--
+			}
+			if !ok || v != want {
+				return Super{}, Super{}, chunk.ErrCorrupt
+			}
+		}
+		if ok {
+			if v.Generation > s.Generation {
+				older, s = s, v
+			} else {
+				older = v
+			}
+		}
+	}
+	if s.Generation == 0 {
+		return Super{}, Super{}, chunk.ErrCorrupt
+	}
+	return s, older, nil
+}
+
+func readGeneration(ctx context.Context, f File, expected *Super, format uint32, recoverTail, fallback bool) (*Store, map[string]Hash, error) {
 	size, err := f.Size()
 	if err != nil {
 		return nil, nil, err
 	}
-	var s Super
+	var s, older Super
 	if size == 0 && recoverTail {
 		if err = f.Truncate(DataStart); err != nil {
 			return nil, nil, err
@@ -88,39 +142,37 @@ func readGeneration(ctx context.Context, f File, expected *Super, format uint32,
 			}
 		}
 	} else {
-		if size < DataStart {
-			return nil, nil, chunk.ErrCorrupt
-		}
-		var p [DataStart]byte
-		if _, err = io.ReadFull(io.NewSectionReader(f, 0, DataStart), p[:]); err != nil {
+		s, older, err = readSupers(f, size, expected)
+		if err != nil {
 			return nil, nil, err
 		}
-		for off := 0; off < DataStart; off += BlockSize {
-			block := p[off : off+BlockSize]
-			if string(block[:8]) == "AETHERDB" && binary.LittleEndian.Uint32(block[8:]) > 2 {
-				return nil, nil, chunk.ErrCorrupt
-			}
-			v, ok := parseSuper(block, int64(off), size)
-			if ok && s.Generation != 0 && s.Format != v.Format {
-				return nil, nil, chunk.ErrCorrupt
-			}
-			if expected != nil {
-				want := *expected
-				if want.offset() != int64(off) {
-					want.Generation--
-				}
-				if !ok || v != want {
-					return nil, nil, chunk.ErrCorrupt
-				}
-			}
-			if ok && v.Generation > s.Generation {
-				s = v
-			}
-		}
-		if s.Generation == 0 {
-			return nil, nil, chunk.ErrCorrupt
+	}
+	store, names, err := verifyGeneration(ctx, f, s)
+	if fallback && older.Generation != 0 && errors.Is(err, chunk.ErrCorrupt) {
+		store, names, err = verifyGeneration(ctx, f, older)
+		if err == nil {
+			err = WriteAt(f, []byte{0}, s.offset())
+			s = older
 		}
 	}
+	if store == nil {
+		return nil, nil, err
+	}
+
+	if recoverTail && err == nil && size > int64(s.Tail) {
+		err = f.Truncate(int64(s.Tail))
+	}
+	if recoverTail && err == nil {
+		err = f.Sync()
+	}
+	if err != nil {
+		store.Release()
+		return nil, nil, err
+	}
+	return store, names, nil
+}
+
+func verifyGeneration(ctx context.Context, f File, s Super) (*Store, map[string]Hash, error) {
 	m, err := f.MapReadOnly(int64(s.Tail))
 	if err != nil {
 		return nil, nil, err
@@ -134,12 +186,6 @@ func readGeneration(ctx context.Context, f File, expected *Super, format uint32,
 	}
 	names, err := store.recoverIndex(ctx)
 	store.OnBorrow = nil
-	if recoverTail && err == nil && size > int64(s.Tail) {
-		err = f.Truncate(int64(s.Tail))
-	}
-	if recoverTail && err == nil {
-		err = f.Sync()
-	}
 	if err != nil {
 		store.Release()
 		return nil, nil, err

@@ -181,6 +181,12 @@ func (x options) client() (a.Remote, error) {
 
 var strictBoundary = errors.New("aether: incomplete closure at declared boundaries")
 
+type retentionFS struct{ storage.OSFS }
+
+func (fs retentionFS) OpenOwned(path string) (storage.File, error) {
+	return storage.OpenForRetention(fs.OSFS, path, 1)
+}
+
 func execute(ctx context.Context, x options) (value any, err error) {
 	var remote a.Remote
 	if x.cmd == "sync" {
@@ -190,7 +196,15 @@ func execute(ctx context.Context, x options) (value any, err error) {
 		}
 	}
 	if x.cmd == "compact" && (x.keep > 0 || x.duration > 0) {
-		return nil, a.ErrRetentionUnsupported
+		f, err := storage.OpenObservationFile(x.db)
+		if err != nil {
+			return nil, err
+		}
+		err = storage.CheckRetentionFormat(f, 1)
+		f.Close()
+		if err != nil {
+			return nil, err
+		}
 	}
 	if x.cmd != "compact" && (x.cmd != "sync" || x.action == "status") && x.cmd != "derived" {
 		o, e := storage.Observe(ctx, x.db)
@@ -290,14 +304,19 @@ func execute(ctx context.Context, x options) (value any, err error) {
 			return nil, e
 		}
 	}
-	db, e := a.Open(x.db, &a.Options{FormatVersion: 2})
+	policy := a.RetentionPolicy{KeepAllHistory: x.all, KeepLastCommits: x.keep, KeepDuration: x.duration}
+	opts := &a.Options{FormatVersion: 2}
+	if x.cmd == "compact" && (x.keep > 0 || x.duration > 0) {
+		opts.FS = retentionFS{}
+	}
+	db, e := a.Open(x.db, opts)
 	if e != nil {
 		return nil, e
 	}
 	defer func() { err = errors.Join(err, db.Close()) }()
 	switch x.cmd {
 	case "compact":
-		return db.Compact(ctx, a.RetentionPolicy{KeepAllHistory: true})
+		return db.Compact(ctx, policy)
 	case "derived":
 		if x.action == "clean" {
 			return obj{"table": x.table}, db.CleanDerived(keys)
@@ -327,7 +346,7 @@ func kind(e error) string {
 	for _, v := range []struct {
 		e error
 		k string
-	}{{a.ErrRetentionUnsupported, "retention_unsupported"}, {a.ErrRefConflict, "ref_conflict"}, {a.ErrSyncOutcomeUnknown, "sync_outcome_unknown"}, {a.ErrCorrupt, "corrupt"}, {os.ErrNotExist, "not_found"}, {a.ErrChunkNotFound, "missing_chunk"}, {a.ErrModelMismatch, "model_mismatch"}, {strictBoundary, "incomplete_closure"}} {
+	}{{a.ErrAlreadyOpen, "already_open"}, {a.ErrRetentionUnsupported, "retention_unsupported"}, {a.ErrRefConflict, "ref_conflict"}, {a.ErrSyncOutcomeUnknown, "sync_outcome_unknown"}, {a.ErrCorrupt, "corrupt"}, {os.ErrNotExist, "not_found"}, {a.ErrChunkNotFound, "missing_chunk"}, {a.ErrModelMismatch, "model_mismatch"}, {strictBoundary, "incomplete_closure"}} {
 		if errors.Is(e, v.e) {
 			return v.k
 		}

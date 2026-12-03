@@ -10,13 +10,23 @@ AetherDB はバイト列のキーと値を単一ファイルに保存する組�
 
 `Compact(ctx, RetentionPolicy{})` は、全公開ブランチの全履歴を保持してファイルを置換します。取得済みのスナップショットと反復中の差分は元のファイルで読み取りを続けます。置換後に新しく開けるスナップショットは保持した履歴のコミットに限られます。`Options.AutoCompact.Enabled` でファイルの成長時の自動実行を有効にできます。従来の位置指定の初期化は `Options{FS: fs, Clock: clock}` のようにフィールド名を指定してください。独自ストレージは `CompactFS` を実装すると置換に対応できます。置換の成否が不明な場合は `ErrCompactUnknown` が返るため、データベースを閉じて開き直します
 
+形式2では `KeepLastCommits` で保護対象の先端を1件目とする世代数を、`KeepDuration` で親をたどる期間を指定できます。併用時は両方の保持範囲の和集合を残します。公開先端、遠隔更新の保留候補、未解決の競合を解消するための祖先は保護されます。自動コンパクションと `aetherctl compact --keep-last N --keep-duration D` にも同じ条件が適用されます。形式1の制限付き保持は未確定末尾を切り詰める前に `ErrRetentionUnsupported` を返します。独自 FS で `OpenExistingDatabase(path string) (File, error)` を実装すると、制限付き保持で形式1の新規作成を拒否する際に `OpenOwned` による空ファイルの作成も避けられます
+
+半開区間のキーを降順に読むには `ReverseScan`、`ReverseScanSeq`、`Collection.ReverseScan` を使います。独自の読み手は `ReverseScanner` を実装すると降順で逐次読み取りできます。それ以外の読み手は指定範囲をコピーして逆順に返します。生成クエリでは `Desc()` で主キー降順を選べます
+
+Linux、macOS、BSD、Windows の `Open` は DB 本体を排他ロックします。運用 CLI を含む2番目の書き手は `ErrAlreadyOpen` を受け取ります。現行ファイルを参照する Snapshot がある間はロックが続きます。`OpenReadOnly` と `OpenReadOnlyContext` は、既存ファイルをロックや修復を伴わずに開きます。ハンドルと全 Snapshot を閉じ、すべての差分反復を終えるまで、書き手の停止を維持するか整合コピーを使用してください
+
+`db.Batch(ctx, branch, fn)` は同じブランチへの並行更新をまとめます。既定では最大128件、合流待ちは最大5ミリ秒で、`MaxBatchSize` と `MaxBatchDelay` で調整できます。コールバックのエラーや panic の際は各処理を1回再実行する場合があるため、コールバックはべき等に記述してください。公開時に `ErrCommitUnknown` が起きると全員に同じ候補ハッシュが返り、再オープンして先端を確認できます
+
+既定の `DurabilityFull` はコミットごとに同期します。`Options{Durability: DurabilityNormal}` ではプロセス異常終了や電源断で、直近の完全同期以降のローカル更新が失われる可能性があります。アプリケーションで永続化が必要な時点に `db.SyncToDisk(ctx)` を呼びます。正常な Close、コンパクション、形式移行、キャッシュのフラッシュ、遠隔同期によるローカル公開も完全同期の境界です
+
 型付きのデータベースは `Options{FormatVersion: 2}` で作成します。既存のファイルは保存形式を維持します。形式1からの移行には `db.UpgradeFormat(ctx)` を使います。移行では過去のコミットアドレスを保存し、コンパクションと同じファイル置換機能を使用します。旧版の読み手は移行後のファイルを拒否します。`Snapshot` と `WriteTx` を独自に実装している場合は、スキーマとテーブルのメソッドを追加してください
 
 `Update` 内で `tx.SetSchema` と `tx.Table(id)` を使うと、行と生キーの変更をまとめて公開できます。`RecordBuilder` にフィールド順で値を渡します。`snapshot.Table(id)` で取得した行は借用値で、各型のアクセサは値の有無も返します。既存テーブルには末尾に NULL 許可の列を追加できます。公開 Diff の対象は生キーです。行の競合には `WithRowResolver` を使います
 
 `Push`、`Pull`、`Sync` は `Remote` とブランチ履歴を同期します。`httpcas` はクライアントと永続ストア用の HTTP Handler を提供します。`s3remote` は静的認証情報または認証情報を更新するコールバックで S3 と Cloudflare R2 のリクエストに署名します。バケットを一覧取得でき、対象のプレフィックスのオブジェクトを読み書きできる権限が必要です。参照されるチャンクは履歴を保持する期間中、同じ内容で保存してください。R2 の署名リージョンは `auto` です
 
-既定で全履歴を取得します。`SyncOptions{Mode: SyncPartial}` で部分取得を選べます。再オープン時に `Options.Remote` を指定すれば遅延取得を続けられ、オフラインでは取得済みの範囲を読めます。`FlushCache` または正常な Close で取得済みの読み取り結果を永続化します。競合した先端は `Conflicts` で列挙し、`ResolveConflict` でマージできます。遠隔更新の成否が不明なときは同じ同期先とブランチで再試行します。どちらの形式でも、正の件数・期間を指定した履歴保持は `ErrRetentionUnsupported` を返します
+既定で全履歴を取得します。`SyncOptions{Mode: SyncPartial}` で部分取得を選べます。再オープン時に `Options.Remote` を指定すれば遅延取得を続けられ、オフラインでは取得済みの範囲を読めます。`FlushCache` または正常な Close で取得済みの読み取り結果を永続化します。競合した先端は `Conflicts` で列挙し、`ResolveConflict` でマージできます。遠隔更新の成否が不明なときは同じ同期先とブランチで再試行します
 
 `Aggregate`、`ProjectColumnar`、`SearchFTS`、`SearchVector`、`HybridQuery` では `QueryTarget{Branch: "main"}` または `QueryTarget{Commit: hash}` で対象を選びます。形式2のテーブルで厳密なグループ集計、日本語 BM25、ローカルの AEMB モデルによる埋め込み、ベクトル検索を利用できます。再オープン時に `Options.SearchDefinitions` と `Options.Models` を渡すか、`RegisterSearchDefinition` または問い合わせ固有の定義を使います。結果には評価したコミットと所有された主キーが含まれます。再生成可能な索引は `<path>.derived` に保存します。独自 FS では `DerivedFS` で索引を永続化できます。[検索形式と固定ベクタ](spec/SEARCH.md)
 

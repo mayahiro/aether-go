@@ -261,7 +261,10 @@ func (db *DB) FlushCache(ctx context.Context) error {
 	if g.store.Format != 2 {
 		return ErrUpgradeRequired
 	}
-	return db.flushLocked(ctx, g)
+	if err := db.flushLocked(ctx, g); err != nil {
+		return err
+	}
+	return db.syncLocked(db.current.Load())
 }
 func (db *DB) flushLocked(ctx context.Context, g *generation) error {
 	c := &db.fetch

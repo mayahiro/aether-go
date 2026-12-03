@@ -105,6 +105,13 @@ func BenchmarkRecordRead(b *testing.B) {
 			}
 		}
 	})
+	b.Run("ReverseScan", func(b *testing.B) {
+		for b.Loop() {
+			if err := tab.ReverseScan(nil, nil, func(k []byte, v RecordView) bool { getters(b, v); return true }); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
 }
 func TestCollectionEvolutionAndIsolation(t *testing.T) {
 	db := openV2(t, dst.New(4), "data")
@@ -415,7 +422,9 @@ func TestSchemelessMerge(t *testing.T) {
 	_, err = s.Table(1)
 	requireOK(t, err)
 	_, err = db.Compact(context.Background(), RetentionPolicy{KeepLastCommits: 1})
-	wantErr(t, err, ErrRetentionUnsupported)
+	requireOK(t, err)
+	_, err = db.SnapshotAt(h)
+	wantErr(t, err, ErrCommitNotFound)
 	v, err := db.current.Load().store.Lookup(merged)
 	if err != nil || v.Kind() != chunk.Commit || v[2] != 2 {
 		t.Fatal(err)

@@ -14,6 +14,8 @@ func syncDirectory(path string) error {
 	return dir.Sync()
 }
 
+func openExistingFile(path string) (*os.File, error) { return os.OpenFile(path, os.O_RDWR, 0) }
+
 func createCandidate(path string) (*os.File, error) {
 	return os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
 }

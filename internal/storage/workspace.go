@@ -252,6 +252,9 @@ func (fs OSFS) BeginCompact(f File) (_ CompactWork, err error) {
 			removeCreated(path, st)
 		}
 	}()
+	if err = lockFile(next); err != nil {
+		return nil, err
+	}
 	mode, err := o.Stat()
 	if err != nil {
 		return nil, err

@@ -123,3 +123,49 @@ func walk(r Reader, h Hash, level int, start, end []byte, yield func([]byte, []b
 	}
 	return true, nil
 }
+
+func ReverseScan(r Reader, root Hash, start, end []byte, yield func([]byte, []byte) bool) error {
+	if root == (Hash{}) || (start != nil && end != nil && bytes.Compare(start, end) >= 0) {
+		return nil
+	}
+	_, err := reverseWalk(r, root, -1, start, end, yield)
+	return err
+}
+
+func reverseWalk(r Reader, h Hash, level int, start, end []byte, yield func([]byte, []byte) bool) (bool, error) {
+	v, err := node(r, h, level)
+	if err != nil {
+		return false, err
+	}
+	i := v.Len() - 1
+	if end != nil {
+		bound := v.LowerBound(end)
+		if v.Level() == 0 {
+			i = bound - 1
+		} else {
+			i = min(i, bound)
+		}
+	}
+	for ; i >= 0; i-- {
+		k := v.Key(i)
+		if start != nil && bytes.Compare(k, start) < 0 {
+			return false, nil
+		}
+		if v.Level() == 0 {
+			p, err := value(r, v, i)
+			if err != nil {
+				return false, err
+			}
+			if !yield(k, p) {
+				return false, nil
+			}
+		} else {
+			more, err := reverseWalk(r, v.Item(i).Hash, int(v.Level())-1, start, end, yield)
+			if err != nil || !more {
+				return false, err
+			}
+			end = nil
+		}
+	}
+	return true, nil
+}

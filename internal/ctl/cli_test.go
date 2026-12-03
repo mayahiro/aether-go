@@ -108,6 +108,18 @@ func TestCommandProcess(t *testing.T) {
 		}
 		return out.Bytes()
 	}
+	owned, err := a.Open(db, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lockedBytes := image(t, db)
+	busy := invoke(1, "compact", "--json", db)
+	if !bytes.Equal(lockedBytes, image(t, db)) || !bytes.Contains(busy, []byte(a.ErrAlreadyOpen.Error())) {
+		t.Fatal(string(busy))
+	}
+	if err := owned.Close(); err != nil {
+		t.Fatal(err)
+	}
 	invoke(0, "derived", "clean", "--json", db)
 	invoke(1, "derived", "clean", "--table", "Order", "--json", db)
 	if _, err := os.Lstat(db + ".derived"); !errors.Is(err, os.ErrNotExist) {
@@ -148,8 +160,6 @@ func TestCommandProcess(t *testing.T) {
 		}
 		invoke(1, "export", "--json", "--out", dest, "--table", "Order", db)
 	}
-	invoke(1, "compact", "--keep-last", "1", "--json", db)
-	invoke(1, "compact", "--keep-duration", "1s", "--json", db)
 	invoke(2, "compact", "--keep-last", "-1", "--json", db)
 	if !bytes.Equal(before, image(t, db)) || !bytes.Equal(side, image(t, db+".derived")) {
 		t.Fatal("invalid retention changed bytes")
@@ -165,6 +175,39 @@ func TestCommandProcess(t *testing.T) {
 	invoke(0, "derived", "clean", "--json", db)
 	if _, e := os.Stat(db + ".derived"); !errors.Is(e, os.ErrNotExist) {
 		t.Fatal(e)
+	}
+	owned, err = a.Open(db, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = owned.Update("main", func(tx a.WriteTx) error { return tx.Put([]byte("more"), nil) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = owned.Close(); err != nil {
+		t.Fatal(err)
+	}
+	invoke(0, "compact", "--keep-last", "1", "--json", db)
+	invoke(0, "compact", "--keep-duration", "1s", "--json", db)
+	invoke(0, "verify", "--json", db)
+	invoke(3, "verify", "--strict", "--json", db)
+	legacy := filepath.Join(t.TempDir(), "legacy")
+	owned, err = a.Open(legacy, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = owned.Close(); err != nil {
+		t.Fatal(err)
+	}
+	original := append(image(t, legacy), []byte("uncommitted tail")...)
+	if err = os.WriteFile(legacy, original, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, flags := range [][]string{{"--keep-duration", "1s"}, {"--keep-last", "1"}} {
+		result := invoke(1, append([]string{"compact"}, append(flags, "--json", legacy)...)...)
+		if !bytes.Contains(result, []byte("retention_unsupported")) || !bytes.Equal(original, image(t, legacy)) {
+			t.Fatal(string(result))
+		}
 	}
 	invoke(0, "compact", "--keep-all", "--json", db)
 	invoke(0, "compact", "--keep-all", db)

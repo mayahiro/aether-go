@@ -53,6 +53,7 @@ type TypedQuery[V any] struct {
 	tests       []boundTest
 	where       []whereStep[V]
 	search      HybridQuery
+	descending  bool
 	vectorField uint16
 	err         error
 }
@@ -79,6 +80,10 @@ func TypedTxRows[V any](tx WriteTx, t *TableSchema, view func(string, RecordView
 	c, e := BindTxTable(tx, t)
 	return TypedQuery[V]{table: c, err: e, view: view, options: queryOptions{ctx: context.Background()}}
 }
+
+// Desc orders rows and Where evaluations by descending primary key.
+// Combining Desc with ranked text or vector search returns ErrInvalidQuery.
+func (q TypedQuery[V]) Desc() TypedQuery[V] { q.descending = true; return q }
 
 // Filter intersects key constraints and declarative column tests.
 func (q TypedQuery[V]) Filter(ps ...Predicate[V]) TypedQuery[V] {
@@ -202,6 +207,9 @@ func (q *TypedQuery[V]) ready() error {
 	if q.err != nil {
 		return q.err
 	}
+	if q.descending && (q.search.FTS != nil || q.search.Vector != nil) {
+		return ErrInvalidQuery
+	}
 	if q.table.tx != nil {
 		if _, e := bindCollection(q.table, q.table.table); e != nil {
 			return e
@@ -240,7 +248,7 @@ func (q *TypedQuery[V]) scanRows(stopped *bool, visit func([]byte, RecordView) b
 			}
 			visit(key, row)
 		}
-	} else if e := q.table.scan(keyBytes(r.lo), keyBytes(r.hi), visit); e != nil {
+	} else if e := q.table.scanOrder(keyBytes(r.lo), keyBytes(r.hi), q.descending, visit); e != nil {
 		return e
 	}
 	if *stopped {

@@ -8,6 +8,7 @@ import (
 	"io"
 	"maps"
 	"math/rand"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -71,6 +72,12 @@ type file struct {
 }
 
 func (f *FS) OpenOwned(name string) (storage.File, error) {
+	return f.openOwned(name, true)
+}
+
+func (f *FS) OpenExistingDatabase(name string) (storage.File, error) { return f.openOwned(name, false) }
+
+func (f *FS) openOwned(name string, create bool) (storage.File, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	n := f.files[name]
@@ -82,6 +89,9 @@ func (f *FS) OpenOwned(name string) (storage.File, error) {
 		n = f.files[name]
 	}
 	if n == nil {
+		if !create {
+			return nil, os.ErrNotExist
+		}
 		n = &inode{}
 		f.files[name] = n
 	}

@@ -26,7 +26,11 @@ type DiffEntry = prolly.DiffEntry
 // DiffCommits compares two committed versions in ascending key order.
 // Each iteration pins one generation and reports at most one terminal error.
 func (db *DB) DiffCommits(from, to Hash32) iter.Seq2[DiffEntry, error] {
-	return db.diff(func(g *generation) (Hash32, Hash32, error) {
+	return db.diffCommits(context.Background(), from, to)
+}
+
+func (db *DB) diffCommits(ctx context.Context, from, to Hash32) iter.Seq2[DiffEntry, error] {
+	return db.diff(ctx, func(g *generation) (Hash32, Hash32, error) {
 		if from == (Hash32{}) || to == (Hash32{}) {
 			return Hash32{}, Hash32{}, ErrCommitNotFound
 		}
@@ -37,7 +41,11 @@ func (db *DB) DiffCommits(from, to Hash32) iter.Seq2[DiffEntry, error] {
 // DiffBranches resolves both heads anew at the start of each iteration.
 // An uncommitted main denotes the empty tree. Stop iteration to release the reader.
 func (db *DB) DiffBranches(from, to string) iter.Seq2[DiffEntry, error] {
-	return db.diff(func(g *generation) (Hash32, Hash32, error) {
+	return db.diffBranches(context.Background(), from, to)
+}
+
+func (db *DB) diffBranches(ctx context.Context, from, to string) iter.Seq2[DiffEntry, error] {
+	return db.diff(ctx, func(g *generation) (Hash32, Hash32, error) {
 		a, err := g.head(from)
 		if err != nil {
 			return a, Hash32{}, err
@@ -47,7 +55,7 @@ func (db *DB) DiffBranches(from, to string) iter.Seq2[DiffEntry, error] {
 	})
 }
 
-func (db *DB) diff(roots func(*generation) (Hash32, Hash32, error)) iter.Seq2[DiffEntry, error] {
+func (db *DB) diff(ctx context.Context, roots func(*generation) (Hash32, Hash32, error)) iter.Seq2[DiffEntry, error] {
 	return func(yield func(DiffEntry, error) bool) {
 		g, err := db.acquire()
 		if err != nil {
@@ -55,6 +63,10 @@ func (db *DB) diff(roots func(*generation) (Hash32, Hash32, error)) iter.Seq2[Di
 			return
 		}
 		defer g.release()
+		if err := ctx.Err(); err != nil {
+			yield(DiffEntry{}, err)
+			return
+		}
 		a, b, err := roots(g)
 		if err != nil {
 			yield(DiffEntry{}, err)
@@ -63,7 +75,7 @@ func (db *DB) diff(roots func(*generation) (Hash32, Hash32, error)) iter.Seq2[Di
 		var reader prolly.Reader = g.store
 		var partial *lazy
 		if g.store.Flags&1 != 0 {
-			partial = db.lazyReader(context.Background(), g, a)
+			partial = db.lazyReader(ctx, g, a)
 			partial.other = b
 			reader = partial
 		}
@@ -96,6 +108,36 @@ func (db *DB) diff(roots func(*generation) (Hash32, Hash32, error)) iter.Seq2[Di
 			yield(DiffEntry{}, err)
 			return
 		}
-		prolly.Diff(reader, a, b)(yield)
+		if ctx.Done() == nil {
+			prolly.Diff(reader, a, b)(yield)
+			return
+		}
+		for entry, err := range prolly.Diff(contextReader{ctx, reader}, a, b) {
+			if err == nil {
+				err = ctx.Err()
+			}
+			if err != nil {
+				yield(DiffEntry{}, err)
+				return
+			}
+			if !yield(entry, nil) {
+				return
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			yield(DiffEntry{}, err)
+		}
 	}
+}
+
+type contextReader struct {
+	ctx context.Context
+	prolly.Reader
+}
+
+func (r contextReader) Borrow(h Hash32) (chunk.View, error) {
+	if err := r.ctx.Err(); err != nil {
+		return nil, err
+	}
+	return r.Reader.Borrow(h)
 }

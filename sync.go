@@ -137,7 +137,7 @@ func (db *DB) ResolveConflict(ctx context.Context, c ConflictHeads, opts ...Merg
 			return Hash32{}, err
 		}
 	}
-	err = db.publish(g, stage, c.Branch, next)
+	err = db.publishBranch(g, stage, c.Branch, next, DurabilityFull)
 	return next, err
 }
 
@@ -443,7 +443,7 @@ func (s syncRun) step(ctx context.Context, g *generation, res SyncResult) (SyncR
 			}
 			return res, err
 		}
-		if err = s.db.publish(g, stage, s.branch, next); err != nil {
+		if err = s.db.publishBranch(g, stage, s.branch, next, DurabilityFull); err != nil {
 			return res, err
 		}
 	} else {
@@ -571,7 +571,7 @@ func (s syncRun) install(ctx context.Context, g *generation, b *received, res Sy
 	if metadataOnly || next == res.LocalHead {
 		return s.db.persist(g, stage, g.store.Refs, g.names)
 	}
-	return s.db.publish(g, stage, s.branch, next)
+	return s.db.publishBranch(g, stage, s.branch, next, DurabilityFull)
 }
 func (s syncRun) saveConflict(g *generation, b *received, res SyncResult) error {
 	c := ConflictHeads{s.r.ID(), s.branch, res.LocalHead, *res.Remote.Commit}

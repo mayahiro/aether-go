@@ -41,14 +41,18 @@ func (w *writerLock) lockContext(ctx context.Context) error {
 
 // DB owns a file and serializes writes across all its branches. Use Open to create a DB.
 type DB struct {
-	analytics analyticsState
-	remote    Remote
-	fetch     fetchCache
-	syncMu    sync.Mutex
-	syncLocks map[string]*syncLock
-	writer    writerLock
-	clock     Clock
-	current   atomic.Pointer[generation]
+	batches    batchQueue
+	durability Durability
+	durableGen uint64
+	readOnly   bool
+	analytics  analyticsState
+	remote     Remote
+	fetch      fetchCache
+	syncMu     sync.Mutex
+	syncLocks  map[string]*syncLock
+	writer     writerLock
+	clock      Clock
+	current    atomic.Pointer[generation]
 	*physicalFile
 	compactFS    CompactFS
 	auto         AutoCompactOptions
@@ -108,6 +112,25 @@ func (g *generation) release() error {
 
 // Open acquires path, initializes an empty file or verifies and recovers its latest generation.
 func Open(path string, opts *Options) (*DB, error) {
+	var maxBatchSize int
+	var maxBatchDelay time.Duration
+	var durability Durability
+	if opts != nil {
+		maxBatchSize, maxBatchDelay = opts.MaxBatchSize, opts.MaxBatchDelay
+		durability = opts.Durability
+	}
+	if durability > DurabilityNormal {
+		return nil, ErrInvalidDurability
+	}
+	if maxBatchSize < 0 || maxBatchDelay < 0 {
+		return nil, ErrInvalidBatchOptions
+	}
+	if maxBatchSize == 0 {
+		maxBatchSize = 128
+	}
+	if maxBatchDelay == 0 {
+		maxBatchDelay = 5 * time.Millisecond
+	}
 	var fs FS = storage.OSFS{}
 	var clock Clock = wallClock{}
 	if opts != nil {
@@ -132,13 +155,23 @@ func Open(path string, opts *Options) (*DB, error) {
 		if err := auto.normalize(); err != nil {
 			return nil, err
 		}
-		if compactFS == nil {
+		if compactFS == nil && !auto.Policy.limited() {
 			return nil, ErrCompactUnsupported
 		}
 	}
-	f, err := fs.OpenOwned(path)
+	var f File
+	var err error
+	if auto.Policy.limited() {
+		f, err = storage.OpenForRetention(fs, path, format)
+	} else {
+		f, err = fs.OpenOwned(path)
+	}
 	if err != nil {
 		return nil, err
+	}
+	if auto.Enabled && compactFS == nil {
+		f.Close()
+		return nil, ErrCompactUnsupported
 	}
 	if compactFS != nil {
 		if err = compactFS.RecoverCompact(f); err != nil {
@@ -150,13 +183,14 @@ func Open(path string, opts *Options) (*DB, error) {
 			}
 		}
 	}
-	s, names, err := storage.RecoverFormat(f, format)
+	s, names, err := storage.RecoverDatabase(f, format, durability == DurabilityNormal)
 	if err != nil {
 		f.Close()
 		return nil, err
 	}
 	life, stop := context.WithCancel(context.Background())
-	db := &DB{physicalFile: &physicalFile{file: f}, clock: clock, compactFS: compactFS, auto: auto, baseline: s.Tail, life: life, stop: stop}
+	db := &DB{durability: durability, durableGen: s.Generation, physicalFile: &physicalFile{file: f}, clock: clock, compactFS: compactFS, auto: auto, baseline: s.Tail, life: life, stop: stop}
+	db.batches.size, db.batches.delay = maxBatchSize, maxBatchDelay
 	type checkpointer interface{ Checkpoint(string) }
 	if _, ok := f.(checkpointer); ok {
 		db.checkpoint = func(point string) {
@@ -196,7 +230,9 @@ func Open(path string, opts *Options) (*DB, error) {
 func (db *DB) Close() error {
 	db.closeOnce.Do(func() {
 		db.jobMu.Lock()
+		db.batches.mu.Lock()
 		db.closing.Store(true)
+		db.batches.mu.Unlock()
 		if db.stop != nil {
 			db.stop()
 		}
@@ -205,11 +241,15 @@ func (db *DB) Close() error {
 		if job != nil {
 			<-job
 		}
+		db.batches.workers.Wait()
 		db.analytics.shutdown()
 		db.writer.Lock()
 		defer db.writer.Unlock()
 		if g := db.current.Load(); g != nil && !db.recovery.Load() && g.store.Format == 2 {
 			db.closeErr = db.flushLocked(context.Background(), g)
+		}
+		if g := db.current.Load(); g != nil && !db.recovery.Load() {
+			db.closeErr = errors.Join(db.closeErr, db.syncLocked(g))
 		}
 		if db.uncertain != nil {
 			db.closeErr = errors.Join(db.closeErr, db.uncertain.Close())
@@ -359,6 +399,10 @@ func (db *DB) Update(branch string, fn func(WriteTx) error) (Hash32, error) {
 	if err != nil {
 		return Hash32{}, err
 	}
+	return db.updateLocked(g, branch, fn)
+}
+
+func (db *DB) updateLocked(g *generation, branch string, fn func(WriteTx) error) (Hash32, error) {
 	head, err := g.head(branch)
 	if err != nil {
 		return Hash32{}, err
@@ -450,6 +494,9 @@ func (db *DB) branch(name, from string, h Hash32, at bool) error {
 }
 
 func (db *DB) publish(g *generation, stage *storage.Stage, name string, h Hash32) error {
+	return db.publishBranch(g, stage, name, h, db.durability)
+}
+func (db *DB) publishBranch(g *generation, stage *storage.Stage, name string, h Hash32, mode Durability) error {
 	refs, err := prolly.Apply(stage, g.store.Refs, []prolly.Mutation{{Key: []byte(name), Val: h[:], Delete: h == (Hash32{})}})
 	if err != nil {
 		return err
@@ -467,19 +514,32 @@ func (db *DB) publish(g *generation, stage *storage.Stage, name string, h Hash32
 	} else {
 		names[name] = h
 	}
-	return db.persist(g, stage, refs, names)
+	return db.persistMode(g, stage, refs, names, mode)
 }
 func (db *DB) persist(g *generation, stage *storage.Stage, refs Hash32, names map[string]Hash32) error {
+	return db.persistMode(g, stage, refs, names, DurabilityFull)
+}
+func (db *DB) persistMode(g *generation, stage *storage.Stage, refs Hash32, names map[string]Hash32, mode Durability) error {
 	if g.store.Generation == math.MaxUint64 {
 		return ErrGenerationOverflow
 	}
 	if err := stage.FinalizeMetadata(); err != nil {
 		return err
 	}
-	s, err := stage.Persist(db.file, refs, &db.block)
+	nextGen := g.store.Generation + 1
+	if mode == DurabilityNormal && g.store.Generation != db.durableGen {
+		if g.store.Generation >= math.MaxUint64-1 {
+			return ErrGenerationOverflow
+		}
+		nextGen++
+	}
+	s, err := stage.PersistGeneration(db.file, refs, &db.block, nextGen, mode == DurabilityFull)
 	if err != nil {
 		db.recovery.Store(true)
 		return err
+	}
+	if mode == DurabilityFull {
+		db.durableGen = s.Generation
 	}
 	next := db.generation(s, names)
 	if db.checkpoint != nil {

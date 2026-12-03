@@ -10,10 +10,11 @@ import (
 func TestCompactCollectAllowsConcurrentUpdate(t *testing.T) {
 	fs := dst.New(88)
 	db := openV2(t, fs, "db")
+	old := mustPut(t, db, "main", "old", nil)
 	h := mustPut(t, db, "main", "first", nil)
 	disk := db.analytics.sidecar()
 	disk.Put(derived.Key{1}, derived.Key(h), []byte("live"))
-	disk.Put(derived.Key{2}, derived.Key{77}, []byte("orphan"))
+	disk.Put(derived.Key{2}, derived.Key(old), []byte("orphan"))
 	pause, resume := make(chan struct{}), make(chan struct{})
 	fs.Hook = func(p string) error {
 		if p == "derived-work-before-record-sync" {
@@ -23,7 +24,7 @@ func TestCompactCollectAllowsConcurrentUpdate(t *testing.T) {
 		return nil
 	}
 	done := make(chan error, 1)
-	go func() { _, e := db.Compact(t.Context(), RetentionPolicy{}); done <- e }()
+	go func() { _, e := db.Compact(t.Context(), RetentionPolicy{KeepLastCommits: 1}); done <- e }()
 	select {
 	case <-pause:
 	case e := <-done:

@@ -51,6 +51,13 @@ func (s *snapshot) Scan(start, end []byte, yield func(Entry) bool) error {
 	return prolly.Scan(s.reader, s.root, start, end, func(k, v []byte) bool { return yield(Entry{k, v}) })
 }
 
+func (s *snapshot) ReverseScan(start, end []byte, yield func(Entry) bool) error {
+	if s.g == nil {
+		return ErrClosed
+	}
+	return prolly.ReverseScan(s.reader, s.root, start, end, func(k, v []byte) bool { return yield(Entry{k, v}) })
+}
+
 type transaction struct {
 	base                  *storage.Store
 	schema                *Schema
@@ -130,6 +137,14 @@ func (t *transaction) Count() (uint64, error) {
 }
 
 func (t *transaction) Scan(start, end []byte, yield func(Entry) bool) error {
+	return t.scan(start, end, false, yield)
+}
+
+func (t *transaction) ReverseScan(start, end []byte, yield func(Entry) bool) error {
+	return t.scan(start, end, true, yield)
+}
+
+func (t *transaction) scan(start, end []byte, desc bool, yield func(Entry) bool) error {
 	if t.closed {
 		return ErrClosed
 	}
@@ -153,15 +168,24 @@ func (t *transaction) Scan(start, end []byte, yield func(Entry) bool) error {
 	ms = ms[lo:hi]
 	stopped := false
 	emit := func(m prolly.Mutation) bool { return m.Delete || yield(Entry{m.Key, m.Val}) }
-	err := prolly.Scan(t.base, t.root, start, end, func(k, v []byte) bool {
-		for len(ms) > 0 && bytes.Compare(ms[0].Key, k) <= 0 {
+	scan := prolly.Scan
+	if desc {
+		slices.Reverse(ms)
+		scan = prolly.ReverseScan
+	}
+	err := scan(t.base, t.root, start, end, func(k, v []byte) bool {
+		for len(ms) > 0 {
+			cmp := bytes.Compare(ms[0].Key, k)
+			if (!desc && cmp > 0) || (desc && cmp < 0) {
+				break
+			}
 			m := ms[0]
 			ms = ms[1:]
 			if !emit(m) {
 				stopped = true
 				return false
 			}
-			if bytes.Equal(m.Key, k) {
+			if cmp == 0 {
 				return true
 			}
 		}

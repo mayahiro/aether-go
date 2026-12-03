@@ -319,8 +319,8 @@ func (a *checker) guard(body ast.Node, target ast.Expr, db bool) {
 		}
 		m, r := a.method(c)
 		if db {
-			if (m == "Update" || m == "Close") && typeIs(a.info.TypeOf(r), "DB") && a.same(r, target) {
-				a.problem(c, "reentrant "+m+" on the same DB during Update")
+			if (m == "Update" || m == "Batch" || m == "SyncToDisk" || m == "Close") && typeIs(a.info.TypeOf(r), "DB") && a.same(r, target) {
+				a.problem(c, "reentrant "+m+" on the same DB during a write callback")
 			}
 			return true
 		}
@@ -371,11 +371,11 @@ func (a *checker) inspect(f *ast.File) {
 			}
 			if fn, ok := a.resolve(x.Args[len(x.Args)-1]).(*ast.FuncLit); ok {
 				switch m {
-				case "Update":
+				case "Update", "Batch":
 					if typeIs(a.info.TypeOf(r), "DB") {
 						a.guard(fn.Body, r, true)
 					}
-				case "Scan":
+				case "Scan", "ReverseScan":
 					a.guard(fn.Body, a.txOf(r), false)
 				}
 			}

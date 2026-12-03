@@ -174,7 +174,9 @@ func TestSyncConflictAndUnknown(t *testing.T) {
 	if !errors.As(err, &conflict) {
 		t.Fatal(err)
 	}
-	_, err = b.Compact(ctx, RetentionPolicy{})
+	mustPut(t, b, "main", "intermediate", nil)
+	mustPut(t, b, "main", "later", nil)
+	_, err = b.Compact(ctx, RetentionPolicy{KeepLastCommits: 1})
 	requireOK(t, err)
 	requireOK(t, b.Close())
 	b, err = Open("b", &Options{FS: fs})
@@ -217,6 +219,10 @@ func TestSyncConflictAndUnknown(t *testing.T) {
 		requireOK(t, err)
 		requireOK(t, s.Close())
 	}
+	_, err = b.Compact(ctx, RetentionPolicy{KeepLastCommits: 1})
+	requireOK(t, err)
+	_, err = b.SnapshotAt(old)
+	wantErr(t, err, ErrCommitNotFound)
 }
 func TestHistoryEdgeRestoredOnlyByFullPull(t *testing.T) {
 	ctx := context.Background()
@@ -225,11 +231,10 @@ func TestHistoryEdgeRestoredOnlyByFullPull(t *testing.T) {
 	old := mustPut(t, db, "main", "a", []byte{1})
 	requireOK(t, db.Branch("side", "main"))
 	side := mustPut(t, db, "side", "side", nil)
-	tip := mustPut(t, db, "main", "tip", nil)
+	mustPut(t, db, "main", "tip", nil)
 	_, err := db.Push(ctx, r, "main", SyncOptions{})
 	requireOK(t, err)
-	cutParent(t, db, tip, 0)
-	_, err = db.Compact(ctx, RetentionPolicy{})
+	_, err = db.Compact(ctx, RetentionPolicy{KeepLastCommits: 1})
 	requireOK(t, err)
 	_, err = db.Merge("main", "side")
 	wantErr(t, err, ErrHistoryBoundary)
