@@ -3,6 +3,7 @@ package aether
 import (
 	"context"
 	"errors"
+	"runtime"
 	"slices"
 	"sync"
 	"time"
@@ -33,14 +34,16 @@ type batchCall struct {
 	result  batchResult
 }
 type batchResult struct {
-	hash       Hash32
-	err        error
-	panicValue any
+	hash             Hash32
+	err              error
+	panicValue       any
+	panicked, goexit bool
 }
 
 // Batch groups concurrent callbacks on one branch into a single commit. Write idempotent
 // callbacks because a callback failure or panic before publication can cause one individual retry.
-// Each caller receives its own panic. ErrCommitUnknown returns the same candidate to the group.
+// A single callback runs once. A panic or runtime.Goexit is propagated to its caller.
+// ErrCommitUnknown returns the same candidate to the group.
 // Cancellation withdraws queued work. Once execution starts, wait for the definitive result.
 // As with Update, callbacks must not reenter a writer or Close.
 func (db *DB) Batch(ctx context.Context, branch string, fn func(WriteTx) error) (Hash32, error) {
@@ -88,7 +91,10 @@ func (db *DB) Batch(ctx context.Context, branch string, fn func(WriteTx) error) 
 		}
 		<-call.done
 	}
-	if call.result.panicValue != nil {
+	if call.result.goexit {
+		runtime.Goexit()
+	}
+	if call.result.panicked {
 		panic(call.result.panicValue)
 	}
 	return call.result.hash, call.result.err
@@ -119,8 +125,6 @@ func (q *batchQueue) withdraw(b *branchBatch, c *batchCall) bool {
 }
 
 func (db *DB) serveBatch(branch string, b *branchBatch, deadline time.Time) {
-	q := &db.batches
-	defer q.workers.Done()
 	timer := time.NewTimer(time.Until(deadline))
 	defer timer.Stop()
 	select {
@@ -128,38 +132,16 @@ func (db *DB) serveBatch(branch string, b *branchBatch, deadline time.Time) {
 	case <-timer.C:
 	case <-db.life.Done():
 	}
+	db.drainBatch(branch, b, nil)
+}
+
+func (db *DB) drainBatch(branch string, b *branchBatch, rescue []*batchCall) {
+	q := &db.batches
+	defer q.workers.Done()
+	if len(rescue) > 0 {
+		db.runBatchGroup(branch, b, rescue)
+	}
 	for {
-		locked := db.writer.lockContext(db.life) == nil
-		q.mu.Lock()
-		var g *generation
-		err := ErrClosed
-		if locked {
-			g, err = db.active()
-		}
-		n := min(len(b.pending), q.size)
-		group := b.pending[:n:n]
-		b.pending = b.pending[n:]
-		live := group[:0]
-		for _, c := range group {
-			c.started = true
-			cause := err
-			if cause == nil {
-				cause = c.ctx.Err()
-			}
-			if cause != nil {
-				c.result.err = cause
-				close(c.done)
-			} else {
-				live = append(live, c)
-			}
-		}
-		q.mu.Unlock()
-		if len(live) > 0 {
-			db.runBatch(g, branch, live)
-		}
-		if locked {
-			db.writer.Unlock()
-		}
 		q.mu.Lock()
 		if len(b.pending) == 0 {
 			delete(q.branches, branch)
@@ -167,55 +149,131 @@ func (db *DB) serveBatch(branch string, b *branchBatch, deadline time.Time) {
 			return
 		}
 		q.mu.Unlock()
+		db.runBatchGroup(branch, b, nil)
 	}
 }
 
-func invokeBatch(fn func(WriteTx) error, tx WriteTx) (err error, panicked any) {
-	defer func() { panicked = recover() }()
+func (db *DB) takeBatch(b *branchBatch, err error) []*batchCall {
+	q := &db.batches
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	n := min(len(b.pending), q.size)
+	group := b.pending[:n:n]
+	b.pending = b.pending[n:]
+	live := group[:0]
+	for _, c := range group {
+		c.started = true
+		cause := err
+		if cause == nil {
+			cause = c.ctx.Err()
+		}
+		if cause != nil {
+			c.finish(batchResult{err: cause})
+		} else {
+			live = append(live, c)
+		}
+	}
+	return live
+}
+
+func (c *batchCall) finish(result batchResult) {
+	c.result = result
+	close(c.done)
+}
+
+func invokeBatch(fn func(WriteTx) error, tx WriteTx) (err error, panicValue any, panicked bool) {
+	completed := false
+	defer func() {
+		if !completed {
+			panicked = true
+			panicValue = recover()
+		}
+	}()
 	err = fn(tx)
+	completed = true
 	return
 }
 
 var errRetryBatch = errors.New("aether: retry individual batch callbacks")
 
-func (db *DB) runBatch(g *generation, branch string, calls []*batchCall) {
-	var retry bool
-	hash, err := db.updateLocked(g, branch, func(tx WriteTx) error {
-		t := tx.(*transaction)
-		for _, c := range calls {
-			before := t.schemaHash
-			previousSchema := t.schemaRaw != nil
-			e, p := invokeBatch(c.fn, tx)
-			if e != nil || p != nil || previousSchema && before != t.schemaHash {
-				c.result.panicValue = p
-				retry = true
-				return errRetryBatch
-			}
-		}
-		return nil
-	})
-	if !retry {
-		for _, c := range calls {
-			c.result = batchResult{hash: hash, err: err}
-			close(c.done)
-		}
+func (db *DB) runBatchGroup(branch string, b *branchBatch, rescue []*batchCall) {
+	if rescue != nil {
+		db.writer.Lock()
+	} else if db.writer.lockContext(db.life) != nil {
+		db.takeBatch(b, ErrClosed)
 		return
 	}
-	for _, c := range calls {
-		if db.recovery.Load() {
-			c.result.err = ErrNeedsRecovery
-		} else {
-			c.result.hash, c.result.err = db.updateLocked(db.current.Load(), branch, func(tx WriteTx) error {
-				e, p := invokeBatch(c.fn, tx)
-				if c.result.panicValue == nil {
-					c.result.panicValue = p
-				}
-				if c.result.panicValue != nil {
+	defer db.writer.Unlock()
+
+	calls := rescue
+	if rescue == nil {
+		_, err := db.active()
+		calls = db.takeBatch(b, err)
+	}
+	var active *batchCall
+	remaining := calls
+	defer func() {
+		if active == nil {
+			return
+		}
+		active.finish(batchResult{goexit: true})
+		var next []*batchCall
+		for _, c := range remaining {
+			if c != active {
+				next = append(next, c)
+			}
+		}
+		q := &db.batches
+		q.mu.Lock()
+		defer q.mu.Unlock()
+		if len(next) == 0 && len(b.pending) == 0 {
+			delete(q.branches, branch)
+			return
+		}
+		q.workers.Add(1)
+		go db.drainBatch(branch, b, next)
+	}()
+
+	if rescue == nil && len(calls) > 1 {
+		retry := false
+		hash, err := db.updateLocked(db.current.Load(), branch, func(tx WriteTx) error {
+			t := tx.(*transaction)
+			for _, c := range calls {
+				before, hadSchema := t.schemaHash, t.schemaRaw != nil
+				active = c
+				err, _, panicked := invokeBatch(c.fn, tx)
+				active = nil
+				if err != nil || panicked || hadSchema && before != t.schemaHash {
+					retry = true
 					return errRetryBatch
 				}
-				return e
-			})
+			}
+			return nil
+		})
+		if !retry {
+			for _, c := range calls {
+				c.finish(batchResult{hash: hash, err: err})
+			}
+			return
 		}
-		close(c.done)
+	}
+	for i, c := range calls {
+		if db.recovery.Load() {
+			c.finish(batchResult{err: ErrNeedsRecovery})
+			continue
+		}
+		remaining = calls[i+1:]
+		var result batchResult
+		result.hash, result.err = db.updateLocked(db.current.Load(), branch, func(tx WriteTx) error {
+			active = c
+			err, p, panicked := invokeBatch(c.fn, tx)
+			active = nil
+			if panicked {
+				result.panicValue, result.panicked = p, true
+				return errRetryBatch
+			}
+			return err
+		})
+		c.finish(result)
 	}
 }

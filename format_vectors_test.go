@@ -2,7 +2,6 @@ package aether
 
 import (
 	"bytes"
-	"context"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -27,9 +26,9 @@ type schemaFixture struct {
 	MinKey, MaxKey, MaxEnd string
 }
 type fileFixture struct {
-	Before, After, Partial []string
-	Chunks                 []vectorChunk
-	Parent, Tip, MetaRoot  string
+	Clean, Partial        []string
+	Chunks                []vectorChunk
+	Parent, Tip, MetaRoot string
 }
 
 func fixedChunk(v []byte) vectorChunk {
@@ -59,27 +58,22 @@ func schemaOracle(s Schema) []byte {
 		}
 	}
 	v := refHeader(5, 0, len(s.Tables), 16+len(body))
-	v[2] = 2
 	copy(v[16:], body)
 	return v
 }
-func fixtureBlocks(version uint32, g uint64, refs, meta Hash32, flags, tail uint64) []string {
+func fixtureBlocks(g uint64, refs, meta Hash32, flags, tail uint64) []string {
 	blocks := make([]string, 2)
 	for i := range 2 {
 		p := make([]byte, 4096)
 		copy(p, "AETHERDB")
-		little.PutUint32(p[8:], version)
+		little.PutUint32(p[8:], 1)
 		little.PutUint64(p[16:], g+uint64(i))
 		copy(p[24:], refs[:])
 		little.PutUint64(p[56:], tail)
 		little.PutUint64(p[64:], flags)
-		end := 72
-		if version == 2 {
-			copy(p[72:], meta[:])
-			end = 104
-		}
-		h := blake3.Sum256(p[:end])
-		copy(p[end:], h[:])
+		copy(p[72:], meta[:])
+		h := blake3.Sum256(p[:104])
+		copy(p[104:], h[:])
 		blocks[(g+uint64(i)+1)%2] = hex.EncodeToString(p)
 	}
 	return blocks
@@ -139,7 +133,6 @@ func TestGenerateFormatVectors(t *testing.T) {
 
 	o := oracle{}
 	parent := modelCommit(o, Hash32{}, 7)
-	refs := o.tree([]Entry{{[]byte("main"), parent[:]}})
 	fv := fileFixture{Parent: fmt.Sprintf("%x", parent)}
 	tail := uint64(8192)
 	ordered := func(h Hash32) {
@@ -148,11 +141,20 @@ func TestGenerateFormatVectors(t *testing.T) {
 		tail += uint64((len(v) + 7) &^ 7)
 	}
 	ordered(parent)
-	ordered(refs)
-	fv.Before = fixtureBlocks(1, 2, refs, Hash32{}, 0, tail)
-	fv.After = fixtureBlocks(2, 3, refs, Hash32{}, 0, tail)
 	schema := o.save(schemaOracle(typedSchema()))
 	ordered(schema)
+	table := o.tree([]Entry{{[]byte{1, 0, 0, 0, 1, 'k'}, all}})
+	ordered(table)
+	commit := refHeader(3, 0, 1, 152)
+	copy(commit[48:], schema[:])
+	little.PutUint64(commit[80:], 8)
+	copy(commit[88:], table[:])
+	copy(commit[120:], parent[:])
+	cleanTip := o.save(commit)
+	ordered(cleanTip)
+	refs := o.tree([]Entry{{[]byte("main"), cleanTip[:]}})
+	ordered(refs)
+	fv.Clean = fixtureBlocks(1, refs, Hash32{}, 0, tail)
 	missing := Hash32{13}
 	row := refHeader(1, 0, 1, 16+8+1+32)
 	little.PutUint16(row[16:], 24)
@@ -163,12 +165,8 @@ func TestGenerateFormatVectors(t *testing.T) {
 	copy(row[25:], missing[:])
 	root := o.save(row)
 	ordered(root)
-	commit := refHeader(3, 0, 1, 152)
-	commit[2] = 2
+	commit = bytes.Clone(commit)
 	copy(commit[16:], root[:])
-	copy(commit[48:], schema[:])
-	little.PutUint64(commit[80:], 8)
-	copy(commit[120:], parent[:])
 	tip := o.save(commit)
 	ordered(tip)
 	id := Hash32{1}
@@ -192,8 +190,8 @@ func TestGenerateFormatVectors(t *testing.T) {
 	ordered(refs)
 	fv.MetaRoot = fmt.Sprintf("%x", meta)
 	fv.Tip = fmt.Sprintf("%x", tip)
-	fv.Partial = fixtureBlocks(2, 5, refs, meta, 3, tail)
-	save("file_v2", fv)
+	fv.Partial = fixtureBlocks(3, refs, meta, 3, tail)
+	save("file_v1", fv)
 }
 
 func TestFormatVectors(t *testing.T) {
@@ -202,7 +200,7 @@ func TestFormatVectors(t *testing.T) {
 	var fv fileFixture
 	readFixture(t, "record_v1", &rv)
 	readFixture(t, "schema_v1", &sv)
-	readFixture(t, "file_v2", &fv)
+	readFixture(t, "file_v1", &fv)
 	s := typedSchema()
 	defs := []vectorChunk{sv.Initial, sv.Evolved, sv.Fork}
 	for i, def := range defs {
@@ -217,9 +215,8 @@ func TestFormatVectors(t *testing.T) {
 		if fixedChunk(p) != def {
 			t.Fatal("schema", i)
 		}
-		if _, err := chunk.Decode(p); err == nil {
-			t.Fatal("old chunk decoder accepted schema")
-		}
+		_, e = chunk.Decode(p)
+		requireOK(t, e)
 	}
 	if hex.EncodeToString(primary(nil, 1, nil)) != sv.MinKey || hex.EncodeToString(primary(nil, math.MaxUint32, nil)) != sv.MaxKey || sv.MaxEnd != "02" {
 		t.Fatal("table bounds")
@@ -273,13 +270,28 @@ func TestFormatVectors(t *testing.T) {
 		return p
 	}
 	fs := dst.New(1)
-	fs.Restore("db", image(fv.Before))
+	fs.Restore("db", image(fv.Clean))
 	db, e := Open("db", &Options{FS: fs})
 	requireOK(t, e)
-	requireOK(t, db.UpgradeFormat(context.Background()))
-	if !bytes.Equal(fs.Image("db"), image(fv.After)) {
-		t.Fatal("migration bytes")
-	}
+	requireOK(t, db.View("main", func(s Snapshot) error {
+		v, err := db.current.Load().store.Borrow(s.CommitHash())
+		if err != nil || v.TableRoot() == (Hash32{}) || fmt.Sprintf("%x", v.Parent(0)) != fv.Parent {
+			t.Fatal("clean commit", err)
+		}
+		c, err := s.Table(1)
+		if err != nil {
+			return err
+		}
+		row, ok, err := c.Get([]byte("k"))
+		if err != nil || !ok {
+			t.Fatal("clean row", err)
+		}
+		n, ok, err := row.Int64(1)
+		if err != nil || !ok || n != -23 {
+			t.Fatal(n, ok, err)
+		}
+		return nil
+	}))
 	requireOK(t, db.Close())
 	fs.Restore("db", image(fv.Partial))
 	db, e = Open("db", &Options{FS: fs})

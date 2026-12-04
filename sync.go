@@ -75,9 +75,6 @@ func (db *DB) Conflicts(branch string) ([]ConflictHeads, error) {
 		return nil, err
 	}
 	defer g.release()
-	if g.store.Format != 2 {
-		return nil, ErrUpgradeRequired
-	}
 	if !chunk.ValidName([]byte(branch)) {
 		return nil, ErrInvalidBranchName
 	}
@@ -100,9 +97,6 @@ func (db *DB) ResolveConflict(ctx context.Context, c ConflictHeads, opts ...Merg
 	g, err := db.active()
 	if err != nil {
 		return Hash32{}, err
-	}
-	if g.store.Format != 2 {
-		return Hash32{}, ErrUpgradeRequired
 	}
 	if _, ok := g.store.Meta.Get(c.key()); !ok {
 		return Hash32{}, ErrBranchNotFound
@@ -137,7 +131,7 @@ func (db *DB) ResolveConflict(ctx context.Context, c ConflictHeads, opts ...Merg
 			return Hash32{}, err
 		}
 	}
-	err = db.publishBranch(g, stage, c.Branch, next, DurabilityFull)
+	err = db.publishBranch(g, stage, c.Branch, next, DurabilityFull, Hash32{})
 	return next, err
 }
 
@@ -219,14 +213,8 @@ func (s syncRun) ref(ctx context.Context) (RefState, error) {
 }
 func (db *DB) synchronize(ctx context.Context, r Remote, branch string, o SyncOptions, d direction) (SyncResult, error) {
 	result := SyncResult{Branch: branch}
-	g, err := db.acquire()
-	if err != nil {
+	if _, err := db.active(); err != nil {
 		return result, err
-	}
-	v := g.store.Format
-	g.release()
-	if v != 2 {
-		return result, ErrUpgradeRequired
 	}
 	if r == nil || r.ID() == (Hash32{}) {
 		return result, ErrRemoteMismatch
@@ -251,7 +239,7 @@ func (db *DB) synchronize(ctx context.Context, r Remote, branch string, o SyncOp
 		if err = ctx.Err(); err != nil {
 			return result, err
 		}
-		g, err = db.acquire()
+		g, err := db.acquire()
 		if err != nil {
 			return result, err
 		}
@@ -443,7 +431,7 @@ func (s syncRun) step(ctx context.Context, g *generation, res SyncResult) (SyncR
 			}
 			return res, err
 		}
-		if err = s.db.publishBranch(g, stage, s.branch, next, DurabilityFull); err != nil {
+		if err = s.db.publishBranch(g, stage, s.branch, next, DurabilityFull, Hash32{}); err != nil {
 			return res, err
 		}
 	} else {
@@ -571,7 +559,7 @@ func (s syncRun) install(ctx context.Context, g *generation, b *received, res Sy
 	if metadataOnly || next == res.LocalHead {
 		return s.db.persist(g, stage, g.store.Refs, g.names)
 	}
-	return s.db.publishBranch(g, stage, s.branch, next, DurabilityFull)
+	return s.db.publishBranch(g, stage, s.branch, next, DurabilityFull, Hash32{})
 }
 func (s syncRun) saveConflict(g *generation, b *received, res SyncResult) error {
 	c := ConflictHeads{s.r.ID(), s.branch, res.LocalHead, *res.Remote.Commit}

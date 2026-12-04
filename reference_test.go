@@ -38,10 +38,10 @@ func (o oracle) commit(root, parent Hash32, time int64) Hash32 {
 	if parent != (Hash32{}) {
 		n = 1
 	}
-	p := refHeader(3, 0, n, 88+32*n)
+	p := refHeader(3, 0, n, 120+32*n)
 	copy(p[16:], root[:])
 	little.PutUint64(p[80:], uint64(time))
-	copy(p[88:], parent[:])
+	copy(p[120:], parent[:])
 	return o.save(p)
 }
 
@@ -132,8 +132,8 @@ func refSuper(gen uint64, refs Hash32, tail uint64) []byte {
 	little.PutUint64(b[16:], gen)
 	copy(b[24:], refs[:])
 	little.PutUint64(b[56:], tail)
-	h := blake3.Sum256(b[:72])
-	copy(b[72:], h[:])
+	h := blake3.Sum256(b[:104])
+	copy(b[104:], h[:])
 	return b
 }
 

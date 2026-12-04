@@ -10,7 +10,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
-	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -247,7 +246,7 @@ import (
 )
 
 func TestWide(t *testing.T) {
-	db, err := a.Open(filepath.Join(t.TempDir(), "data"), &a.Options{FormatVersion: 2})
+	db, err := a.Open(filepath.Join(t.TempDir(), "data"), nil)
 	if err != nil { t.Fatal(err) }
 	defer db.Close()
 	head, err := db.Update("main", func(tx a.WriteTx) error {
@@ -286,9 +285,6 @@ func TestWide(t *testing.T) {
 }
 `))
 	bin := filepath.Join(dir, "aether-fuse")
-	if runtime.GOOS == "windows" {
-		bin += ".exe"
-	}
 	build := exec.CommandContext(t.Context(), "go", "build", "-o", bin, "./cmd/aether-fuse")
 	build.Dir = root
 	if out, err := build.CombinedOutput(); err != nil {

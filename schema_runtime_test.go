@@ -28,7 +28,7 @@ func phase4History() []Schema {
 func TestMigrateThroughHistory(t *testing.T) {
 	history := phase4History()
 	p := filepath.Join(t.TempDir(), "data")
-	db, e := Open(p, &Options{FormatVersion: 2})
+	db, e := Open(p, nil)
 	requireOK(t, e)
 	ctx := t.Context()
 	_, e = MigrateSchema(ctx, db, "main", history[:1])
@@ -89,7 +89,7 @@ func TestMigrateThroughHistory(t *testing.T) {
 	if !errors.Is(e, ErrIncompatibleSchema) {
 		t.Fatal("obsolete writer", e)
 	}
-	fresh := openV2(t, dst.New(55), "fresh")
+	fresh := openNamed(t, dst.New(55), "fresh")
 	head, e = MigrateSchema(ctx, fresh, "main", history)
 	requireOK(t, e)
 	store := fresh.current.Load().store
@@ -113,12 +113,12 @@ func TestMigrateThroughHistory(t *testing.T) {
 	}
 }
 
-func TestMigrationFormatAndNilModel(t *testing.T) {
+func TestMigrationAndNilModel(t *testing.T) {
 	h := phase4History()
 	db, e := Open("db", &Options{FS: dst.New(51)})
 	requireOK(t, e)
 	defer db.Close()
-	if _, e = MigrateSchema(t.Context(), db, "main", h); !errors.Is(e, ErrUpgradeRequired) {
+	if _, e = MigrateSchema(t.Context(), db, "main", h); e != nil {
 		t.Fatal(e)
 	}
 	var model *StaticEmbedder
@@ -129,7 +129,7 @@ func TestMigrationFormatAndNilModel(t *testing.T) {
 
 func TestBoundTableLocalScan(t *testing.T) {
 	history := phase4History()[:1]
-	db := openV2(t, dst.New(72), "db")
+	db := openNamed(t, dst.New(72), "db")
 	head, err := MigrateSchema(t.Context(), db, "main", history)
 	requireOK(t, err)
 	snap, err := db.SnapshotAt(head)

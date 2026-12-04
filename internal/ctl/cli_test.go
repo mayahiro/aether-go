@@ -3,6 +3,7 @@ package ctl
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,7 +14,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -22,13 +22,14 @@ import (
 	a "github.com/mayahiro/aether-go"
 	s "github.com/mayahiro/aether-go/examples/orders"
 	"github.com/mayahiro/aether-go/httpcas"
+	"github.com/mayahiro/aether-go/internal/blake3"
 	"github.com/mayahiro/aether-go/internal/dst"
 	"github.com/mayahiro/aether-go/internal/storage"
 )
 
 func seed(t *testing.T) (string, string) {
 	path := filepath.Join(t.TempDir(), "data")
-	db, e := a.Open(path, &a.Options{FormatVersion: 2})
+	db, e := a.Open(path, nil)
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -70,9 +71,6 @@ func TestCommandProcess(t *testing.T) {
 	db, def := seed(t)
 	target := filepath.Join(filepath.Dir(db), "rows")
 	exe := filepath.Join(t.TempDir(), "aetherctl")
-	if runtime.GOOS == "windows" {
-		exe += ".exe"
-	}
 	build := exec.CommandContext(t.Context(), "go", "build", "-o", exe, "../../cmd/aetherctl")
 	if b, e := build.CombinedOutput(); e != nil {
 		t.Fatal(string(b), e)
@@ -200,12 +198,13 @@ func TestCommandProcess(t *testing.T) {
 		t.Fatal(err)
 	}
 	original := append(image(t, legacy), []byte("uncommitted tail")...)
+	original[8] = 2
 	if err = os.WriteFile(legacy, original, 0600); err != nil {
 		t.Fatal(err)
 	}
 	for _, flags := range [][]string{{"--keep-duration", "1s"}, {"--keep-last", "1"}} {
 		result := invoke(1, append([]string{"compact"}, append(flags, "--json", legacy)...)...)
-		if !bytes.Contains(result, []byte("retention_unsupported")) || !bytes.Equal(original, image(t, legacy)) {
+		if !bytes.Contains(result, []byte("corrupt")) || !bytes.Equal(original, image(t, legacy)) {
 			t.Fatal(string(result))
 		}
 	}
@@ -372,7 +371,7 @@ func TestSyncCommands(t *testing.T) {
 }
 func TestLosslessExport(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "db")
-	db, e := a.Open(path, &a.Options{FormatVersion: 2})
+	db, e := a.Open(path, nil)
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -419,7 +418,7 @@ func TestDeclaredHistoryBoundary(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	store, names, e := storage.RecoverFormat(f, 2)
+	store, names, e := storage.Recover(f)
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -520,4 +519,131 @@ func TestScopedCleanAndModelMismatch(t *testing.T) {
 	call(0, "derived", "clean", "--table", "Order", "--definition", definition)
 	checkIndexes("main", false, true, false)
 	checkIndexes("before", false, false, true)
+}
+
+func TestMaintenanceDoesNotCreateVanishedDatabase(t *testing.T) {
+	path, def := seed(t)
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{
+		{"compact"}, {"compact", "--keep-last", "1"}, {"derived", "clean"}, {"derived", "clean", "--table", "Order"},
+		{"derived", "rebuild", "--table", "Order", "--definition", def}, {"sync", "push", "--remote", "https://cas.test"},
+	} {
+		var out, stderr bytes.Buffer
+		code := Run(t.Context(), append(args, "--json", path), &out, &stderr)
+		if code != 1 || !bytes.Contains(out.Bytes(), []byte(`"kind":"not_found"`)) {
+			t.Fatal(args, code, out.String())
+		}
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(args, err)
+		}
+	}
+}
+
+func TestPullLegacyTipLeavesDestinationAbsent(t *testing.T) {
+	r := dst.NewRemote()
+	raw := make([]byte, 88)
+	copy(raw, []byte{0x7b, 0xae, 1, 3})
+	binary.LittleEndian.PutUint32(raw[8:], 72)
+	h := a.Hash32(blake3.Sum256(raw))
+	r.Chunks[h] = raw
+	r.Refs["main"] = a.RefState{Commit: &h, Version: "0123456789abcdef0123456789abcdef", ETag: "\"legacy\""}
+	handler := httpcas.NewHandler(dst.Sink{Remote: r})
+	prior := http.DefaultTransport
+	http.DefaultTransport = serving(handler.ServeHTTP)
+	defer func() { http.DefaultTransport = prior }()
+	path := filepath.Join(t.TempDir(), "absent")
+	x := options{cmd: "sync", action: "pull", remote: "https://cas.test", branch: "main", db: path}
+	_, err := execute(t.Context(), x)
+	if !errors.Is(err, a.ErrCorruptChunk) || r.Gets[h] != 1 {
+		t.Fatal(err, r.Gets)
+	}
+	if _, err = os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+}
+
+func TestInspectFormatAndIndexes(t *testing.T) {
+	empty := filepath.Join(t.TempDir(), "empty")
+	db, err := a.Open(empty, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	populated, _ := seed(t)
+	for _, path := range []string{empty, populated} {
+		var out, stderr bytes.Buffer
+		if Run(t.Context(), []string{"inspect", "--json", path}, &out, &stderr) != 0 {
+			t.Fatal(out.String(), stderr.String())
+		}
+		var reply struct {
+			Result struct {
+				Format  int
+				Derived struct{ Indexes map[string]map[string]bool }
+			}
+		}
+		if err := json.Unmarshal(out.Bytes(), &reply); err != nil {
+			t.Fatal(err)
+		}
+		indexes := reply.Result.Derived.Indexes
+		if reply.Result.Format != 1 || indexes == nil || (len(indexes) == 0) != (path == empty) {
+			t.Fatal(reply)
+		}
+		if path == populated {
+			if _, ok := indexes["Order"]["columnar"]; !ok {
+				t.Fatal(indexes)
+			}
+		}
+	}
+}
+
+func TestScopedDerivedUsesOwnedDatabaseAfterRename(t *testing.T) {
+	path, definition := seed(t)
+	replacement, _ := seed(t)
+	prepare := func(p string) {
+		db, err := a.Open(p, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p == replacement {
+			if err = db.Branch("replacement", "main"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err = db.RebuildDerived(t.Context(), a.QueryTarget{Branch: "main"}, 1, "columnar", nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err = db.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	prepare(path)
+	prepare(replacement)
+	db, err := a.Open(path, &a.Options{FS: existingFS{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for _, suffix := range []string{"", ".derived"} {
+		if err = os.Rename(replacement+suffix, path+suffix); err != nil {
+			t.Fatal(err)
+		}
+	}
+	before := image(t, path+".derived")
+	for _, action := range []string{"clean", "rebuild"} {
+		x := options{cmd: "derived", action: action, db: path, at: "branch:replacement", table: "Order", kind: "columnar"}
+		if _, err = runDerived(t.Context(), db, x); !errors.Is(err, a.ErrBranchNotFound) {
+			t.Fatal(action, err)
+		}
+		x.at = "main"
+		_, _ = runDerived(t.Context(), db, x)
+		x.definition = definition
+		_, _ = runDerived(t.Context(), db, x)
+		if !bytes.Equal(before, image(t, path+".derived")) {
+			t.Fatal(action, "changed replacement sidecar")
+		}
+	}
 }

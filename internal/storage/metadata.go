@@ -268,8 +268,13 @@ func (e *MetaEdit) Delete(k string) {
 	e.set(k, "", false)
 	e.changes[k] = prolly.Mutation{Key: []byte(k), Delete: true}
 }
-func (e *MetaEdit) Resolve(h Hash) {
-	e.reverse.walk(string(h[:]), "", func(k, v string) bool { e.Delete(k[32:]); return true })
+func (e *MetaEdit) Resolve(h Hash) bool {
+	before := e.missing
+	e.reverse.walk(string(h[:]), "", func(k, v string) bool {
+		e.Delete(k[32:])
+		return true
+	})
+	return e.missing < before
 }
 func (e *MetaEdit) Changed() bool { return len(e.changes) > 0 }
 
@@ -278,7 +283,7 @@ type metadataWriter struct{ *Stage }
 func (w metadataWriter) Put(raw []byte) (Hash, error) {
 	h, err := w.Stage.Put(raw)
 	if err == nil && w.Meta.missing > 0 {
-		w.Meta.Resolve(h)
+		w.resolve(h)
 	}
 	return h, err
 }

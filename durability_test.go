@@ -14,7 +14,7 @@ import (
 
 func TestNormalDurabilitySlotsAndRecovery(t *testing.T) {
 	fs := dst.New(1)
-	opts := Options{FS: fs, FormatVersion: 2, Durability: DurabilityNormal}
+	opts := Options{FS: fs, Durability: DurabilityNormal}
 	db, err := Open("db", &opts)
 	requireOK(t, err)
 	durable := mustPut(t, db, "main", "stable", []byte("value"))
@@ -124,13 +124,10 @@ func TestInterruptedNormalHeader(t *testing.T) {
 }
 
 func TestDurabilityBoundaries(t *testing.T) {
-	for _, op := range []string{"sync", "close", "compact", "upgrade", "upgrade-existing", "flush", "push", "pull"} {
+	for _, op := range []string{"sync", "close", "compact", "flush", "push", "pull"} {
 		t.Run(op, func(t *testing.T) {
 			fs := dst.New(2)
-			opts := Options{FS: fs, FormatVersion: 2, Durability: DurabilityNormal}
-			if op == "upgrade" {
-				opts.FormatVersion = 1
-			}
+			opts := Options{FS: fs, Durability: DurabilityNormal}
 			db, err := Open("db", &opts)
 			requireOK(t, err)
 			h := mustPut(t, db, "main", "data", nil)
@@ -141,8 +138,6 @@ func TestDurabilityBoundaries(t *testing.T) {
 				err = db.Close()
 			case "compact":
 				_, err = db.Compact(t.Context(), RetentionPolicy{})
-			case "upgrade", "upgrade-existing":
-				err = db.UpgradeFormat(t.Context())
 			case "flush":
 				err = db.FlushCache(t.Context())
 			case "push":
@@ -165,7 +160,7 @@ func TestDurabilityBoundaries(t *testing.T) {
 				r := dst.NewRemote()
 				_, err = db.Push(t.Context(), r, "main", SyncOptions{})
 				requireOK(t, err)
-				source := openV2(t, dst.New(1), "source")
+				source := openNamed(t, dst.New(1), "source")
 				_, err = source.Pull(t.Context(), r, "main", SyncOptions{})
 				requireOK(t, err)
 				h = mustPut(t, source, "main", "remote", nil)

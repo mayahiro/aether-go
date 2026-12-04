@@ -17,16 +17,7 @@ import (
 
 func openTest(t *testing.T, fs FS) *DB {
 	t.Helper()
-	db, err := Open("test", &Options{FS: fs, Clock: &dst.Clock{Time: 123}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if err := db.Close(); err != nil {
-			t.Error(err)
-		}
-	})
-	return db
+	return openNamed(t, fs, "test")
 }
 
 func checkView(t *testing.T, db *DB, name string, n int, row func(int) Entry) {

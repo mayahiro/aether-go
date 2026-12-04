@@ -45,10 +45,6 @@ func TestExternalToolchain(t *testing.T) {
 	}
 	bin := filepath.Join(d, "aether-fuse")
 	gen := filepath.Join(d, "aether-gen")
-	if runtime.GOOS == "windows" {
-		bin += ".exe"
-		gen += ".exe"
-	}
 	write := func(p, s string) {
 		t.Helper()
 		if e := os.WriteFile(p, []byte(s), 0600); e != nil {
@@ -98,7 +94,7 @@ func TestExternalToolchain(t *testing.T) {
 	}
 	write(filepath.Join(only, "reader.go"), "package modelonly\nimport m \"example.org/app/model\"\nfunc read(){for range m.Orders(nil).AllowFullScan().Where(func(v m.OrderView)bool{return v.Amount()>=4}).Iter(){}}")
 	write(source, header+good)
-	testSrc := "package app_test\nimport(\"testing\";m \"example.org/app/model\"; a \"" + core + "\"; \"path/filepath\")\nfunc TestRead(t *testing.T){db,e:=a.Open(filepath.Join(t.TempDir(),\"db\"),&a.Options{FormatVersion:2});if e!=nil{t.Fatal(e)};defer db.Close();h,e:=db.Update(\"main\",func(tx a.WriteTx)error{if e:=m.RegisterSchema(tx);e!=nil{return e};return m.PutOrder(tx,m.Order{Key:\"a\",ID:\"z\",Amount:5})});if e!=nil{t.Fatal(e)};r,e:=db.SnapshotAt(h);if e!=nil{t.Fatal(e)};defer r.Close();seen:=0;for v,e:=range m.Orders(r).AllowFullScan().Desc().Where(func(v m.OrderView)bool{seen++;return v.ID()==\"z\"}).Iter(){if e!=nil||v.Key()!=\"a\"||v.Amount()!=5{t.Fatal(v,e)}};if seen!=1{t.Fatal(seen)}}"
+	testSrc := "package app_test\nimport(\"testing\";m \"example.org/app/model\"; a \"" + core + "\"; \"path/filepath\")\nfunc TestRead(t *testing.T){db,e:=a.Open(filepath.Join(t.TempDir(),\"db\"),nil);if e!=nil{t.Fatal(e)};defer db.Close();h,e:=db.Update(\"main\",func(tx a.WriteTx)error{if e:=m.RegisterSchema(tx);e!=nil{return e};return m.PutOrder(tx,m.Order{Key:\"a\",ID:\"z\",Amount:5})});if e!=nil{t.Fatal(e)};r,e:=db.SnapshotAt(h);if e!=nil{t.Fatal(e)};defer r.Close();seen:=0;for v,e:=range m.Orders(r).AllowFullScan().Desc().Where(func(v m.OrderView)bool{seen++;return v.ID()==\"z\"}).Iter(){if e!=nil||v.Key()!=\"a\"||v.Amount()!=5{t.Fatal(v,e)}};if seen!=1{t.Fatal(seen)}}"
 	write(filepath.Join(client, "client_test.go"), testSrc)
 	tool := "-toolexec=" + bin
 	must(client, false, "go", "build", ".")
@@ -200,7 +196,7 @@ func allowed(s a.Snapshot, tx, other a.WriteTx) {
 `)
 	must(client, true, "go", "build", tool, ".")
 	location := filepath.Join(client, "location_test.go")
-	write(location, "package app_test\nimport (m \"example.org/app/model\"; \"testing\";a \""+core+"\";\"path/filepath\")\nfunc TestLocation(t *testing.T){db,e:=a.Open(filepath.Join(t.TempDir(),\"db\"),&a.Options{FormatVersion:2});if e!=nil{t.Fatal(e)};defer db.Close();h,e:=db.Update(\"main\",func(tx a.WriteTx)error{if e:=m.RegisterSchema(tx);e!=nil{return e};return m.PutOrder(tx,m.Order{Key:\"k\"})});if e!=nil{t.Fatal(e)};snap,_:=db.SnapshotAt(h);defer snap.Close();\nfor range m.Orders(snap).AllowFullScan().Iter(){panic(\"location probe\")} }")
+	write(location, "package app_test\nimport (m \"example.org/app/model\"; \"testing\";a \""+core+"\";\"path/filepath\")\nfunc TestLocation(t *testing.T){db,e:=a.Open(filepath.Join(t.TempDir(),\"db\"),nil);if e!=nil{t.Fatal(e)};defer db.Close();h,e:=db.Update(\"main\",func(tx a.WriteTx)error{if e:=m.RegisterSchema(tx);e!=nil{return e};return m.PutOrder(tx,m.Order{Key:\"k\"})});if e!=nil{t.Fatal(e)};snap,_:=db.SnapshotAt(h);defer snap.Close();\nfor range m.Orders(snap).AllowFullScan().Iter(){panic(\"location probe\")} }")
 	loc, err := execIn(client, true, "go", "test", "-trimpath", tool, "-run", "TestLocation", ".")
 	if err == nil || !strings.Contains(loc, "example.org/app/location_test.go:4") {
 		t.Fatalf("lost source location: %s", loc)
@@ -220,9 +216,6 @@ func allowed(s a.Snapshot, tx, other a.WriteTx) {
 	rsp := filepath.Join(d, "response")
 	write(rsp, "-V=full\n")
 	compiler := filepath.Join(runtime.GOROOT(), "pkg", "tool", runtime.GOOS+"_"+runtime.GOARCH, "compile")
-	if runtime.GOOS == "windows" {
-		compiler += ".exe"
-	}
 	if s := must(client, false, bin, compiler, "@"+rsp); !strings.Contains(s, "aether-fuse=") {
 		t.Fatal(s)
 	}

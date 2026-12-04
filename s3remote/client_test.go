@@ -222,7 +222,7 @@ func TestConditionalObjectsAndRetries(t *testing.T) {
 	}
 	devices := make([]*aether.DB, 2)
 	for i := range devices {
-		devices[i], err = aether.Open("db", &aether.Options{FS: dst.New(int64(i)), FormatVersion: 2})
+		devices[i], err = aether.Open("db", &aether.Options{FS: dst.New(int64(i))})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -294,7 +294,7 @@ func measurePushReads(t *testing.T, config Config, mode string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	db, err := aether.Open("db", &aether.Options{FS: dst.New(1), Clock: &dst.Clock{Time: 42}, FormatVersion: 2})
+	db, err := aether.Open("db", &aether.Options{FS: dst.New(1), Clock: &dst.Clock{Time: 42}})
 	if err != nil {
 		t.Fatal(err)
 	}

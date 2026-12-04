@@ -10,10 +10,9 @@ import (
 )
 
 var (
-	ErrRetentionUnsupported = errors.New("aether: retention limit unsupported")
-	ErrCompactUnsupported   = errors.New("aether: storage does not support compaction")
-	ErrCompactUnknown       = errors.New("aether: replacement outcome unknown")
-	ErrMultipleHardLinks    = errors.New("aether: database has multiple hard links")
+	ErrCompactUnsupported = errors.New("aether: storage does not support compaction")
+	ErrCompactUnknown     = errors.New("aether: replacement outcome unknown")
+	ErrMultipleHardLinks  = errors.New("aether: database has multiple hard links")
 )
 
 // CompactFS is an optional extension to FS for durable, same-volume replacement.
@@ -195,9 +194,6 @@ func Mark(ctx context.Context, s *Store) (*CopyPlan, error) {
 }
 
 func MarkWithRetention(ctx context.Context, s *Store, count int, age time.Duration, now int64) (*CopyPlan, error) {
-	if (count > 0 || age > 0) && s.Format != 2 {
-		return nil, ErrRetentionUnsupported
-	}
 	if s.Generation == math.MaxUint64 {
 		return nil, ErrGenerationOverflow
 	}
@@ -414,7 +410,7 @@ func finishCandidate(ctx context.Context, f File, super Super, live uint64) (*St
 	if err := f.Sync(); err != nil {
 		return nil, nil, 0, err
 	}
-	next, names, err := recoverFile(ctx, f, &super, super.Format)
+	next, names, err := readGeneration(ctx, f, &super, false, false)
 	if err != nil {
 		return nil, nil, 0, err
 	}

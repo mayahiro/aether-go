@@ -17,7 +17,8 @@ import (
 
 	a "github.com/mayahiro/aether-go"
 	"github.com/mayahiro/aether-go/httpcas"
-	"github.com/mayahiro/aether-go/internal/derived"
+	"github.com/mayahiro/aether-go/internal/chunk"
+	"github.com/mayahiro/aether-go/internal/protocol"
 	"github.com/mayahiro/aether-go/internal/storage"
 	"github.com/mayahiro/aether-go/s3remote"
 )
@@ -181,27 +182,47 @@ func (x options) client() (a.Remote, error) {
 
 var strictBoundary = errors.New("aether: incomplete closure at declared boundaries")
 
-type retentionFS struct{ storage.OSFS }
+type existingFS struct{ storage.OSFS }
 
-func (fs retentionFS) OpenOwned(path string) (storage.File, error) {
-	return storage.OpenForRetention(fs.OSFS, path, 1)
+func (fs existingFS) OpenOwned(path string) (storage.File, error) {
+	return fs.OpenExistingDatabase(path)
+}
+
+type pullFS struct {
+	storage.OSFS
+	ctx    context.Context
+	remote a.Remote
+	branch string
+}
+
+func (fs pullFS) OpenOwned(path string) (storage.File, error) {
+	f, err := fs.OpenExistingDatabase(path)
+	if !errors.Is(err, os.ErrNotExist) {
+		return f, err
+	}
+	ref, err := fs.remote.GetRef(fs.ctx, fs.branch)
+	if err != nil {
+		return nil, err
+	}
+	if ref.Commit != nil {
+		p, err := fs.remote.GetChunk(fs.ctx, *ref.Commit)
+		if err != nil {
+			return nil, err
+		}
+		if err = protocol.ValidateChunk(*ref.Commit, p); err != nil {
+			return nil, err
+		}
+		if chunk.View(p).Kind() != chunk.Commit {
+			return nil, a.ErrCorruptChunk
+		}
+	}
+	return fs.OSFS.OpenOwned(path)
 }
 
 func execute(ctx context.Context, x options) (value any, err error) {
 	var remote a.Remote
 	if x.cmd == "sync" {
 		remote, err = x.client()
-		if err != nil {
-			return nil, err
-		}
-	}
-	if x.cmd == "compact" && (x.keep > 0 || x.duration > 0) {
-		f, err := storage.OpenObservationFile(x.db)
-		if err != nil {
-			return nil, err
-		}
-		err = storage.CheckRetentionFormat(f, 1)
-		f.Close()
 		if err != nil {
 			return nil, err
 		}
@@ -234,80 +255,9 @@ func execute(ctx context.Context, x options) (value any, err error) {
 			return status(ctx, o, x, remote)
 		}
 	}
-	var target a.QueryTarget
-	var id uint32
-	var keys map[string]a.Hash32
-	var model *a.StaticEmbedder
-	def, e := x.loadDefinition()
-	if e != nil {
-		return nil, e
-	}
-	if x.cmd == "derived" && x.table != "" {
-		e = func() error {
-			o, e := storage.Observe(ctx, x.db)
-			if e != nil {
-				return e
-			}
-			defer o.Close()
-			h, e := resolve(o, x.at)
-			if e != nil {
-				return e
-			}
-			schema, sh, e := schemaAt(o, h)
-			if e != nil {
-				return e
-			}
-			t := namedTable(schema, x.table)
-			if t == nil {
-				return a.ErrTableNotFound
-			}
-			id = t.TableID
-			target = a.QueryTarget{Commit: h}
-			keys, e = a.DerivedIndexKeys(h, sh, id, def)
-			if e == nil && x.action == "clean" && def == nil {
-				entries := derived.Inspect(x.db, o.File)
-				if entries == nil {
-					return errors.New("aether: owned derived file unavailable")
-				}
-				columns := make(map[derived.Key]bool, len(schema.Tables))
-				for _, table := range schema.Tables {
-					k, err := a.DerivedIndexKeys(h, sh, table.TableID, nil)
-					if err != nil {
-						return err
-					}
-					columns[derived.Key(k["columnar"])] = true
-				}
-				for k, c := range entries {
-					if c == derived.Key(h) && !columns[k] {
-						return errors.New("search --definition required to identify derived entries")
-					}
-				}
-			}
-			return e
-		}()
-		if e != nil {
-			return nil, e
-		}
-		if x.model != "" {
-			raw, e := os.ReadFile(x.model)
-			if e != nil {
-				return nil, e
-			}
-			model, e = a.NewStaticEmbedder(raw)
-			if e != nil {
-				return nil, e
-			}
-		}
-	}
-	if x.cmd != "sync" || x.action != "pull" {
-		if _, e = os.Stat(x.db); e != nil {
-			return nil, e
-		}
-	}
-	policy := a.RetentionPolicy{KeepAllHistory: x.all, KeepLastCommits: x.keep, KeepDuration: x.duration}
-	opts := &a.Options{FormatVersion: 2}
-	if x.cmd == "compact" && (x.keep > 0 || x.duration > 0) {
-		opts.FS = retentionFS{}
+	opts := &a.Options{FS: existingFS{}}
+	if x.cmd == "sync" && x.action == "pull" {
+		opts.FS = pullFS{ctx: ctx, remote: remote, branch: x.branch}
 	}
 	db, e := a.Open(x.db, opts)
 	if e != nil {
@@ -316,12 +266,9 @@ func execute(ctx context.Context, x options) (value any, err error) {
 	defer func() { err = errors.Join(err, db.Close()) }()
 	switch x.cmd {
 	case "compact":
-		return db.Compact(ctx, policy)
+		return db.Compact(ctx, a.RetentionPolicy{KeepAllHistory: x.all, KeepLastCommits: x.keep, KeepDuration: x.duration})
 	case "derived":
-		if x.action == "clean" {
-			return obj{"table": x.table}, db.CleanDerived(keys)
-		}
-		return obj{"commit": address(target.Commit), "table": x.table}, db.RebuildDerived(ctx, target, id, x.kind, def, model)
+		return runDerived(ctx, db, x)
 	case "sync":
 		var result a.SyncResult
 		if x.action == "push" {
@@ -342,11 +289,99 @@ func execute(ctx context.Context, x options) (value any, err error) {
 	}
 	return nil, usage("unknown command")
 }
+func runDerived(ctx context.Context, db *a.DB, x options) (any, error) {
+	if x.table == "" {
+		return obj{"table": x.table}, db.CleanDerived(nil)
+	}
+	def, err := x.loadDefinition()
+	if err != nil {
+		return nil, err
+	}
+	var snap a.Snapshot
+	h, err := resolveRef(x.at, db.Head, func(id a.Hash32) error {
+		var e error
+		snap, e = db.SnapshotAtContext(ctx, id)
+		return e
+	})
+	if snap != nil {
+		defer snap.Close()
+	}
+	if err != nil {
+		return nil, err
+	}
+	if h == (a.Hash32{}) {
+		return nil, a.ErrTableNotFound
+	}
+	if snap == nil {
+		snap, err = db.SnapshotAtContext(ctx, h)
+		if err != nil {
+			return nil, err
+		}
+		defer snap.Close()
+	}
+	schema, err := snap.Schema()
+	if err != nil {
+		return nil, err
+	}
+	table := namedTable(schema, x.table)
+	if table == nil {
+		return nil, a.ErrTableNotFound
+	}
+	sh, err := a.SchemaDigest(*schema)
+	if err != nil {
+		return nil, err
+	}
+	keys, err := a.DerivedIndexKeys(h, sh, table.TableID, def)
+	if err != nil {
+		return nil, err
+	}
+	if x.action == "clean" {
+		if def == nil {
+			if err := checkColumnEntries(db, h, sh, schema); err != nil {
+				return nil, err
+			}
+		}
+		return obj{"table": x.table}, db.CleanDerived(keys)
+	}
+	var model *a.StaticEmbedder
+	if x.model != "" {
+		raw, err := os.ReadFile(x.model)
+		if err != nil {
+			return nil, err
+		}
+		model, err = a.NewStaticEmbedder(raw)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return obj{"commit": address(h), "table": x.table}, db.RebuildDerived(ctx, a.QueryTarget{Commit: h}, table.TableID, x.kind, def, model)
+}
+
+func checkColumnEntries(db *a.DB, head, sh a.Hash32, schema *a.Schema) error {
+	entries, err := db.DerivedEntries()
+	if err != nil {
+		return err
+	}
+	for _, table := range schema.Tables {
+		keys, err := a.DerivedIndexKeys(head, sh, table.TableID, nil)
+		if err != nil {
+			return err
+		}
+		delete(entries, keys["columnar"])
+	}
+	for _, commit := range entries {
+		if commit == head {
+			return errors.New("search --definition required to identify derived entries")
+		}
+	}
+	return nil
+}
+
 func kind(e error) string {
 	for _, v := range []struct {
 		e error
 		k string
-	}{{a.ErrAlreadyOpen, "already_open"}, {a.ErrRetentionUnsupported, "retention_unsupported"}, {a.ErrRefConflict, "ref_conflict"}, {a.ErrSyncOutcomeUnknown, "sync_outcome_unknown"}, {a.ErrCorrupt, "corrupt"}, {os.ErrNotExist, "not_found"}, {a.ErrChunkNotFound, "missing_chunk"}, {a.ErrModelMismatch, "model_mismatch"}, {strictBoundary, "incomplete_closure"}} {
+	}{{a.ErrAlreadyOpen, "already_open"}, {a.ErrCorruptChunk, "corrupt_chunk"}, {a.ErrRefConflict, "ref_conflict"}, {a.ErrSyncOutcomeUnknown, "sync_outcome_unknown"}, {a.ErrCorrupt, "corrupt"}, {os.ErrNotExist, "not_found"}, {a.ErrChunkNotFound, "missing_chunk"}, {a.ErrModelMismatch, "model_mismatch"}, {strictBoundary, "incomplete_closure"}} {
 		if errors.Is(e, v.e) {
 			return v.k
 		}

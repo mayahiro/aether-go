@@ -35,36 +35,53 @@ func address(h a.Hash32) any {
 	return hex.EncodeToString(h[:])
 }
 func resolve(o *observation, ref string) (a.Hash32, error) {
-	name, branch := strings.CutPrefix(ref, "branch:")
-	hexID, commit := strings.CutPrefix(ref, "commit:")
-	h, has := o.Names[name]
-	if branch {
-		if !has {
+	return resolveRef(ref, func(name string) (a.Hash32, error) {
+		h, ok := o.Names[name]
+		if !ok {
 			return h, a.ErrBranchNotFound
 		}
 		return h, nil
+	}, func(h a.Hash32) error {
+		v, err := o.Lookup(h)
+		if errors.Is(err, a.ErrChunkNotFound) || err == nil && v.Kind() != chunk.Commit {
+			return a.ErrCommitNotFound
+		}
+		return err
+	})
+}
+
+func resolveRef(ref string, head func(string) (a.Hash32, error), checkCommit func(a.Hash32) error) (a.Hash32, error) {
+	if name, branch := strings.CutPrefix(ref, "branch:"); branch {
+		return head(name)
 	}
-	var id a.Hash32
-	v, e := hex.DecodeString(hexID)
-	if e == nil && len(v) == 32 {
-		copy(id[:], v)
-		view, e := o.Lookup(id)
-		if e == nil && view.Kind() == chunk.Commit {
-			if !commit && has {
+	hexID, commit := strings.CutPrefix(ref, "commit:")
+	var h a.Hash32
+	hasBranch := false
+	if !commit {
+		var err error
+		h, err = head(ref)
+		hasBranch = err == nil
+		if !hasBranch && !errors.Is(err, a.ErrBranchNotFound) && !errors.Is(err, a.ErrInvalidBranchName) {
+			return h, err
+		}
+	}
+	if raw, err := hex.DecodeString(hexID); err == nil && len(raw) == 32 {
+		id := a.Hash32(raw)
+		if err = checkCommit(id); err == nil {
+			if hasBranch {
 				return id, usage("ambiguous reference; use branch: or commit:")
 			}
 			return id, nil
+		} else if !errors.Is(err, a.ErrCommitNotFound) {
+			return id, err
 		}
 	}
-	if !commit && has {
+	if hasBranch {
 		return h, nil
 	}
-	return id, a.ErrCommitNotFound
+	return a.Hash32{}, a.ErrCommitNotFound
 }
 func schemaAt(o *observation, h a.Hash32) (*a.Schema, a.Hash32, error) {
-	if o.Format != 2 {
-		return nil, a.Hash32{}, a.ErrUpgradeRequired
-	}
 	if h == (a.Hash32{}) {
 		return nil, a.Hash32{}, nil
 	}
@@ -138,50 +155,48 @@ func inspect(o *observation, x options) (any, error) {
 	if e != nil {
 		return nil, e
 	}
-	if o.Format == 2 {
-		schema, sh, e := schemaAt(o, h)
-		if e != nil {
-			return nil, e
-		}
-		matched := false
-		unknown := len(keys)
-		indexes := map[string]obj{}
-		if schema != nil {
-			for _, t := range schema.Tables {
-				if x.table != "" && x.table != t.Name {
-					continue
-				}
-				var d *a.SearchDefinition
-				if def != nil && def.TableID == t.TableID {
-					d = def
-				} else if def != nil && x.table != "" {
-					return nil, a.ErrInvalidSearchDefinition
-				}
-				if def == nil || d != nil {
-					matched = true
-				}
-				known, e := a.DerivedIndexKeys(h, sh, t.TableID, d)
-				if e != nil {
-					return nil, e
-				}
-				state := obj{}
-				for name, k := range known {
-					_, ok := keys[derived.Key(k)]
-					state[name] = ok
-					if ok {
-						unknown--
-					}
-				}
-				indexes[t.Name] = state
-			}
-		}
-		if !matched && (def != nil || x.table != "") {
-			return nil, a.ErrTableNotFound
-		}
-		state["indexes"] = indexes
-		state["unidentified"] = unknown
+	schema, sh, e := schemaAt(o, h)
+	if e != nil {
+		return nil, e
 	}
-	return obj{"format": o.Format, "flags": o.Flags, "generation": o.Generation, "slots": slots, "branch_count": len(o.Names), "committed_bytes": o.Tail, "uncommitted_tail": uint64(o.Size) - o.Tail, "chunk_kinds": stats, "dead_ratio": ratio, "local_only": o.Flags&1 != 0, "derived": state}, nil
+	matched := false
+	unknown := len(keys)
+	indexes := map[string]obj{}
+	if schema != nil {
+		for _, t := range schema.Tables {
+			if x.table != "" && x.table != t.Name {
+				continue
+			}
+			var d *a.SearchDefinition
+			if def != nil && def.TableID == t.TableID {
+				d = def
+			} else if def != nil && x.table != "" {
+				return nil, a.ErrInvalidSearchDefinition
+			}
+			if def == nil || d != nil {
+				matched = true
+			}
+			known, e := a.DerivedIndexKeys(h, sh, t.TableID, d)
+			if e != nil {
+				return nil, e
+			}
+			state := obj{}
+			for name, k := range known {
+				_, ok := keys[k]
+				state[name] = ok
+				if ok {
+					unknown--
+				}
+			}
+			indexes[t.Name] = state
+		}
+	}
+	if !matched && (def != nil || x.table != "") {
+		return nil, a.ErrTableNotFound
+	}
+	state["indexes"] = indexes
+	state["unidentified"] = unknown
+	return obj{"format": storage.FormatVersion, "flags": o.Flags, "generation": o.Generation, "slots": slots, "branch_count": len(o.Names), "committed_bytes": o.Tail, "uncommitted_tail": uint64(o.Size) - o.Tail, "chunk_kinds": stats, "dead_ratio": ratio, "local_only": o.Flags&1 != 0, "derived": state}, nil
 }
 func boundaries(o *observation) []obj {
 	out := []obj{}

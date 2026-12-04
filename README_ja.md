@@ -10,17 +10,17 @@ AetherDB はバイト列のキーと値を単一ファイルに保存する組�
 
 `Compact(ctx, RetentionPolicy{})` は、全公開ブランチの全履歴を保持してファイルを置換します。取得済みのスナップショットと反復中の差分は元のファイルで読み取りを続けます。置換後に新しく開けるスナップショットは保持した履歴のコミットに限られます。`Options.AutoCompact.Enabled` でファイルの成長時の自動実行を有効にできます。従来の位置指定の初期化は `Options{FS: fs, Clock: clock}` のようにフィールド名を指定してください。独自ストレージは `CompactFS` を実装すると置換に対応できます。置換の成否が不明な場合は `ErrCompactUnknown` が返るため、データベースを閉じて開き直します
 
-形式2では `KeepLastCommits` で保護対象の先端を1件目とする世代数を、`KeepDuration` で親をたどる期間を指定できます。併用時は両方の保持範囲の和集合を残します。公開先端、遠隔更新の保留候補、未解決の競合を解消するための祖先は保護されます。自動コンパクションと `aetherctl compact --keep-last N --keep-duration D` にも同じ条件が適用されます。形式1の制限付き保持は未確定末尾を切り詰める前に `ErrRetentionUnsupported` を返します。独自 FS で `OpenExistingDatabase(path string) (File, error)` を実装すると、制限付き保持で形式1の新規作成を拒否する際に `OpenOwned` による空ファイルの作成も避けられます
+`KeepLastCommits` で保護対象の先端を1件目とする世代数を、`KeepDuration` で親をたどる期間を指定できます。併用時は両方の保持範囲の和集合を残します。公開先端、遠隔更新の保留候補、未解決の競合を解消するための祖先は保護されます。自動コンパクションと `aetherctl compact --keep-last N --keep-duration D` にも同じ条件が適用されます
 
 半開区間のキーを降順に読むには `ReverseScan`、`ReverseScanSeq`、`Collection.ReverseScan` を使います。独自の読み手は `ReverseScanner` を実装すると降順で逐次読み取りできます。それ以外の読み手は指定範囲をコピーして逆順に返します。生成クエリでは `Desc()` で主キー降順を選べます
 
-Linux、macOS、BSD、Windows の `Open` は DB 本体を排他ロックします。運用 CLI を含む2番目の書き手は `ErrAlreadyOpen` を受け取ります。現行ファイルを参照する Snapshot がある間はロックが続きます。`OpenReadOnly` と `OpenReadOnlyContext` は、既存ファイルをロックや修復を伴わずに開きます。ハンドルと全 Snapshot を閉じ、すべての差分反復を終えるまで、書き手の停止を維持するか整合コピーを使用してください
+Linux、macOS、FreeBSD、OpenBSD、NetBSD、DragonFly BSD の `Open` は DB 本体を排他ロックします。運用 CLI を含む2番目の書き手は `ErrAlreadyOpen` を受け取ります。現行ファイルを参照する Snapshot がある間はロックが続きます。`OpenReadOnly` と `OpenReadOnlyContext` は、既存ファイルをロックや修復を伴わずに開きます。ハンドルと全 Snapshot を閉じ、すべての差分反復を終えるまで、書き手の停止を維持するか整合コピーを使用してください
 
-`db.Batch(ctx, branch, fn)` は同じブランチへの並行更新をまとめます。既定では最大128件、合流待ちは最大5ミリ秒で、`MaxBatchSize` と `MaxBatchDelay` で調整できます。コールバックのエラーや panic の際は各処理を1回再実行する場合があるため、コールバックはべき等に記述してください。公開時に `ErrCommitUnknown` が起きると全員に同じ候補ハッシュが返り、再オープンして先端を確認できます
+`db.Batch(ctx, branch, fn)` は同じブランチへの並行更新をまとめます。既定では最大128件、合流待ちは最大5ミリ秒で、`MaxBatchSize` と `MaxBatchDelay` で調整できます。コールバックのエラーや panic の際は各処理を1回再実行する場合があるため、コールバックはべき等に記述してください。単独のコールバックは1回だけ実行します。`runtime.Goexit()` を呼んだコールバックの書き込みは破棄し、その呼び出し元の goroutine を終了します。公開時に `ErrCommitUnknown` が起きると全員に同じ候補ハッシュが返り、再オープンして先端を確認できます
 
-既定の `DurabilityFull` はコミットごとに同期します。`Options{Durability: DurabilityNormal}` ではプロセス異常終了や電源断で、直近の完全同期以降のローカル更新が失われる可能性があります。アプリケーションで永続化が必要な時点に `db.SyncToDisk(ctx)` を呼びます。正常な Close、コンパクション、形式移行、キャッシュのフラッシュ、遠隔同期によるローカル公開も完全同期の境界です
+既定の `DurabilityFull` はコミットごとに同期します。`Options{Durability: DurabilityNormal}` ではプロセス異常終了や電源断で、直近の完全同期以降のローカル更新が失われる可能性があります。アプリケーションで永続化が必要な時点に `db.SyncToDisk(ctx)` を呼びます。正常な Close、コンパクション、キャッシュのフラッシュ、遠隔同期によるローカル公開も完全同期の境界です
 
-型付きのデータベースは `Options{FormatVersion: 2}` で作成します。既存のファイルは保存形式を維持します。形式1からの移行には `db.UpgradeFormat(ctx)` を使います。移行では過去のコミットアドレスを保存し、コンパクションと同じファイル置換機能を使用します。旧版の読み手は移行後のファイルを拒否します。`Snapshot` と `WriteTx` を独自に実装している場合は、スキーマとテーブルのメソッドを追加してください
+新規 DB は Core Format v1 を使います。`Open(path, nil)` で生キーと型付きテーブルの両方を扱えます。統合前の DB ファイルとリモートのコミットは互換性がありません。旧データを保全する場合はローカルファイルを分け、HTTP CAS ストアまたは S3 のバケットやプレフィックスも分けます。保留中のリモート更新は切り替え前に元のストアで確定してください。コンパクションの復旧は、DB の親ディレクトリで名前を変更できる主体が信頼できることを前提とします
 
 `Update` 内で `tx.SetSchema` と `tx.Table(id)` を使うと、行と生キーの変更をまとめて公開できます。`RecordBuilder` にフィールド順で値を渡します。`snapshot.Table(id)` で取得した行は借用値で、各型のアクセサは値の有無も返します。既存テーブルには末尾に NULL 許可の列を追加できます。公開 Diff の対象は生キーです。行の競合には `WithRowResolver` を使います
 
@@ -28,10 +28,10 @@ Linux、macOS、BSD、Windows の `Open` は DB 本体を排他ロックしま�
 
 既定で全履歴を取得します。`SyncOptions{Mode: SyncPartial}` で部分取得を選べます。再オープン時に `Options.Remote` を指定すれば遅延取得を続けられ、オフラインでは取得済みの範囲を読めます。`FlushCache` または正常な Close で取得済みの読み取り結果を永続化します。競合した先端は `Conflicts` で列挙し、`ResolveConflict` でマージできます。遠隔更新の成否が不明なときは同じ同期先とブランチで再試行します
 
-`Aggregate`、`ProjectColumnar`、`SearchFTS`、`SearchVector`、`HybridQuery` では `QueryTarget{Branch: "main"}` または `QueryTarget{Commit: hash}` で対象を選びます。形式2のテーブルで厳密なグループ集計、日本語 BM25、ローカルの AEMB モデルによる埋め込み、ベクトル検索を利用できます。再オープン時に `Options.SearchDefinitions` と `Options.Models` を渡すか、`RegisterSearchDefinition` または問い合わせ固有の定義を使います。結果には評価したコミットと所有された主キーが含まれます。再生成可能な索引は `<path>.derived` に保存します。独自 FS では `DerivedFS` で索引を永続化できます。[検索形式と固定ベクタ](spec/SEARCH.md)
+`Aggregate`、`ProjectColumnar`、`SearchFTS`、`SearchVector`、`HybridQuery` では `QueryTarget{Branch: "main"}` または `QueryTarget{Commit: hash}` で対象を選びます。テーブルで厳密なグループ集計、日本語 BM25、ローカルの AEMB モデルによる埋め込み、ベクトル検索を利用できます。再オープン時に `Options.SearchDefinitions` と `Options.Models` を渡すか、`RegisterSearchDefinition` または問い合わせ固有の定義を使います。結果には評価したコミットと所有された主キーが含まれます。再生成可能な索引は `<path>.derived` に保存します。独自 FS では `DerivedFS` で索引を永続化できます。[検索形式と固定ベクタ](spec/SEARCH.md)
 
 `aether-gen` で型付きの行アクセス、スキーマ移行、Snapshot クエリを生成できます。Go コンパイララッパー `aether-fuse` を有効にすると、クエリを最適化し、全件走査、索引列、トランザクションの使い方を検査します。[スキーマ IR と生成方法](spec/SCHEMA.md)
 
-運用 CLI の形式は `aetherctl <command> [action] [flags] <db>` です。inspect、verify、branches、log、diff、export、compact、derived rebuild/clean、sync status/push/pull を使用できます。診断には書き手を停止した DB または整合したコピーを指定します。読み取り系は未確定末尾を含む本体とサイドカーの内容を保持します。全体の `derived clean` は既存 DB のサイドカーが不在でも成功します。テーブル指定の削除は対象コミットのスキーマから全テーブルの列投影を識別し、そのコミットに未識別の索引があるときは `--definition` を求めます。`--json` を付けると構造化結果を返します。終了コードは成功が 0、実行失敗が 1、引数エラーが 2、厳密検査で宣言済みの履歴・未取得境界が残る場合が 3 です。HTTP トークンと S3 署名用資格情報は環境変数から取得します
+運用 CLI の形式は `aetherctl <command> [action] [flags] <db>` です。inspect、verify、branches、log、diff、export、compact、derived rebuild/clean、sync status/push/pull を使用できます。診断には書き手を停止した DB または整合したコピーを指定します。読み取り系は未確定末尾を含む本体とサイドカーの内容を保持します。全体の `derived clean` は既存 DB のサイドカーが不在でも成功します。テーブル指定の削除は対象コミットのスキーマから全テーブルの列投影を識別し、そのコミットに未識別の索引があるときは `--definition` を求めます。`--json` を付けると構造化結果を返します。終了コードは成功が 0、実行失敗が 1、引数エラーが 2、厳密検査で宣言済みの履歴・未取得境界が残る場合が 3 です。HTTP トークンと S3 署名用資格情報は環境変数から取得します。`DB.DerivedEntries` は開いているサイドカーの索引キーと対応するコミットアドレスを返します
 
 Go 1.26 以降の標準ライブラリで動作します。1プロセスがファイルを所有し、同じファイルへの更新を直列化します。バイナリ形式とテストベクタは [Core Format](spec/FORMAT.md) にあります

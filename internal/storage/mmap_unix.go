@@ -1,4 +1,4 @@
-//go:build unix && !aether_buffered
+//go:build unix && !android && !ios && !aix && !solaris && !hurd && !aether_buffered
 
 package storage
 

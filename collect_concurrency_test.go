@@ -9,7 +9,7 @@ import (
 
 func TestCompactCollectAllowsConcurrentUpdate(t *testing.T) {
 	fs := dst.New(88)
-	db := openV2(t, fs, "db")
+	db := openNamed(t, fs, "db")
 	old := mustPut(t, db, "main", "old", nil)
 	h := mustPut(t, db, "main", "first", nil)
 	disk := db.analytics.sidecar()

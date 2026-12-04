@@ -16,12 +16,12 @@ import (
 func TestCachePublicationCrash(t *testing.T) {
 	ctx := context.Background()
 	r := dst.NewRemote()
-	src := openV2(t, dst.New(1), "s")
+	src := openNamed(t, dst.New(1), "s")
 	tip := mustPut(t, src, "main", "blob", blobValue)
 	_, e := src.Push(ctx, r, "main", SyncOptions{})
 	requireOK(t, e)
 	fs := dst.New(1)
-	d := openV2(t, fs, "d")
+	d := openNamed(t, fs, "d")
 	_, e = d.Pull(ctx, r, "main", SyncOptions{Mode: SyncPartial})
 	requireOK(t, e)
 	image := fs.Image("d")
@@ -77,7 +77,7 @@ func TestCachePublicationCrash(t *testing.T) {
 func TestOfflineUpdateAndBoundaryPruning(t *testing.T) {
 	ctx := context.Background()
 	r := dst.NewRemote()
-	src := openV2(t, dst.New(2), "src")
+	src := openNamed(t, dst.New(2), "src")
 	base := mustPut(t, src, "main", "a", blobValue)
 	requireOK(t, src.Branch("side", "main"))
 	other := bytes.Repeat([]byte{5}, 2050)
@@ -87,7 +87,7 @@ func TestOfflineUpdateAndBoundaryPruning(t *testing.T) {
 		requireOK(t, e)
 	}
 	fs := dst.New(3)
-	d := openV2(t, fs, "db")
+	d := openNamed(t, fs, "db")
 	for _, name := range []string{"main", "side"} {
 		_, e := d.Pull(ctx, r, name, SyncOptions{Mode: SyncPartial})
 		requireOK(t, e)
@@ -141,11 +141,11 @@ func TestOfflineUpdateAndBoundaryPruning(t *testing.T) {
 func TestFetchSharesWaitersAndReportsMissing(t *testing.T) {
 	ctx := context.Background()
 	r := dst.NewRemote()
-	src := openV2(t, dst.New(1), "src")
+	src := openNamed(t, dst.New(1), "src")
 	tip := mustPut(t, src, "main", "a", blobValue)
 	_, e := src.Push(ctx, r, "main", SyncOptions{})
 	requireOK(t, e)
-	d := openV2(t, dst.New(2), "d")
+	d := openNamed(t, dst.New(2), "d")
 	_, e = d.Pull(ctx, r, "main", SyncOptions{Mode: SyncPartial})
 	requireOK(t, e)
 	wait, release := make(chan struct{}, 1), make(chan struct{})
@@ -192,7 +192,7 @@ func TestFetchSharesWaitersAndReportsMissing(t *testing.T) {
 	if r.Gets[id] != 1 {
 		t.Fatal("duplicate GET", r.Gets[id])
 	}
-	offline := openV2(t, dst.New(3), "missing")
+	offline := openNamed(t, dst.New(3), "missing")
 	_, e = offline.Pull(ctx, r, "main", SyncOptions{Mode: SyncPartial})
 	requireOK(t, e)
 	delete(r.Chunks, id)

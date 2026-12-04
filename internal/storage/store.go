@@ -71,11 +71,12 @@ func (s *Store) Lookup(h Hash) (chunk.View, error) {
 }
 
 type Stage struct {
-	Base      *Store
-	Meta      *MetaEdit
-	metaRoot  Hash
-	additions table
-	log       []byte
+	Base            *Store
+	Meta            *MetaEdit
+	metaRoot        Hash
+	resolvedMissing bool
+	additions       table
+	log             []byte
 }
 
 func (s *Stage) Has(h Hash) (bool, error) {
@@ -84,6 +85,14 @@ func (s *Stage) Has(h Hash) (bool, error) {
 	}
 	_, ok := s.Base.index.get(h)
 	return ok, nil
+}
+
+func (s *Stage) ResolvedMissing() bool { return s.resolvedMissing }
+
+func (s *Stage) resolve(h Hash) {
+	if s.Meta.Resolve(h) || s.Base.Meta.Target(h) {
+		s.resolvedMissing = true
+	}
 }
 
 // FinalizeMetadata reconciles every staged chunk, including the new refs, before publication.
@@ -100,7 +109,7 @@ func (s *Stage) FinalizeMetadata() error {
 			if loc.hash == (Hash{}) {
 				continue
 			}
-			s.Meta.Resolve(loc.hash)
+			s.resolve(loc.hash)
 			raw, err := s.Borrow(loc.hash)
 			if err != nil {
 				return err
@@ -176,7 +185,7 @@ func (s *Stage) Borrow(h Hash) (chunk.View, error) {
 }
 
 func (s *Stage) Put(raw []byte) (Hash, error) {
-	if _, err := chunk.DecodeFormat(raw, s.Base.Format); err != nil {
+	if _, err := chunk.Decode(raw); err != nil {
 		return Hash{}, err
 	}
 	h := Hash(blake3.Sum256(raw))

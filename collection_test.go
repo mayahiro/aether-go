@@ -3,15 +3,12 @@ package aether
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
 	"errors"
 	"math"
-	"slices"
 	"testing"
 
 	"github.com/mayahiro/aether-go/internal/chunk"
 	"github.com/mayahiro/aether-go/internal/dst"
-	"github.com/mayahiro/aether-go/internal/storage"
 )
 
 func typedSchema() Schema {
@@ -21,9 +18,9 @@ func typedSchema() Schema {
 func rowValues() RecordBuilder {
 	return RecordBuilder{Values: []any{true, int64(-23), uint64(9), math.NaN(), int64(-1), []byte{}, "", [32]byte{42}}}
 }
-func openV2(t testing.TB, fs FS, name string) *DB {
+func openNamed(t testing.TB, fs FS, name string) *DB {
 	t.Helper()
-	db, err := Open(name, &Options{FS: fs, FormatVersion: 2, Clock: &dst.Clock{Time: 123}})
+	db, err := Open(name, &Options{FS: fs, Clock: &dst.Clock{Time: 123}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -78,7 +75,7 @@ func getters(t testing.TB, v RecordView) {
 	}
 }
 func BenchmarkRecordRead(b *testing.B) {
-	db := openV2(b, dst.New(1), "record")
+	db := openNamed(b, dst.New(1), "record")
 	s, err := db.SnapshotAt(seedTable(b, db))
 	if err != nil {
 		b.Fatal(err)
@@ -114,7 +111,7 @@ func BenchmarkRecordRead(b *testing.B) {
 	})
 }
 func TestCollectionEvolutionAndIsolation(t *testing.T) {
-	db := openV2(t, dst.New(4), "data")
+	db := openNamed(t, dst.New(4), "data")
 	base := seedTable(t, db)
 	c0, err := db.SnapshotAt(base)
 	requireOK(t, err)
@@ -205,22 +202,12 @@ func TestCollectionEvolutionAndIsolation(t *testing.T) {
 		wantErr(t, err, ErrInvalidSchema)
 	}
 }
-func TestFormatGenerationExhausted(t *testing.T) {
+func TestPushGenerationExhausted(t *testing.T) {
 	fs := dst.New(3)
 	db := openTest(t, fs)
+	mustPut(t, db, "main", "x", nil)
 	g := db.current.Load()
 	oldGen := g.store.Generation
-	g.store.Generation = math.MaxUint64
-	writes := fs.Writes
-	wantErr(t, db.UpgradeFormat(context.Background()), ErrGenerationOverflow)
-	if fs.Writes != writes {
-		t.Fatal("candidate created after exhaustion")
-	}
-	g.store.Generation = oldGen
-	requireOK(t, db.UpgradeFormat(context.Background()))
-	mustPut(t, db, "main", "x", nil)
-	g = db.current.Load()
-	oldGen = g.store.Generation
 	g.store.Generation = math.MaxUint64
 	defer func() { g.store.Generation = oldGen }()
 	r := dst.NewRemote()
@@ -230,67 +217,8 @@ func TestFormatGenerationExhausted(t *testing.T) {
 		t.Fatal("published ref after exhaustion")
 	}
 }
-func TestFormatUpgradeCrash(t *testing.T) {
-	points := []string{"compact-file-before-truncate", "compact-file-before-log", "compact-file-mid-log", "compact-file-after-log", "compact-file-before-super", "compact-file-mid-super", "compact-file-after-super", "compact-file-before-sync", "compact-file-after-sync", "replace-before-rename", "replace-after-rename", "replace-before-target-sync", "replace-after-target-sync", "replace-after-work-sync", "compact-before-publish", "compact-after-publish", "success"}
-	for i, point := range points {
-		for mode := range 4 {
-			fs := dst.New(int64(i*4 + mode))
-			opts := &Options{FS: fs}
-			db, err := Open("file", opts)
-			requireOK(t, err)
-			historic := mustPut(t, db, "main", "a", []byte("1"))
-			requireOK(t, db.Branch("dev", "main"))
-			tip := mustPut(t, db, "main", "b", nil)
-			old := fs.Image("file")
-			_, err = db.Update("main", func(tx WriteTx) error { return tx.SetSchema(typedSchema()) })
-			wantErr(t, err, ErrUpgradeRequired)
-			once := false
-			fs.Hook = func(p string) error {
-				if !once && p == point {
-					once = true
-					fs.Crash(dst.Mode(mode))
-					return dst.ErrInjectedCrash
-				}
-				return nil
-			}
-			crash := stopped(func() { requireOK(t, db.UpgradeFormat(context.Background())) })
-			if crash != (point != "success") {
-				t.Fatal(point, mode)
-			}
-			fs.Hook = nil
-			if !crash {
-				fs.Crash(dst.Mode(mode))
-			}
-			raw := fs.Image("file")
-			format := binary.LittleEndian.Uint32(raw[8:])
-			other := binary.LittleEndian.Uint32(raw[4104:])
-			if format != other || format != 1 && format != 2 {
-				t.Fatal("mixed slots", point, mode, format, other)
-			}
-			if !bytes.Equal(old[storage.DataStart:], raw[storage.DataStart:]) {
-				t.Fatal("changed log", point)
-			}
-			for slot := range 2 {
-				f := dst.New(1)
-				p := slices.Clone(raw)
-				if format == 2 {
-					p[slot*storage.BlockSize+104] ^= 1
-				}
-				f.Restore("db", p)
-				d, e := Open("db", &Options{FS: f})
-				requireOK(t, e)
-				got, _ := d.Head("main")
-				dev, _ := d.Head("dev")
-				if got != tip || dev != historic {
-					t.Fatal(point)
-				}
-				requireOK(t, d.Close())
-			}
-		}
-	}
-}
 func TestRowMergeResolver(t *testing.T) {
-	db := openV2(t, dst.New(9), "rows")
+	db := openNamed(t, dst.New(9), "rows")
 	h := seedTable(t, db)
 	requireOK(t, db.BranchAt("edit", h))
 	for i, name := range []string{"main", "edit"} {
@@ -340,7 +268,7 @@ func TestRowMergeResolver(t *testing.T) {
 func TestSchemelessMergeAcrossVersions(t *testing.T) {
 	ctx := t.Context()
 	fs := dst.New(4)
-	db := openV2(t, fs, "db")
+	db := openNamed(t, fs, "db")
 	base := mustPut(t, db, "main", "raw", nil)
 	for _, branch := range []string{"old", "fork", "ff"} {
 		requireOK(t, db.BranchAt(branch, base))
@@ -377,7 +305,7 @@ func TestSchemelessMergeAcrossVersions(t *testing.T) {
 	db, err = Open("db", &Options{FS: fs})
 	requireOK(t, err)
 	defer db.Close()
-	receiver := openV2(t, dst.New(5), "received")
+	receiver := openNamed(t, dst.New(5), "received")
 	for _, target := range []string{"old", "fork"} {
 		_, err := receiver.Pull(ctx, r, target, SyncOptions{})
 		requireOK(t, err)
@@ -407,7 +335,7 @@ func TestSchemelessMergeAcrossVersions(t *testing.T) {
 	}
 }
 func TestSchemelessMerge(t *testing.T) {
-	db := openV2(t, dst.New(1), "db")
+	db := openNamed(t, dst.New(1), "db")
 	h := mustPut(t, db, "main", "k", nil)
 	requireOK(t, db.BranchAt("other", h))
 	seedTable(t, db)
@@ -426,7 +354,7 @@ func TestSchemelessMerge(t *testing.T) {
 	_, err = db.SnapshotAt(h)
 	wantErr(t, err, ErrCommitNotFound)
 	v, err := db.current.Load().store.Lookup(merged)
-	if err != nil || v.Kind() != chunk.Commit || v[2] != 2 {
+	if err != nil || v.Kind() != chunk.Commit || v[2] != 1 {
 		t.Fatal(err)
 	}
 	_, err = db.Update("main", func(tx WriteTx) error {

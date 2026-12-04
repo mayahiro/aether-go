@@ -1,6 +1,6 @@
 # AetherDB Core Format v1
 
-All integers use little-endian encoding. Keys compare lexicographically as unsigned bytes, with a shorter prefix first. A chunk address is the first 32 bytes of unkeyed BLAKE3 over the complete header and body. The zero address denotes an empty tree or an unset field. Stored chunks must have nonzero addresses. Log padding is outside the digest. The hash algorithm is specified by the [BLAKE3 project](https://github.com/BLAKE3-team/BLAKE3-specs).
+Integers use little-endian encoding except for the table ID in table-tree keys. Keys compare lexicographically as unsigned bytes, with a shorter prefix first. A chunk address is the first 32 bytes of unkeyed BLAKE3 over the complete header and body. The zero address denotes an empty tree or an unset field. Stored chunks must have nonzero addresses. Log padding is outside the digest. The hash algorithm is specified by the [BLAKE3 project](https://github.com/BLAKE3-team/BLAKE3-specs).
 
 ## Chunk header
 
@@ -8,10 +8,10 @@ All integers use little-endian encoding. Keys compare lexicographically as unsig
 | ---: | ---: | --- |
 | 0 | 2 | Magic 0xae7b (bytes 7b ae) |
 | 2 | 1 | Version 1 |
-| 3 | 1 | Kind, 1 leaf, 2 internal, 3 commit, 4 blob |
+| 3 | 1 | Kind, 1 leaf, 2 internal, 3 commit, 4 blob, 5 schema |
 | 4 | 1 | Level, 1 through 255 for internal nodes and zero for other kinds |
 | 5 | 1 | Flags, zero |
-| 6 | 2 | Entry count for nodes, parent count for commits, zero for blobs |
+| 6 | 2 | Entry count for nodes, parent count for commits, zero for blobs, table count for schemas |
 | 8 | 4 | Body length in bytes |
 | 12 | 4 | Reserved, zero |
 
@@ -53,7 +53,7 @@ The target node size is 4096 bytes. The empty tree has zero address, zero record
 
 ## Commits, blobs and branches
 
-A commit has a 32-byte data root at offset 16, a zero 32-byte schema address at 48, a signed 64-bit Unix nanosecond timestamp at 80, and an ordered sequence of nonzero 32-byte parent addresses starting at 88. The body length is exactly `72 + 32 * parent count`. Initial commits have zero parents, regular commits one, and the format supports two-parent merge commits. Merge commits store target then source. Fast-forward moves a branch reference directly. An empty update creates a commit.
+A commit has a 32-byte raw data root at offset 16, a 32-byte schema address at 48, a signed 64-bit Unix nanosecond timestamp at 80, a 32-byte table root at 88 and ordered nonzero 32-byte parents starting at 120. A zero schema address requires a zero table root. The body length is exactly `104 + 32 * parent count`. Initial commits have zero parents, regular commits one, and the format supports two-parent merge commits. Merge commits store target then source. Fast-forward moves a branch reference directly. An empty update creates a commit.
 
 A blob holds one raw value of 2049 through 16777216 bytes in its body.
 
@@ -71,15 +71,16 @@ Offsets 0 and 4096 hold the two 4096-byte superblocks, A and B. The committed ap
 | 16 | 8 | Positive generation, odd in A and even in B |
 | 24 | 32 | Refs root address |
 | 56 | 8 | Log tail, aligned to eight bytes, between 8192 and the physical file size |
-| 64 | 8 | Flags, zero |
-| 72 | 32 | Unkeyed BLAKE3-256 over bytes [0,72) |
-| 104 | 3992 | Reserved, all zero |
+| 64 | 8 | Flags, bit 0 for deferred edges, bit 1 for cut history, all higher bits zero |
+| 72 | 32 | Local metadata tree root, zero for an empty tree |
+| 104 | 32 | Unkeyed BLAKE3-256 over bytes [0,104) |
+| 136 | 3960 | Reserved, all zero |
 
-Initialize a zero-length file to 8192 bytes with generation 1 in A, a zero refs root, log tail 8192 and zero B. Synchronize the file and any new directory entry before reporting success. One process owns a file and serializes its writers.
+Initialize a zero-length file to 8192 bytes with generation 1 in A, zero flags and roots, log tail 8192 and zero B. Synchronize the file and any new directory entry before reporting success. One process owns a file and serializes its writers.
 
 Under the default full durability mode, for each update append new chunks at the committed tail, skipping duplicate addresses. Synchronize the file including its length. Prepare the next generation, write the full alternate superblock, then synchronize again before publishing or acknowledging the update. Generation increments by one and cannot wrap. A file may reserve space beyond its committed tail.
 
-Validate both superblocks independently and select the highest valid generation. Validate every record through its tail, including its layout, padding and address. Check all reachable child ranges, counts, levels, blob references, commit roots and ancestry, and refs values. A missing referent, cycle or inconsistent reference is corruption. In full durability mode, corruption reached from the selected header fails recovery. After successful validation discard bytes beyond that tail and synchronize the selected state.
+Before compaction recovery or truncation, reject the entire file if either slot has the database magic and a version above 1, even with an invalid checksum. A version of zero invalidates only its own slot. Validate both superblocks independently and select the highest valid generation. Validate every record through its tail, including its layout, padding and address. Check all reachable child ranges, counts, levels, blob references, commit roots and ancestry, and refs values. An undeclared missing referent, cycle or inconsistent reference is corruption. In full durability mode, corruption reached from the selected header fails recovery. After successful validation discard bytes beyond that tail and synchronize the selected state.
 
 In full durability mode, a crash before the alternate superblock write preserves the prior generation. From the start of that write until successful completion of the second synchronization, either complete generation can survive. After the second synchronization the new generation must survive, including before acknowledgement. An ambiguous publication error requires reopening and checking the branch head. Durability requires a filesystem and device that honor successful synchronization.
 
@@ -87,23 +88,21 @@ By default, compaction preserves all locally reachable history of every public b
 
 ### Optional relaxed durability
 
-Both file formats support `DurabilityNormal`. The slot of the last fully synchronized generation is `(generation + 1) & 1`. The first unsynchronized local publication appends its data and writes the opposite superblock with generation +1. Each subsequent unsynchronized publication reuses that same slot with generation +2. Generation overflow is an error. The previous durable header and its log prefix remain available throughout these writes.
+With `DurabilityNormal`, local updates can publish before disk synchronization. The slot of the last fully synchronized generation is `(generation + 1) & 1`. The first unsynchronized local publication appends its data and writes the opposite superblock with generation +1. Each subsequent unsynchronized publication reuses that same slot with generation +2. Generation overflow is an error. The previous durable header and its log prefix remain available throughout these writes.
 
-A successful disk sync promotes the current slot. Closing the database, installing a compacted or upgraded file, flushing the fetch cache and publishing local state for remote synchronization also synchronize storage. A process crash or power loss can discard every update since the last complete synchronization, including acknowledged updates.
+A successful disk sync promotes the current slot. Closing the database, installing a compacted file, flushing the fetch cache and publishing local state for remote synchronization also synchronize storage. A process crash or power loss can discard every update since the last complete synchronization, including acknowledged updates.
 
 Both modes use the other valid header when a header fails validation. When the newest valid header references corrupt data, full durability reports corruption. In normal mode recovery tries the other valid header and validates its entire committed prefix and reachable structures. Only after successful verification can recovery retire the failed header, truncate to the recovered tail and synchronize. If neither image verifies, opening fails.
 
-## File format two
+## Schemas and typed records
 
-A database upgrades by copying the entire selected committed log to an owned replacement. Both slots of the replacement describe the same log at consecutive generations. Existing v1 commit addresses, branch names, keys and timestamps retain their meaning. A schema-free commit always has chunk version one.
-
-The superblock has file version 2 at offset 8. The 64-bit flags at 64 contain bit 0 for deferred remote edges and bit 1 for cut parent edges. The 32-byte local metadata root starts at 72. Bytes 104 through 135 contain BLAKE3 of the first 104 bytes. The remaining bytes are zero. Unknown flag bits are invalid.
-
-Version-two chunks use the same 16-byte header and unpadded addressing as version one. A commit (kind 3) contains the raw root at 16, a nonzero schema address at 48, signed timestamp at 80, table root at 88 and zero to two ordered parents starting at 120. Zero tree roots denote empty trees. The independent table tree uses keys consisting of byte 1, a big-endian nonzero uint32 table ID and 1 through 2043 primary-key bytes. The upper bound of the last table is the single byte 2.
+The independent table tree uses keys consisting of byte 1, a big-endian nonzero uint32 table ID and 1 through 2043 primary-key bytes. The upper bound of the last table is the single byte 2.
 
 A schema (kind 5) starts with its uint32 application version, uint16 table count and two zero bytes. The count matches the chunk entry count. Each table stores uint32 ID, uint16 name length, uint16 positive field count, name bytes and fields. Each field stores uint16 zero-based consecutive ID, uint8 type, uint8 flags, uint16 name length and name bytes. Table IDs increase strictly. Names are unique nonempty UTF-8 byte strings within their namespace. Scalar types 1 through 8 are bool, int64, uint64, float64, timestamp in nanoseconds, bytes, UTF-8 string and 32-byte application hash. Flag bits 0 and 1 mean nullable and deprecated. All schema and row integers use little-endian order. Schema version starts at one. A direct evolution increments it, preserves existing identities and can add tables, append nullable fields or deprecate fields. A branch that introduces version one and evolves through several versions can merge with a branch that still has the common ancestor's schema. If both branches evolve to different schemas, the merge returns `ErrIncompatibleSchema`.
 
 A row begins with uint16 version 1, uint16 field count and four zero bytes. Its NULL bitmap (least significant bit first) occupies the next multiple of eight bytes. Unused bits and padding bytes are zero. Each field has an eight-byte slot. NULL slots are zero. Booleans encode 0 or 1. Signed zero encodes as zero and every floating-point NaN encodes as `7ff8000000000000` in numeric hexadecimal notation. Variable-size values and application hashes use uint32 offset from the row start and uint32 length. Nonempty payloads follow the slots contiguously in field order. Empty strings and bytes have a zero slot. The NULL bit distinguishes an empty value from NULL. Rows can omit nullable fields added in later schema versions.
+
+## Local metadata and retention
 
 The local metadata tree uses the following binary keys and values. A branch is its uint16 byte length followed by UTF-8 bytes. A remote ID is a nonzero 32-byte identifier. Hash fields contain the original 32 bytes.
 
@@ -115,9 +114,9 @@ The local metadata tree uses the following binary keys and values. A branch is i
 | 04 | Remote ID, branch, local tip, remote tip | Empty |
 | 05 | Remote ID, branch | Candidate hash, 16-byte operation ID, uint16 ETag length, quoted ETag bytes |
 
-Roles 1 through 6 designate raw root, table root, schema, parent, internal child and leaf blob. Singular roles use slot zero. Metadata, reference trees, conflict heads and pending candidates are local recovery roots. A boundary permits only its named edge. Each publication removes all deferred edges to chunks it materializes, including chunks shared with the reference or metadata tree. The new roots and flags commit with those chunks. An ancestry query can use any uncut path. A merge uses the maximal common ancestor it can prove from the retained history and reports a history boundary if a cut leaves the choice unresolved. Full fetch restores cut edges in the fetched history. When a pending ref update is reconciled, observing the candidate as the current tip or its ancestor releases the pending record. A matching tip and operation ID also confirm the original CAS.
+Roles 1 through 6 designate raw root, table root, schema, parent, internal child and leaf blob. Singular roles use slot zero. Metadata, reference trees, conflict heads and pending candidates are local recovery roots. A boundary permits only its named edge. Each publication removes all deferred edges to chunks it materializes, including chunks shared with the reference or metadata tree. Before publishing a restored branch tip, verify its reachable graph with the final boundary metadata. When publication resolves a deferred edge, verify all resulting branch tips, conflict tips and pending candidates. A deferred data blob does not prevent merge-base schema validation when all ancestry and schemas are present. The new roots and flags commit with those chunks. An ancestry query can use any uncut path. A merge uses the maximal common ancestor it can prove from the retained history and reports a history boundary if a cut leaves the choice unresolved. Full fetch restores cut edges in the fetched history. When a pending ref update is reconciled, observing the candidate as the current tip or its ancestor releases the pending record. A matching tip and operation ID also confirm the original CAS.
 
-In format two, limited compaction preserves public branch tips, conflict tips (04) and nonzero pending candidates (05). The count limit uses shortest parent-edge distance from any protected tip, with distance zero for the tip. The age limit follows connected parents whose timestamps meet the cutoff. Their union is retained, along with all locally reachable ancestors of each unresolved conflict's current branch tip and both recorded tips. A newly excluded local parent gets a cut edge (03). A deferred parent (02) can become a cut only at the count frontier, with no age limit and outside protected conflict ancestry. Otherwise it stays deferred. Existing cuts are preserved until history is fetched again.
+Limited compaction preserves public branch tips, conflict tips (04) and nonzero pending candidates (05). The count limit uses shortest parent-edge distance from any protected tip, with distance zero for the tip. The age limit follows connected parents whose timestamps meet the cutoff. Their union is retained, along with all locally reachable ancestors of each unresolved conflict's current branch tip and both recorded tips. A newly excluded local parent gets a cut edge (03). A deferred parent (02) can become a cut only at the count frontier, with no age limit and outside protected conflict ancestry. Otherwise it stays deferred. Existing cuts are preserved until history is fetched again.
 
 ## Conformance fixtures
 
@@ -127,4 +126,4 @@ The four tree fixtures in [vectors](vectors) contain sorted input entries, an ex
 
 The diff fixture pins ordered changes with separate blob flags and nullable hex values. An empty hex string is a present empty value. The merge fixture pins a criss-cross graph, signed timestamps, ordered parents, the selected maximal common ancestor, conflict order, and outcomes for abort, ours and theirs.
 
-The record, schema, CAS protocol and format-two fixtures pin canonical bytes, migration, recovery and signed requests. Run `go test ./...` to check all ten core fixtures and the three [search fixtures](SEARCH.md). Regenerate the nine generated fixtures with `go test -count=1 -run '^(TestGenerateVectors|TestGenerateHistoryVectors|TestGenerateFormatVectors)$' . -args -write-vectors`. The tenth fixture, `cas_protocol_v1.json`, supplies independent protocol and AWS signing expectations.
+The record, schema, CAS protocol and file fixtures pin canonical bytes, recovery and signed requests. The file fixture covers a clean typed commit with a readable row and a partial database with all five metadata tags. Run `go test ./...` to check the 14 fixtures, including the schema IR and three search fixtures. Regenerate the tree, history, record, schema and file fixtures with `go test -count=1 -run '^(TestGenerateVectors|TestGenerateHistoryVectors|TestGenerateFormatVectors)$' . -args -write-vectors` and the schema IR with `python3 spec/generate_schema_ir.py`.

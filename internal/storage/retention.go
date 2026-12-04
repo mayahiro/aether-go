@@ -2,46 +2,12 @@ package storage
 
 import (
 	"context"
-	"errors"
 	"math"
-	"os"
 	"time"
 
 	"github.com/mayahiro/aether-go/internal/chunk"
 	"github.com/mayahiro/aether-go/internal/prolly"
 )
-
-func CheckRetentionFormat(f File, emptyFormat uint32) error {
-	format, err := fileFormat(f, emptyFormat)
-	if err != nil {
-		return err
-	}
-	if format != 2 {
-		return ErrRetentionUnsupported
-	}
-	return nil
-}
-
-func OpenForRetention(fs FS, path string, emptyFormat uint32) (File, error) {
-	open := fs.OpenOwned
-	if emptyFormat != 2 {
-		if existing, ok := fs.(interface{ OpenExistingDatabase(string) (File, error) }); ok {
-			open = existing.OpenExistingDatabase
-		}
-	}
-	f, err := open(path)
-	if errors.Is(err, os.ErrNotExist) && emptyFormat != 2 {
-		return nil, ErrRetentionUnsupported
-	}
-	if err != nil {
-		return nil, err
-	}
-	if err = CheckRetentionFormat(f, emptyFormat); err != nil {
-		f.Close()
-		return nil, err
-	}
-	return f, nil
-}
 
 type retainedHistory struct {
 	keep               map[Hash]bool

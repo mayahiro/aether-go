@@ -1,4 +1,4 @@
-//go:build !windows
+//go:build unix && !android && !ios && !aix && !solaris && !hurd
 
 package storage
 

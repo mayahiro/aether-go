@@ -20,7 +20,7 @@ func TestPartialKeyRange(t *testing.T) {
 		t.Fatal(e)
 	}
 	path := filepath.Join(t.TempDir(), "db")
-	db, e := a.Open(path, &a.Options{FormatVersion: 2})
+	db, e := a.Open(path, nil)
 	if e != nil {
 		t.Fatal(e)
 	}

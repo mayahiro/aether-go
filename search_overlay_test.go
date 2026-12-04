@@ -15,7 +15,7 @@ import (
 func TestGraphDeltaAcrossBranchesAndRebuild(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "db")
 	d := directDefinition()
-	opts := &Options{FormatVersion: 2, SearchDefinitions: []SearchDefinition{d}}
+	opts := &Options{SearchDefinitions: []SearchDefinition{d}}
 	db, e := Open(path, opts)
 	requireOK(t, e)
 	seedTable(t, db)
@@ -73,7 +73,7 @@ func TestGraphDeltaAcrossBranchesAndRebuild(t *testing.T) {
 	}
 }
 func TestModelContentChange(t *testing.T) {
-	db := openV2(t, dst.New(7), "data")
+	db := openNamed(t, dst.New(7), "data")
 	seedTable(t, db)
 	raw, e := os.ReadFile("internal/vector/testdata/tiny.aemb")
 	requireOK(t, e)
@@ -105,7 +105,7 @@ func TestModelContentChange(t *testing.T) {
 }
 
 func TestHybridInheritedEligibility(t *testing.T) {
-	db := openV2(t, dst.New(3), "db")
+	db := openNamed(t, dst.New(3), "db")
 	seedTable(t, db)
 	target := QueryTarget{Commit: insertRows(t, db, "main", map[string]RecordBuilder{"k": searchRow("京都", 1, []float32{1, 0}), "x": searchRow("京都", 9, []float32{1, 0})})}
 	d := directDefinition()

@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 )
 
 type fileID struct{ Device, Number uint64 }
@@ -49,29 +50,29 @@ func (w *workspace) matches(dir, target string) bool {
 func loadWorkspace(dir, target string) (*workspace, error) {
 	w := &workspace{dir: dir, target: target}
 	record := dir + ".owner"
-	st, err := os.Lstat(record)
-	if errors.Is(err, os.ErrNotExist) {
+	f, err := os.OpenFile(record, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ELOOP) {
 		return nil, nil
 	}
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	st, err := f.Stat()
 	if err != nil {
 		return nil, err
 	}
 	if !st.Mode().IsRegular() || st.Size() > 4096 {
 		return nil, nil
 	}
-	f, err := os.Open(record)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
 	data, err := io.ReadAll(io.LimitReader(f, 4097))
 	if err != nil {
 		return nil, err
 	}
-	if json.Unmarshal(data, &w.record) != nil || !w.matches(dir, target) {
+	if len(data) > 4096 || json.Unmarshal(data, &w.record) != nil || !w.matches(dir, target) {
 		return nil, nil
 	}
-	recordID, err := identity(record, st)
+	recordID, err := identity("", st)
 	if err != nil {
 		return nil, err
 	}

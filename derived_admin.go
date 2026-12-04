@@ -96,6 +96,21 @@ func (db *DB) RebuildDerived(ctx context.Context, target QueryTarget, table uint
 	return nil
 }
 
+// DerivedEntries returns the persisted index keys and their commit addresses in the owned sidecar.
+func (db *DB) DerivedEntries() (map[Hash32]Hash32, error) {
+	a := &db.analytics
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if _, err := db.active(); err != nil {
+		return nil, err
+	}
+	entries := a.disk.Entries()
+	if entries == nil {
+		return nil, errors.New("aether: owned derived file unavailable")
+	}
+	return entries, nil
+}
+
 // CleanDerived removes the owned sidecar when keys is nil, or only the supplied persisted keys.
 // Whole-file cleanup also succeeds when the sidecar is already absent.
 func (db *DB) CleanDerived(keys map[string]Hash32) error {

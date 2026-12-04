@@ -11,6 +11,7 @@ import (
 	"sync"
 
 	"github.com/mayahiro/aether-go/internal/blake3"
+	"github.com/mayahiro/aether-go/internal/chunk"
 	"github.com/mayahiro/aether-go/internal/storage"
 )
 
@@ -502,15 +503,27 @@ type observingFS struct{ storage.OSFS }
 func (observingFS) OpenExistingOwned(path string) (storage.File, error) {
 	return storage.OpenObservationFile(path)
 }
-func Inspect(path string, main storage.File) map[Key]Key {
+func Inspect(path string, main storage.File) map[chunk.Hash32]chunk.Hash32 {
 	s, _ := existingStore(observingFS{}, path, main, true)
 	if s == nil {
 		return nil
 	}
 	defer s.Close()
-	out := make(map[Key]Key, len(s.entries))
+	return s.Entries()
+}
+
+func (s *Store) Entries() map[chunk.Hash32]chunk.Hash32 {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.safe() {
+		return nil
+	}
+	out := make(map[chunk.Hash32]chunk.Hash32, len(s.entries))
 	for k, e := range s.entries {
-		out[k] = e.Commit
+		out[chunk.Hash32(k)] = chunk.Hash32(e.Commit)
 	}
 	return out
 }

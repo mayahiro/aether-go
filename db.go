@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/mayahiro/aether-go/internal/chunk"
+	"github.com/mayahiro/aether-go/internal/graph"
 	"github.com/mayahiro/aether-go/internal/prolly"
 	"github.com/mayahiro/aether-go/internal/storage"
 )
@@ -141,13 +142,6 @@ func Open(path string, opts *Options) (*DB, error) {
 			clock = opts.Clock
 		}
 	}
-	format := uint32(1)
-	if opts != nil && opts.FormatVersion != 0 {
-		format = opts.FormatVersion
-	}
-	if format != 1 && format != 2 {
-		return nil, ErrCorrupt
-	}
 	var auto AutoCompactOptions
 	compactFS, _ := fs.(CompactFS)
 	if opts != nil && opts.AutoCompact.Enabled {
@@ -155,23 +149,17 @@ func Open(path string, opts *Options) (*DB, error) {
 		if err := auto.normalize(); err != nil {
 			return nil, err
 		}
-		if compactFS == nil && !auto.Policy.limited() {
+		if compactFS == nil {
 			return nil, ErrCompactUnsupported
 		}
 	}
-	var f File
-	var err error
-	if auto.Policy.limited() {
-		f, err = storage.OpenForRetention(fs, path, format)
-	} else {
-		f, err = fs.OpenOwned(path)
-	}
+	f, err := fs.OpenOwned(path)
 	if err != nil {
 		return nil, err
 	}
-	if auto.Enabled && compactFS == nil {
+	if err = storage.CheckSuperFormat(f); err != nil {
 		f.Close()
-		return nil, ErrCompactUnsupported
+		return nil, err
 	}
 	if compactFS != nil {
 		if err = compactFS.RecoverCompact(f); err != nil {
@@ -183,7 +171,7 @@ func Open(path string, opts *Options) (*DB, error) {
 			}
 		}
 	}
-	s, names, err := storage.RecoverDatabase(f, format, durability == DurabilityNormal)
+	s, names, err := storage.RecoverDatabase(f, durability == DurabilityNormal)
 	if err != nil {
 		f.Close()
 		return nil, err
@@ -202,12 +190,6 @@ func Open(path string, opts *Options) (*DB, error) {
 		}
 	}
 	if opts != nil && opts.Remote != nil {
-		if s.Format != 2 {
-			stop()
-			s.Release()
-			f.Close()
-			return nil, ErrUpgradeRequired
-		}
 		if opts.Remote.ID() == (Hash32{}) || (s.Meta.Remote != (Hash32{}) && s.Meta.Remote != opts.Remote.ID()) {
 			stop()
 			s.Release()
@@ -245,7 +227,7 @@ func (db *DB) Close() error {
 		db.analytics.shutdown()
 		db.writer.Lock()
 		defer db.writer.Unlock()
-		if g := db.current.Load(); g != nil && !db.recovery.Load() && g.store.Format == 2 {
+		if g := db.current.Load(); g != nil && !db.recovery.Load() {
 			db.closeErr = db.flushLocked(context.Background(), g)
 		}
 		if g := db.current.Load(); g != nil && !db.recovery.Load() {
@@ -411,24 +393,29 @@ func (db *DB) updateLocked(g *generation, branch string, fn func(WriteTx) error)
 		return Hash32{}, ErrGenerationOverflow
 	}
 	var parents []Hash32
-	var root Hash32
+	tx := &transaction{base: g.store, head: head, changes: make(map[string]prolly.Mutation)}
 	if head != (Hash32{}) {
-		root, err = g.root(head)
+		v, err := g.store.Lookup(head)
+		if err == ErrChunkNotFound || err == nil && v.Kind() != chunk.Commit {
+			return Hash32{}, ErrCommitNotFound
+		}
 		if err != nil {
 			return Hash32{}, err
 		}
+		tx.root, tx.tableRoot, tx.schemaHash = v.Root(), v.TableRoot(), v.SchemaHash()
+		tx.schema, err = loadSchema(g.store, tx.schemaHash)
+		if err != nil {
+			return Hash32{}, err
+		}
+		tx.baseSchema = tx.schema
 		parents = []Hash32{head}
-	}
-	tx := &transaction{base: g.store, head: head, root: root, changes: make(map[string]prolly.Mutation)}
-	if err = tx.initTables(); err != nil {
-		return Hash32{}, err
 	}
 	err = func() error { defer func() { tx.closed = true }(); return fn(tx) }()
 	if err != nil {
 		return Hash32{}, err
 	}
 	stage := &storage.Stage{Base: g.store}
-	root, err = prolly.Apply(stage, root, tx.sorted())
+	root, err := prolly.Apply(stage, tx.root, tx.sorted())
 	if err != nil {
 		return Hash32{}, err
 	}
@@ -490,13 +477,23 @@ func (db *DB) branch(name, from string, h Hash32, at bool) error {
 			return ErrNoCommit
 		}
 	}
-	return db.publish(g, &storage.Stage{Base: g.store}, name, h)
+	var checkHead Hash32
+	if at {
+		checkHead = h
+		for _, tip := range g.names {
+			if tip == h {
+				checkHead = Hash32{}
+				break
+			}
+		}
+	}
+	return db.publishBranch(g, &storage.Stage{Base: g.store}, name, h, db.durability, checkHead)
 }
 
 func (db *DB) publish(g *generation, stage *storage.Stage, name string, h Hash32) error {
-	return db.publishBranch(g, stage, name, h, db.durability)
+	return db.publishBranch(g, stage, name, h, db.durability, Hash32{})
 }
-func (db *DB) publishBranch(g *generation, stage *storage.Stage, name string, h Hash32, mode Durability) error {
+func (db *DB) publishBranch(g *generation, stage *storage.Stage, name string, h Hash32, mode Durability, checkHead Hash32) error {
 	refs, err := prolly.Apply(stage, g.store.Refs, []prolly.Mutation{{Key: []byte(name), Val: h[:], Delete: h == (Hash32{})}})
 	if err != nil {
 		return err
@@ -514,17 +511,30 @@ func (db *DB) publishBranch(g *generation, stage *storage.Stage, name string, h 
 	} else {
 		names[name] = h
 	}
-	return db.persistMode(g, stage, refs, names, mode)
+	return db.persistMode(g, stage, refs, names, mode, checkHead)
 }
 func (db *DB) persist(g *generation, stage *storage.Stage, refs Hash32, names map[string]Hash32) error {
-	return db.persistMode(g, stage, refs, names, DurabilityFull)
+	return db.persistMode(g, stage, refs, names, DurabilityFull, Hash32{})
 }
-func (db *DB) persistMode(g *generation, stage *storage.Stage, refs Hash32, names map[string]Hash32, mode Durability) error {
+func (db *DB) persistMode(g *generation, stage *storage.Stage, refs Hash32, names map[string]Hash32, mode Durability, checkHead Hash32) error {
 	if g.store.Generation == math.MaxUint64 {
 		return ErrGenerationOverflow
 	}
 	if err := stage.FinalizeMetadata(); err != nil {
-		return err
+		return publicationError(err)
+	}
+	if stage.ResolvedMissing() || checkHead != (Hash32{}) {
+		meta := g.store.Meta
+		if stage.Meta != nil {
+			meta = &stage.Meta.Metadata
+		}
+		if stage.ResolvedMissing() {
+			if err := meta.VerifyHeads(stage, names); err != nil {
+				return publicationError(err)
+			}
+		} else if err := graph.NewCache().Verify(stage, checkHead, meta.Skip); err != nil {
+			return publicationError(err)
+		}
 	}
 	nextGen := g.store.Generation + 1
 	if mode == DurabilityNormal && g.store.Generation != db.durableGen {
@@ -554,4 +564,11 @@ func (db *DB) persistMode(g *generation, stage *storage.Stage, refs Hash32, name
 		db.signalCompact()
 	}
 	return nil
+}
+
+func publicationError(err error) error {
+	if errors.Is(err, storage.ErrMissingLocalChunks) {
+		return ErrCorrupt
+	}
+	return err
 }

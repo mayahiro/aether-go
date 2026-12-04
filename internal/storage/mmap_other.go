@@ -1,4 +1,4 @@
-//go:build !unix || aether_buffered
+//go:build aether_buffered
 
 package storage
 

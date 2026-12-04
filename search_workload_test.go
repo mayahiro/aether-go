@@ -141,7 +141,7 @@ func runWorkload(t *testing.T, dim int, rows []benchdata.Row, queries []benchdat
 	checkWorkloadHash(t, fmt.Sprint("model", dim), h)
 	var textField uint16
 	def := SearchDefinition{TableID: 1, IndexedFTS: []uint16{0}, Vector: &VectorDefinition{AutoEmbedFromField: &textField, ModelID: "bench", ModelHash: hex.EncodeToString(h[:]), Dimension: dim, Metric: simd.Cosine}}
-	db, e := Open(path, &Options{FormatVersion: 2, SearchDefinitions: []SearchDefinition{def}, Models: map[string]*StaticEmbedder{"bench": model}})
+	db, e := Open(path, &Options{SearchDefinitions: []SearchDefinition{def}, Models: map[string]*StaticEmbedder{"bench": model}})
 	requireOK(t, e)
 	defer db.Close()
 	schema := Schema{Version: 1, Tables: []TableSchema{{TableID: 1, Name: "documents", Fields: []FieldSchema{{Name: "text", Type: FieldString}, {FieldID: 1, Name: "serial", Type: FieldInt64}, {FieldID: 2, Name: "value", Type: FieldInt64}}}}}

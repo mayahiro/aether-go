@@ -10,8 +10,6 @@ import (
 )
 
 var (
-	// ErrRetentionUnsupported indicates a count or age limit unsupported by compaction.
-	ErrRetentionUnsupported = storage.ErrRetentionUnsupported
 	// ErrCompactUnsupported indicates missing storage replacement capabilities.
 	ErrCompactUnsupported = storage.ErrCompactUnsupported
 	// ErrCompactUnknown requires reopening to determine the outcome of replacement.
@@ -24,7 +22,7 @@ var (
 	ErrMultipleHardLinks = storage.ErrMultipleHardLinks
 )
 
-// RetentionPolicy selects the history to preserve. Count and age limits on format two retain the union of both histories.
+// RetentionPolicy selects the history to preserve. Combining count and age limits retains commits matching either limit.
 type RetentionPolicy struct {
 	// KeepAllHistory explicitly selects the zero-value policy.
 	KeepAllHistory bool
@@ -135,7 +133,7 @@ func (db *DB) startAuto() {
 		}
 		var stats CompactStats
 		if due {
-			stats, err = db.replaceFile(db.life, false, db.auto.Policy)
+			stats, err = db.replaceFile(db.life, db.auto.Policy)
 		}
 		db.finishJob()
 		if db.auto.OnComplete != nil && (due || err != nil) {
@@ -155,40 +153,21 @@ func (db *DB) finishJob() {
 	db.pending = false
 }
 
-// Compact reclaims unreachable chunks according to policy. Limited retention requires format two.
+// Compact reclaims unreachable chunks according to policy.
 // Readers already iterating or holding snapshots may continue on their original file.
 // Cancellation before replacement discards the candidate. A cleanup error can accompany
 // confirmed statistics. ErrCompactUnknown requires closing and reopening the database.
 func (db *DB) Compact(ctx context.Context, policy RetentionPolicy) (CompactStats, error) {
-	g, err := db.active()
-	if err != nil {
+	if _, err := db.active(); err != nil {
 		return CompactStats{}, err
 	}
 	if err := policy.validate(); err != nil {
 		return CompactStats{}, err
 	}
-	if policy.limited() && g.store.Format != 2 {
-		return CompactStats{}, ErrRetentionUnsupported
-	}
-	return db.replaceJob(ctx, false, policy)
+	return db.replaceJob(ctx, policy)
 }
 
-// UpgradeFormat atomically installs format two and preserves every committed log record.
-func (db *DB) UpgradeFormat(ctx context.Context) error {
-	g, err := db.acquire()
-	if err != nil {
-		return err
-	}
-	v := g.store.Format
-	g.release()
-	if v == 2 {
-		return db.SyncToDisk(ctx)
-	}
-	_, err = db.replaceJob(ctx, true, RetentionPolicy{})
-	return err
-}
-
-func (db *DB) replaceJob(ctx context.Context, upgrade bool, policy RetentionPolicy) (CompactStats, error) {
+func (db *DB) replaceJob(ctx context.Context, policy RetentionPolicy) (CompactStats, error) {
 	if db.compactFS == nil {
 		return CompactStats{}, ErrCompactUnsupported
 	}
@@ -220,7 +199,7 @@ func (db *DB) replaceJob(ctx context.Context, upgrade bool, policy RetentionPoli
 	ctx, cancel := context.WithCancel(ctx)
 	stop := context.AfterFunc(db.life, cancel)
 	defer func() { stop(); cancel() }()
-	return db.replaceFile(ctx, upgrade, policy)
+	return db.replaceFile(ctx, policy)
 }
 
 func (db *DB) retentionTime(ctx context.Context, policy RetentionPolicy) (int64, error) {
@@ -234,7 +213,7 @@ func (db *DB) retentionTime(ctx context.Context, policy RetentionPolicy) (int64,
 	return db.clock.NowUnixNano(), nil
 }
 
-func (db *DB) replaceFile(ctx context.Context, upgrade bool, policy RetentionPolicy) (stats CompactStats, err error) {
+func (db *DB) replaceFile(ctx context.Context, policy RetentionPolicy) (stats CompactStats, err error) {
 	start := time.Now()
 	var maintain func()
 	defer func() {
@@ -243,12 +222,6 @@ func (db *DB) replaceFile(ctx context.Context, upgrade bool, policy RetentionPol
 			stats.Duration = time.Since(start)
 		}
 	}()
-	if upgrade {
-		if err = db.writer.lockContext(ctx); err != nil {
-			return stats, err
-		}
-		defer db.writer.Unlock()
-	}
 	g, err := db.acquire()
 	if err != nil {
 		return stats, err
@@ -259,9 +232,6 @@ func (db *DB) replaceFile(ctx context.Context, upgrade bool, policy RetentionPol
 	}
 	if g.store.Generation == math.MaxUint64 {
 		return stats, ErrGenerationOverflow
-	}
-	if upgrade && g.store.Format == 2 {
-		return stats, db.syncLocked(g)
 	}
 	now, err := db.retentionTime(ctx, policy)
 	if err != nil {
@@ -288,22 +258,14 @@ func (db *DB) replaceFile(ctx context.Context, upgrade bool, policy RetentionPol
 	}()
 	copy := storage.Copier{File: candidate}
 	for {
-		var next *storage.Store
-		var names map[string]Hash32
-		var live uint64
-		if upgrade {
-			next, names, err = storage.Upgrade(ctx, g.store, candidate)
-		} else {
-			plan, markErr := storage.MarkWithRetention(ctx, g.store, policy.KeepLastCommits, policy.KeepDuration, now)
-			err = markErr
-			if err != nil {
-				return stats, err
-			}
-			if db.checkpoint != nil {
-				db.checkpoint("compact-mark")
-			}
-			next, names, live, err = copy.Prepare(plan)
+		plan, err := storage.MarkWithRetention(ctx, g.store, policy.KeepLastCommits, policy.KeepDuration, now)
+		if err != nil {
+			return stats, err
 		}
+		if db.checkpoint != nil {
+			db.checkpoint("compact-mark")
+		}
+		next, names, live, err := copy.Prepare(plan)
 		if err != nil {
 			if ctx.Err() != nil {
 				err = ctx.Err()
@@ -314,12 +276,10 @@ func (db *DB) replaceFile(ctx context.Context, upgrade bool, policy RetentionPol
 			db.checkpoint("compact-verified")
 		}
 		retry, installErr := func() (bool, error) {
-			if !upgrade {
-				if err := db.writer.lockContext(ctx); err != nil {
-					return false, err
-				}
-				defer db.writer.Unlock()
+			if err := db.writer.lockContext(ctx); err != nil {
+				return false, err
 			}
+			defer db.writer.Unlock()
 			if db.checkpoint != nil {
 				db.checkpoint("compact-writer-enter")
 				defer db.checkpoint("compact-writer-leave")

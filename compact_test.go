@@ -28,7 +28,7 @@ func TestCompactValidation(t *testing.T) {
 		err    error
 	}{
 		{RetentionPolicy{KeepLastCommits: -1}, ErrInvalidRetentionPolicy}, {RetentionPolicy{KeepDuration: -1}, ErrInvalidRetentionPolicy},
-		{RetentionPolicy{KeepAllHistory: true, KeepLastCommits: 1}, ErrInvalidRetentionPolicy}, {RetentionPolicy{KeepDuration: 1}, ErrRetentionUnsupported}, {RetentionPolicy{KeepLastCommits: 1}, ErrRetentionUnsupported},
+		{RetentionPolicy{KeepAllHistory: true, KeepLastCommits: 1}, ErrInvalidRetentionPolicy},
 	} {
 		_, err := Open("untouched", &Options{FS: fs, AutoCompact: AutoCompactOptions{Enabled: true, Policy: tc.policy}})
 		wantErr(t, err, tc.err)

@@ -20,7 +20,7 @@ import (
 func database(t testing.TB) (*a.DB, string) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "orders")
-	db, e := a.Open(path, &a.Options{FormatVersion: 2})
+	db, e := a.Open(path, nil)
 	if e != nil {
 		t.Fatal(e)
 	}

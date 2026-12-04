@@ -87,7 +87,7 @@ func referenceFTS(t *testing.T, db *DB, h Hash32, f FTSQuery) SearchResult {
 func TestFTSIndexMatchesReferenceScan(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "base")
 	d := directDefinition()
-	options := &Options{FormatVersion: 2, SearchDefinitions: []SearchDefinition{d}}
+	options := &Options{SearchDefinitions: []SearchDefinition{d}}
 	db, e := Open(path, options)
 	requireOK(t, e)
 	seedTable(t, db)

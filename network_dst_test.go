@@ -86,7 +86,7 @@ func networkScenario(t *testing.T, seed int, counts *scheduleCounts) {
 	ctx := context.Background()
 	nodes := make([]*DB, n)
 	open := func(i int) *DB {
-		d, e := Open(fmt.Sprint(i), &Options{FormatVersion: 2, FS: fs, Clock: clock})
+		d, e := Open(fmt.Sprint(i), &Options{FS: fs, Clock: clock})
 		requireOK(t, e)
 		return d
 	}

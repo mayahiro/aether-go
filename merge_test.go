@@ -22,11 +22,11 @@ func requireOK(t testing.TB, err error) {
 }
 
 func modelCommit(raw oracle, root Hash32, stamp int64, parents ...Hash32) Hash32 {
-	p := refHeader(3, 0, len(parents), 88+32*len(parents))
+	p := refHeader(3, 0, len(parents), 120+32*len(parents))
 	copy(p[16:], root[:])
 	little.PutUint64(p[80:], uint64(stamp))
 	for i, h := range parents {
-		copy(p[88+i*32:], h[:])
+		copy(p[120+i*32:], h[:])
 	}
 	return raw.save(p)
 }

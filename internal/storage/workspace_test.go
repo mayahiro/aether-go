@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 )
 
@@ -138,5 +139,27 @@ func TestRecoverAfterWorkspaceDirectoryRemoval(t *testing.T) {
 	}
 	if _, err = os.Stat(w.dir + ".owner"); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal(err)
+	}
+}
+
+func TestWorkspaceIgnoresNonregularOwner(t *testing.T) {
+	parent := t.TempDir()
+	target := filepath.Join(parent, "db")
+	dir := filepath.Join(parent, workPrefix(target)+"work")
+	owner := dir + ".owner"
+	if err := os.Symlink(target, owner); err != nil {
+		t.Fatal(err)
+	}
+	if w, err := loadWorkspace(dir, target); w != nil || err != nil {
+		t.Fatal(w, err)
+	}
+	if err := os.Remove(owner); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(owner, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if w, err := loadWorkspace(dir, target); w != nil || err != nil {
+		t.Fatal(w, err)
 	}
 }

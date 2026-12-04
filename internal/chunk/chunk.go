@@ -122,17 +122,10 @@ func (v View) LowerBound(key []byte) int {
 func (v View) Root() Hash32       { return Hash32(v[16:48]) }
 func (v View) TimestampNS() int64 { return int64(le.Uint64(v[80:])) }
 func (v View) Parent(i int) Hash32 {
-	start := 88 + 32*i
-	if v[2] == 2 {
-		start += 32
-	}
-	return Hash32(v[start : start+32])
+	return Hash32(v[120+32*i : 152+32*i])
 }
 func (v View) SchemaHash() Hash32 { return Hash32(v[48:80]) }
 func (v View) TableRoot() Hash32 {
-	if v[2] == 1 {
-		return Hash32{}
-	}
 	return Hash32(v[88:120])
 }
 func (v View) Payload() []byte { return v[16:len(v):len(v)] }
@@ -188,21 +181,11 @@ func EncodeBlob(value []byte) View {
 }
 
 func EncodeCommit(root Hash32, timestamp int64, parents []Hash32) View {
-	v := header(Commit, 0, len(parents), 88+32*len(parents))
-	copy(v[16:], root[:])
-	le.PutUint64(v[80:], uint64(timestamp))
-	for i, p := range parents {
-		copy(v[88+i*32:], p[:])
-	}
-	return v
+	return EncodeCommitRoots(root, Hash32{}, Hash32{}, timestamp, parents)
 }
 
 func EncodeCommitRoots(raw, table, schema Hash32, timestamp int64, parents []Hash32) View {
-	if schema == (Hash32{}) {
-		return EncodeCommit(raw, timestamp, parents)
-	}
 	v := header(Commit, 0, len(parents), 120+32*len(parents))
-	v[2] = 2
 	copy(v[16:], raw[:])
 	copy(v[48:], schema[:])
 	le.PutUint64(v[80:], uint64(timestamp))
@@ -218,13 +201,11 @@ func EncodeSchema(s record.Schema) (View, error) {
 		return nil, err
 	}
 	v := header(Schema, 0, len(s.Tables), 16+len(body))
-	v[2] = 2
 	copy(v[16:], body)
 	return v, nil
 }
-func Decode(raw []byte) (View, error) { return DecodeFormat(raw, 1) }
-func DecodeFormat(raw []byte, format uint32) (View, error) {
-	if len(raw) < 16 || le.Uint16(raw) != 0xae7b || (raw[2] != 1 && !(format == 2 && raw[2] == 2 && (raw[3] == Commit || raw[3] == Schema))) || raw[5] != 0 || le.Uint32(raw[12:]) != 0 || uint64(le.Uint32(raw[8:])) != uint64(len(raw)-16) {
+func Decode(raw []byte) (View, error) {
+	if len(raw) < 16 || le.Uint16(raw) != 0xae7b || raw[2] != 1 || raw[5] != 0 || le.Uint32(raw[12:]) != 0 || uint64(le.Uint32(raw[8:])) != uint64(len(raw)-16) {
 		return nil, ErrCorrupt
 	}
 	v := View(raw[:len(raw):len(raw)])
@@ -282,11 +263,7 @@ func DecodeFormat(raw []byte, format uint32) (View, error) {
 			return nil, ErrCorrupt
 		}
 	case Commit:
-		size := 88
-		if v[2] == 2 {
-			size = 120
-		}
-		if v.Level() != 0 || n > 2 || len(v) != size+32*n || (v.SchemaHash() == (Hash32{})) != (v[2] == 1) {
+		if v.Level() != 0 || n > 2 || len(v) != 120+32*n || v.SchemaHash() == (Hash32{}) && v.TableRoot() != (Hash32{}) {
 			return nil, ErrCorrupt
 		}
 		for i := 0; i < n; i++ {
@@ -295,7 +272,7 @@ func DecodeFormat(raw []byte, format uint32) (View, error) {
 			}
 		}
 	case Schema:
-		if v[2] != 2 || v.Level() != 0 {
+		if v.Level() != 0 {
 			return nil, ErrCorrupt
 		}
 		if _, err := record.Decode(v.Payload(), n); err != nil {

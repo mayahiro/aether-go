@@ -2,9 +2,124 @@ package storage
 
 import (
 	"bytes"
+	"encoding/binary"
 
 	"github.com/mayahiro/aether-go/internal/chunk"
+	"github.com/mayahiro/aether-go/internal/graph"
+	"github.com/mayahiro/aether-go/internal/prolly"
 )
+
+func (m *Metadata) Skip(e chunk.Edge, h Hash) bool { return m.Missing(e, h) || m.Cut(e, h) }
+func (m *Metadata) Heads() []Hash {
+	var heads []Hash
+	for k := range m.Entries("\x04") {
+		heads = append(heads, Hash([]byte(k[len(k)-64:])), Hash([]byte(k[len(k)-32:])))
+	}
+	for _, v := range m.Entries("\x05") {
+		h := Hash([]byte(v))
+		if h != (Hash{}) {
+			heads = append(heads, h)
+		}
+	}
+	return heads
+}
+func verify(s *Store) (map[string]Hash, error) {
+	m := &Metadata{}
+	names := map[string]Hash{}
+	// Management trees always require their complete local structure.
+	for _, root := range []Hash{s.MetaRoot, s.Refs} {
+		if root != (Hash{}) {
+			v := verifier{store: s, data: map[Hash]summary{}}
+			if _, err := v.tree(root, -1); err != nil {
+				return nil, err
+			}
+		}
+	}
+	valid := true
+	err := prolly.Scan(s, s.MetaRoot, nil, nil, func(k, v []byte) bool {
+		valid = validEntry(string(k), string(v))
+		if valid {
+			m.set(string(k), string(v), true)
+		}
+		return valid
+	})
+	if err != nil {
+		return nil, err
+	}
+	if !valid || m.Flags() != s.Flags || (m.Remote != (Hash{})) != (m.missing > 0) {
+		return nil, chunk.ErrCorrupt
+	}
+	for _, kind := range []byte{2, 3} {
+		for k, val := range m.Entries(string([]byte{kind})) {
+			owner := Hash([]byte(k[1:33]))
+			raw, err := s.Borrow(owner)
+			if err != nil {
+				return nil, err
+			}
+			var role byte
+			var slot uint16
+			if kind == 2 {
+				role = k[33]
+				slot = binary.LittleEndian.Uint16([]byte(k[34:]))
+				if _, err := s.Lookup(Hash([]byte(val))); err != ErrChunkNotFound {
+					if err != nil {
+						return nil, err
+					}
+					return nil, chunk.ErrCorrupt
+				}
+			} else {
+				role = chunk.ParentRole
+				slot = binary.LittleEndian.Uint16([]byte(k[33:]))
+			}
+			matched := false
+			for e, h := range raw.Edges(owner) {
+				if e.Role == role && e.Slot == slot && string(h[:]) == val {
+					matched = true
+					if kind == 2 && m.Cut(e, h) {
+						return nil, chunk.ErrCorrupt
+					}
+					break
+				}
+			}
+			if !matched {
+				return nil, chunk.ErrCorrupt
+			}
+		}
+	}
+	err = prolly.Scan(s, s.Refs, nil, nil, func(k, v []byte) bool {
+		valid = chunk.ValidName(k) && len(v) == 32
+		if valid {
+			names[string(k)] = Hash(v)
+		}
+		return valid
+	})
+	if err != nil {
+		return nil, err
+	}
+	if !valid || (len(names) > 0 && names["main"] == (Hash{})) {
+		return nil, chunk.ErrCorrupt
+	}
+	if err := m.VerifyHeads(s, names); err != nil {
+		return nil, err
+	}
+	s.Meta = m
+	return names, nil
+}
+
+func (m *Metadata) VerifyHeads(r prolly.Reader, names map[string]Hash) error {
+	cache := graph.NewCache()
+	for _, h := range names {
+		if err := cache.Verify(r, h, m.Skip); err != nil {
+			return err
+		}
+	}
+	for _, h := range m.Heads() {
+		if err := cache.Verify(r, h, m.Skip); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
 type summary struct {
 	min, max []byte
@@ -13,72 +128,17 @@ type summary struct {
 }
 
 type verifier struct {
-	store   *Store
-	data    map[Hash]summary
-	commits map[Hash]bool
-	names   map[string]Hash
+	store *Store
+	data  map[Hash]summary
 }
 
-func verify(s *Store) (map[string]Hash, error) {
-	v := verifier{s, make(map[Hash]summary), make(map[Hash]bool), make(map[string]Hash)}
-	if s.Refs != (Hash{}) {
-		if _, err := v.tree(s.Refs, true, -1); err != nil {
-			return nil, err
-		}
-		if _, ok := v.names["main"]; !ok {
-			return nil, chunk.ErrCorrupt
-		}
-	}
-	return v.names, nil
-}
-
-func (v *verifier) commit(head Hash) error {
-	type visit struct {
-		hash     Hash
-		finished bool
-	}
-	stack := []visit{{hash: head}}
-	for len(stack) > 0 {
-		last := len(stack) - 1
-		current := stack[last]
-		stack = stack[:last]
-		if current.finished {
-			v.commits[current.hash] = true
-			continue
-		}
-		if done, seen := v.commits[current.hash]; seen {
-			if !done {
-				return chunk.ErrCorrupt
-			}
-			continue
-		}
-		c, err := v.store.Borrow(current.hash)
-		if err != nil || c.Kind() != chunk.Commit {
-			return chunk.ErrCorrupt
-		}
-		v.commits[current.hash] = false
-		if root := c.Root(); root != (Hash{}) {
-			if _, err = v.tree(root, false, -1); err != nil {
-				return err
-			}
-		}
-		stack = append(stack, visit{current.hash, true})
-		for i := c.Len() - 1; i >= 0; i-- {
-			stack = append(stack, visit{hash: c.Parent(i)})
-		}
-	}
-	return nil
-}
-
-func (v *verifier) tree(h Hash, refs bool, level int) (summary, error) {
+func (v *verifier) tree(h Hash, level int) (summary, error) {
 	var result summary
-	if !refs {
-		if known, ok := v.data[h]; ok {
-			if level >= 0 && level != int(known.level) {
-				return result, chunk.ErrCorrupt
-			}
-			return known, nil
+	if known, ok := v.data[h]; ok {
+		if level >= 0 && level != int(known.level) {
+			return result, chunk.ErrCorrupt
 		}
+		return known, nil
 	}
 	raw, err := v.store.Borrow(h)
 	if err != nil {
@@ -92,7 +152,7 @@ func (v *verifier) tree(h Hash, refs bool, level int) (summary, error) {
 	for i := 0; i < raw.Len(); i++ {
 		e := raw.Item(i)
 		if raw.Level() > 0 {
-			sub, err := v.tree(e.Hash, refs, int(raw.Level())-1)
+			sub, err := v.tree(e.Hash, int(raw.Level())-1)
 			if err != nil {
 				return result, err
 			}
@@ -103,24 +163,16 @@ func (v *verifier) tree(h Hash, refs bool, level int) (summary, error) {
 				result.min = sub.min
 			}
 			prev = sub.max
-		} else if refs {
-			if !chunk.ValidName(e.Key) || e.Hash != (Hash{}) || len(e.Val) != 32 {
-				return result, chunk.ErrCorrupt
-			}
-			head := Hash(e.Val)
-			if err := v.commit(head); err != nil {
-				return result, err
-			}
-			v.names[string(e.Key)] = head
 		} else if e.Hash != (Hash{}) {
 			blob, err := v.store.Borrow(e.Hash)
-			if err != nil || blob.Kind() != chunk.Blob {
+			if err != nil {
+				return result, err
+			}
+			if blob.Kind() != chunk.Blob {
 				return result, chunk.ErrCorrupt
 			}
 		}
 	}
-	if !refs {
-		v.data[h] = result
-	}
+	v.data[h] = result
 	return result, nil
 }

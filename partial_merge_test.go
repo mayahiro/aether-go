@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"testing"
 
 	"github.com/mayahiro/aether-go/internal/blake3"
@@ -15,7 +16,7 @@ import (
 func TestPartialMergeSharesBlobAcrossBranches(t *testing.T) {
 	ctx := t.Context()
 	r := dst.NewRemote()
-	src := openV2(t, dst.New(1), "src")
+	src := openNamed(t, dst.New(1), "src")
 	mustPut(t, src, "main", "k", []byte("base"))
 	requireOK(t, src.Branch("other", "main"))
 	mustPut(t, src, "other", "blob", blobValue)
@@ -26,7 +27,7 @@ func TestPartialMergeSharesBlobAcrossBranches(t *testing.T) {
 		requireOK(t, err)
 	}
 	fs := dst.New(2)
-	db := openV2(t, fs, "local")
+	db := openNamed(t, fs, "local")
 	_, err := db.Pull(ctx, r, "main", SyncOptions{})
 	requireOK(t, err)
 	_, err = db.Pull(ctx, r, "other", SyncOptions{Mode: SyncPartial})
@@ -133,7 +134,7 @@ func TestPartialMergeSharesBlobAcrossBranches(t *testing.T) {
 
 func TestFirstPartialPublicationSharesRefsLeaf(t *testing.T) {
 	fs := dst.New(2)
-	d := openV2(t, fs, "db")
+	d := openNamed(t, fs, "db")
 	g := d.current.Load()
 	b := newReceived(g.store)
 	id := Hash32{1}
@@ -170,7 +171,7 @@ func TestFirstPartialPublicationSharesRefsLeaf(t *testing.T) {
 
 func TestInheritDeferredSubtree(t *testing.T) {
 	fs := dst.New(4)
-	db := openV2(t, fs, "db")
+	db := openNamed(t, fs, "db")
 	g := db.current.Load()
 	b := newReceived(g.store)
 	id := Hash32{4}
@@ -235,7 +236,7 @@ func receiveTestCommit(t *testing.T, b *received, id Hash32, stamp int64, root H
 
 func TestMetadataLeafMaterializesDeferredRawRoot(t *testing.T) {
 	fs := dst.New(7)
-	db := openV2(t, fs, "db")
+	db := openNamed(t, fs, "db")
 	g := db.current.Load()
 	b := newReceived(g.store)
 	id := Hash32{7}
@@ -282,7 +283,7 @@ func TestMetadataLeafMaterializesDeferredRawRoot(t *testing.T) {
 
 func TestCompactRetainsMaterializedMetadataLeaf(t *testing.T) {
 	fs := dst.New(8)
-	db := openV2(t, fs, "db")
+	db := openNamed(t, fs, "db")
 	g := db.current.Load()
 	b := newReceived(g.store)
 	id := Hash32{8}
@@ -332,12 +333,12 @@ func TestCompactRetainsMaterializedMetadataLeaf(t *testing.T) {
 func TestCompactWithDeferredParentSchema(t *testing.T) {
 	ctx := t.Context()
 	r := dst.NewRemote()
-	src := openV2(t, dst.New(1), "src")
+	src := openNamed(t, dst.New(1), "src")
 	seedTable(t, src)
 	_, err := src.Push(ctx, r, "main", SyncOptions{})
 	requireOK(t, err)
 	fs := dst.New(2)
-	d := openV2(t, fs, "db")
+	d := openNamed(t, fs, "db")
 	_, err = d.Pull(ctx, r, "main", SyncOptions{})
 	requireOK(t, err)
 	s := typedSchema()
@@ -383,5 +384,68 @@ func TestCompactWithDeferredParentSchema(t *testing.T) {
 	requireOK(t, err)
 	if sc.Version != 2 || d.current.Load().store.Flags != 0 {
 		t.Fatal("schema restoration")
+	}
+}
+
+func TestResolvedMissingValidatesRetainedHeads(t *testing.T) {
+	for _, kind := range []string{"branch", "conflict", "pending"} {
+		t.Run(kind, func(t *testing.T) {
+			fs := dst.New(19)
+			db := openNamed(t, fs, "db")
+			g := db.current.Load()
+			b := newReceived(g.store)
+			id := Hash32{8}
+			head := receiveTestCommit(t, b, id, 1, Hash32{})
+			var rows []chunk.Item
+			if kind == "branch" {
+				rows = []chunk.Item{{Key: []byte("z"), Val: []byte("new value")}}
+			} else {
+				rows = []chunk.Item{{Key: []byte("alias"), Val: head[:]}, {Key: []byte("main"), Val: head[:]}}
+			}
+			target := Hash32(blake3.Sum256(chunk.EncodeTree(0, rows)))
+			parent := chunk.EncodeTree(1, []chunk.Item{{Key: rows[len(rows)-1].Key, Count: 99, Hash: target}})
+			root := Hash32(blake3.Sum256(parent))
+			requireOK(t, b.add(root, parent, id))
+			invalid := receiveTestCommit(t, b, id, 2, root)
+			requireOK(t, b.verify(invalid))
+			switch kind {
+			case "conflict":
+				b.meta.Set((ConflictHeads{id, "main", head, invalid}).key(), "")
+			case "pending":
+				value := append([]byte(nil), invalid[:]...)
+				value = append(value, bytes.Repeat([]byte{1}, 16)...)
+				b.meta.Set(storage.BranchKey(5, id, "main"), string(append(value, 0, 0)))
+			}
+			stage, err := b.stage()
+			requireOK(t, err)
+			requireOK(t, db.publish(g, stage, "main", head))
+			if kind == "branch" {
+				requireOK(t, db.BranchAt("deferred", invalid))
+			}
+			g = db.current.Load()
+			before := fs.Image("db")
+			for _, fault := range []error{io.ErrClosedPipe, nil} {
+				g.store.OnBorrow = func(h Hash32) error {
+					if h == invalid {
+						return fault
+					}
+					return nil
+				}
+				if kind == "branch" {
+					_, err = db.Update("main", func(tx WriteTx) error { return tx.Put(rows[0].Key, rows[0].Val) })
+				} else {
+					err = db.Branch("alias", "main")
+				}
+				want := fault
+				if want == nil {
+					want = ErrCorrupt
+				}
+				wantErr(t, err, want)
+				if db.current.Load() != g || !bytes.Equal(before, fs.Image("db")) {
+					t.Fatal("published invalid resolved edge")
+				}
+			}
+			g.store.OnBorrow = nil
+		})
 	}
 }

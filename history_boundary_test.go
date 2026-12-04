@@ -1,7 +1,10 @@
 package aether
 
 import (
+	"bytes"
 	"errors"
+	"fmt"
+	"io"
 	"testing"
 
 	"github.com/mayahiro/aether-go/internal/chunk"
@@ -25,7 +28,7 @@ func cutParent(t *testing.T, d *DB, h Hash32, slot int) {
 
 func TestMergeAboveHistoryBoundary(t *testing.T) {
 	ctx := t.Context()
-	d := openV2(t, dst.New(1), "db")
+	d := openNamed(t, dst.New(1), "db")
 	mustPut(t, d, "main", "old", nil)
 	cut := mustPut(t, d, "main", "cut", nil)
 	base := mustPut(t, d, "main", "base", nil)
@@ -54,7 +57,7 @@ func TestMergeAboveHistoryBoundary(t *testing.T) {
 
 func TestBoundaryAndAlternativeParents(t *testing.T) {
 	ctx := t.Context()
-	d := openV2(t, dst.New(2), "db")
+	d := openNamed(t, dst.New(2), "db")
 	g := d.current.Load()
 	stage := &storage.Stage{Base: g.store}
 	commit := func(time int64, parents ...Hash32) Hash32 {
@@ -121,7 +124,7 @@ func TestPendingCASObservedUnderAnotherVersion(t *testing.T) {
 			same := name == "same-tip"
 			ctx := t.Context()
 			fs := dst.New(9)
-			d := openV2(t, fs, "db")
+			d := openNamed(t, fs, "db")
 			candidate := mustPut(t, d, "main", "candidate", nil)
 			r := dst.NewRemote()
 			r.AfterCAS = func() error {
@@ -138,7 +141,7 @@ func TestPendingCASObservedUnderAnotherVersion(t *testing.T) {
 			r.AfterCAS = nil
 			tip := candidate
 			if !same {
-				other := openV2(t, dst.New(8), "other")
+				other := openNamed(t, dst.New(8), "other")
 				tip = mustPut(t, other, "main", "independent", nil)
 				requireOK(t, other.BranchAt("other", tip))
 				_, err = other.Push(ctx, r, "other", SyncOptions{})
@@ -163,4 +166,54 @@ func TestPendingCASObservedUnderAnotherVersion(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestBranchAtValidatesUnpublishedHeads(t *testing.T) {
+	fs := dst.New(15)
+	db := openNamed(t, fs, "db")
+	base := mustPut(t, db, "main", "base", nil)
+	requireOK(t, db.Branch("side", "main"))
+	deleted := mustPut(t, db, "side", "side", nil)
+	cutParent(t, db, deleted, 0)
+	requireOK(t, db.DeleteBranch("side"))
+	g := db.current.Load()
+	g.store.OnBorrow = func(h Hash32) error {
+		if h == base {
+			return io.ErrClosedPipe
+		}
+		return nil
+	}
+	requireOK(t, db.BranchAt("restored", deleted))
+	g.store.OnBorrow = nil
+	head, err := db.Head("restored")
+	requireOK(t, err)
+	if head != deleted {
+		t.Fatal(head)
+	}
+	g = db.current.Load()
+	stage := &storage.Stage{Base: g.store}
+	missing := Hash32{99}
+	bad, err := stage.Put(chunk.EncodeCommit(missing, 42, nil))
+	requireOK(t, err)
+	requireOK(t, db.persist(g, stage, g.store.Refs, g.names))
+	g = db.current.Load()
+	before := fs.Image("db")
+	for i, fault := range []error{nil, io.ErrClosedPipe, &MissingChunksError{Hashes: []Hash32{missing}}} {
+		g.store.OnBorrow = func(h Hash32) error {
+			if h == missing {
+				return fault
+			}
+			return nil
+		}
+		err = db.BranchAt(fmt.Sprintf("invalid%d", i), bad)
+		want := ErrCorrupt
+		if fault == io.ErrClosedPipe {
+			want = fault
+		}
+		wantErr(t, err, want)
+		if db.current.Load() != g || !bytes.Equal(before, fs.Image("db")) {
+			t.Fatal("published invalid branch")
+		}
+	}
+	g.store.OnBorrow = nil
 }

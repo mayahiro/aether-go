@@ -34,11 +34,16 @@ func NewCache() *Cache {
 	return &Cache{make(map[treeKey]summary), make(map[Hash]Hash), make(map[Hash]*record.Schema)}
 }
 
+type partialCommit struct {
+	schema                        Hash
+	historyComplete, dataComplete bool
+}
+
 type verifier struct {
 	r                 prolly.Reader
 	c                 *Cache
 	skip              Skip
-	incompleteCommits map[Hash]Hash
+	incompleteCommits map[Hash]partialCommit
 	incompleteTrees   map[treeKey]summary
 }
 
@@ -68,13 +73,14 @@ func (v verifier) schema(h Hash) (*record.Schema, error) {
 func (c *Cache) Verify(r prolly.Reader, head Hash, skip Skip) error {
 	v := verifier{r: r, c: c, skip: skip}
 	if skip != nil {
-		v.incompleteCommits = map[Hash]Hash{}
+		v.incompleteCommits = map[Hash]partialCommit{}
 		v.incompleteTrees = map[treeKey]summary{}
 	}
 	type visit struct {
 		h   Hash
 		raw chunk.View
 	}
+	visiting := make(map[Hash]bool)
 	stack := []visit{{h: head}}
 	for len(stack) > 0 {
 		last := len(stack) - 1
@@ -87,11 +93,16 @@ func (c *Cache) Verify(r prolly.Reader, head Hash, skip Skip) error {
 			continue
 		}
 		if entry.raw != nil {
+			delete(visiting, entry.h)
 			if err := v.verifyCommit(entry.h, entry.raw); err != nil {
 				return err
 			}
 			continue
 		}
+		if visiting[entry.h] {
+			return chunk.ErrCorrupt
+		}
+		visiting[entry.h] = true
 		raw, err := r.Borrow(entry.h)
 		if err != nil {
 			return err
@@ -120,7 +131,7 @@ func (v verifier) verifyCommit(h Hash, raw chunk.View) error {
 			return err
 		}
 	}
-	complete := schemaKnown
+	historyComplete, dataComplete := schemaKnown, true
 	for _, t := range [...]struct {
 		role byte
 		root Hash
@@ -129,7 +140,7 @@ func (v verifier) verifyCommit(h Hash, raw chunk.View) error {
 			continue
 		}
 		if v.skips(chunk.Edge{Owner: h, Role: t.role}, t.root) {
-			complete = false
+			dataComplete = false
 			continue
 		}
 		key := treeKey{h: t.root, table: t.role == chunk.TableRole}
@@ -140,30 +151,31 @@ func (v verifier) verifyCommit(h Hash, raw chunk.View) error {
 		if err != nil {
 			return err
 		}
-		complete = complete && sub.complete
+		dataComplete = dataComplete && sub.complete
 	}
 	var parents [2]Hash
 	parentsKnown := schemaKnown
 	for i := range raw.Len() {
 		p := raw.Parent(i)
 		if v.skips(chunk.Edge{Owner: h, Role: chunk.ParentRole, Slot: uint16(i)}, p) {
-			complete = false
+			historyComplete = false
 			parentsKnown = false
 			continue
 		}
 		ps, ok := v.c.commits[p]
 		if !ok {
-			var found bool
-			ps, found = v.incompleteCommits[p]
+			partial, found := v.incompleteCommits[p]
 			if !found {
 				return chunk.ErrCorrupt
 			}
+			ps = partial.schema
+			historyComplete = historyComplete && partial.historyComplete
+			dataComplete = dataComplete && partial.dataComplete
 		}
 		if ps != (Hash{}) && v.c.schemas[ps] == nil {
 			parentsKnown = false
 		}
 		parents[i] = ps
-		complete = complete && ok
 	}
 	if parentsKnown {
 		switch raw.Len() {
@@ -186,10 +198,13 @@ func (v verifier) verifyCommit(h Hash, raw chunk.View) error {
 				return chunk.ErrCorrupt
 			}
 			if parents[0] != parents[1] {
-				if complete {
+				if historyComplete {
 					base, e := merge.Base(v.r, raw.Parent(0), raw.Parent(1))
-					if e != nil {
+					if errors.Is(e, merge.ErrNoCommonAncestor) || errors.Is(e, chunk.ErrHistoryBoundary) {
 						return chunk.ErrCorrupt
+					}
+					if e != nil {
+						return e
 					}
 					bc, e := v.r.Borrow(base)
 					if e != nil {
@@ -216,10 +231,10 @@ func (v verifier) verifyCommit(h Hash, raw chunk.View) error {
 			}
 		}
 	}
-	if complete {
+	if historyComplete && dataComplete {
 		v.c.commits[h] = sh
 	} else {
-		v.incompleteCommits[h] = sh
+		v.incompleteCommits[h] = partialCommit{sh, historyComplete, dataComplete}
 	}
 	return nil
 }

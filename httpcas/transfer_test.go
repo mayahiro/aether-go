@@ -174,7 +174,7 @@ func TestIncompressibleBlobTransfer(t *testing.T) {
 	c, m := measured(t, r)
 	ctx := context.Background()
 	open := func(name string) *aether.DB {
-		db, e := aether.Open(name, &aether.Options{FS: dst.New(1), FormatVersion: 2})
+		db, e := aether.Open(name, &aether.Options{FS: dst.New(1)})
 		if e != nil {
 			t.Fatal(e)
 		}
@@ -270,7 +270,7 @@ func TestSyncTransferBudget(t *testing.T) {
 				t.Fatal(e)
 			}
 			open := func(name string) *aether.DB {
-				db, e := aether.Open(name, &aether.Options{FS: dst.New(9), FormatVersion: 2, Clock: &dst.Clock{Time: 2}})
+				db, e := aether.Open(name, &aether.Options{FS: dst.New(9), Clock: &dst.Clock{Time: 2}})
 				if e != nil {
 					t.Fatal(e)
 				}

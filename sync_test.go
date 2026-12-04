@@ -5,10 +5,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"sync"
 	"testing"
 
+	"github.com/mayahiro/aether-go/internal/blake3"
 	"github.com/mayahiro/aether-go/internal/chunk"
 	"github.com/mayahiro/aether-go/internal/dst"
 )
@@ -16,7 +18,7 @@ import (
 func TestPartialCacheAndRestore(t *testing.T) {
 	ctx := context.Background()
 	remote := dst.NewRemote()
-	src := openV2(t, dst.New(1), "src")
+	src := openNamed(t, dst.New(1), "src")
 	seedTable(t, src)
 	old, _ := src.Head("main")
 	h, err := src.Update("main", func(tx WriteTx) error {
@@ -32,7 +34,7 @@ func TestPartialCacheAndRestore(t *testing.T) {
 	_, err = src.Push(ctx, remote, "main", SyncOptions{})
 	requireOK(t, err)
 	fs := dst.New(2)
-	db := openV2(t, fs, "db")
+	db := openNamed(t, fs, "db")
 	result, err := db.Pull(ctx, remote, "main", SyncOptions{Mode: SyncPartial})
 	requireOK(t, err)
 	if result.LocalHead != h || len(remote.Gets)*10 >= len(remote.Chunks) {
@@ -114,7 +116,7 @@ func TestPartialCacheAndRestore(t *testing.T) {
 
 func TestPartialPushBetweenRemotes(t *testing.T) {
 	ctx := context.Background()
-	src := openV2(t, dst.New(1), "a")
+	src := openNamed(t, dst.New(1), "a")
 	r, dest := dst.NewRemote(), dst.NewRemote()
 	dest.Identity[0] = 2
 	seedTable(t, src)
@@ -123,7 +125,7 @@ func TestPartialPushBetweenRemotes(t *testing.T) {
 	_, e := src.Push(ctx, r, "main", SyncOptions{})
 	requireOK(t, e)
 	fs := dst.New(2)
-	partial := openV2(t, fs, "b")
+	partial := openNamed(t, fs, "b")
 	_, e = partial.Pull(ctx, r, "main", SyncOptions{Mode: SyncPartial})
 	requireOK(t, e)
 	requireOK(t, partial.Close())
@@ -139,7 +141,7 @@ func TestPartialPushBetweenRemotes(t *testing.T) {
 	defer online.Close()
 	_, e = online.Push(ctx, dest, "main", SyncOptions{})
 	requireOK(t, e)
-	target := openV2(t, dst.New(3), "c")
+	target := openNamed(t, dst.New(3), "c")
 	res, e := target.Pull(ctx, dest, "main", SyncOptions{})
 	requireOK(t, e)
 	if res.LocalHead != tip {
@@ -157,9 +159,9 @@ func TestPartialPushBetweenRemotes(t *testing.T) {
 func TestSyncConflictAndUnknown(t *testing.T) {
 	ctx := context.Background()
 	r := dst.NewRemote()
-	a := openV2(t, dst.New(1), "a")
+	a := openNamed(t, dst.New(1), "a")
 	fs := dst.New(2)
-	b := openV2(t, fs, "b")
+	b := openNamed(t, fs, "b")
 	old := mustPut(t, a, "main", "k", []byte{0})
 	_, err := a.Push(ctx, r, "main", SyncOptions{})
 	requireOK(t, err)
@@ -226,7 +228,7 @@ func TestSyncConflictAndUnknown(t *testing.T) {
 }
 func TestHistoryEdgeRestoredOnlyByFullPull(t *testing.T) {
 	ctx := context.Background()
-	db := openV2(t, dst.New(3), "db")
+	db := openNamed(t, dst.New(3), "db")
 	r := dst.NewRemote()
 	old := mustPut(t, db, "main", "a", []byte{1})
 	requireOK(t, db.Branch("side", "main"))
@@ -258,8 +260,8 @@ func TestHistoryEdgeRestoredOnlyByFullPull(t *testing.T) {
 func TestPullReobservesLocalHead(t *testing.T) {
 	ctx := context.Background()
 	r := dst.NewRemote()
-	a := openV2(t, dst.New(1), "a")
-	b := openV2(t, dst.New(2), "b")
+	a := openNamed(t, dst.New(1), "a")
+	b := openNamed(t, dst.New(2), "b")
 	mustPut(t, a, "main", "base", nil)
 	_, e := a.Push(ctx, r, "main", SyncOptions{})
 	requireOK(t, e)
@@ -292,8 +294,8 @@ func TestPullReobservesLocalHead(t *testing.T) {
 func TestSyncMatrixAndCorruptRemote(t *testing.T) {
 	ctx := context.Background()
 	r := dst.NewRemote()
-	a := openV2(t, dst.New(1), "a")
-	b := openV2(t, dst.New(2), "b")
+	a := openNamed(t, dst.New(1), "a")
+	b := openNamed(t, dst.New(2), "b")
 	_, err := a.Sync(ctx, r, "main", SyncOptions{})
 	requireOK(t, err)
 	_, err = b.Pull(ctx, r, "main", SyncOptions{})
@@ -329,7 +331,7 @@ func TestSyncMatrixAndCorruptRemote(t *testing.T) {
 	r.Refs[name] = RefState{Commit: &invalid, Version: fmt.Sprintf("%032x", 7), ETag: "\"r\""}
 	_, err = a.Pull(ctx, r, name, SyncOptions{})
 	wantErr(t, err, ErrCorruptChunk)
-	other := openV2(t, dst.New(3), "c")
+	other := openNamed(t, dst.New(3), "c")
 	independent := mustPut(t, other, "main", "independent", nil)
 	r.Refs["main"] = RefState{Commit: &base, Version: fmt.Sprintf("%032x", 8), ETag: "\"z\""}
 	_, err = other.Push(ctx, r, "main", SyncOptions{})
@@ -340,5 +342,115 @@ func TestSyncMatrixAndCorruptRemote(t *testing.T) {
 	}
 	if v.Kind() != chunk.Commit {
 		t.Fatal("kind")
+	}
+}
+
+func TestPullRejectsLegacyRemoteWithoutPublication(t *testing.T) {
+	for _, version := range []byte{1, 2} {
+		fs := dst.New(5)
+		db := openNamed(t, fs, "db")
+		mustPut(t, db, "main", "existing", nil)
+		raw := refHeader(chunk.Commit, 0, 0, 88)
+		if version == 2 {
+			raw = refHeader(chunk.Commit, 0, 0, 120)
+			raw[2], raw[48] = 2, 1
+		}
+		h := Hash32(blake3.Sum256(raw))
+		r := dst.NewRemote()
+		ref := RefState{Commit: &h, Version: "0123456789abcdef0123456789abcdef", ETag: "\"legacy\""}
+		r.Chunks[h], r.Refs["main"] = bytes.Clone(raw), ref
+		before := fs.Image("db")
+		g := db.current.Load()
+		for _, mode := range []SyncMode{SyncFull, SyncPartial} {
+			_, err := db.Pull(t.Context(), r, "main", SyncOptions{Mode: mode})
+			wantErr(t, err, ErrCorruptChunk)
+		}
+		if db.current.Load() != g || !bytes.Equal(before, fs.Image("db")) || len(r.Puts) != 0 || len(r.Chunks) != 1 || !bytes.Equal(raw, r.Chunks[h]) || len(r.Refs) != 1 || r.Refs["main"] != ref {
+			t.Fatal("legacy pull changed either store")
+		}
+	}
+}
+
+func TestFormatV1Workflow(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		opts *Options
+	}{{"default", nil}, {"normal", &Options{Durability: DurabilityNormal}}} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			dir := t.TempDir()
+			path := filepath.Join(dir, "replica")
+			source, err := Open(filepath.Join(dir, "source"), tc.opts)
+			requireOK(t, err)
+			defer source.Close()
+			db, err := Open(path, tc.opts)
+			requireOK(t, err)
+			defer db.Close()
+			seedTable(t, source)
+			mustPut(t, source, "main", "blob", blobValue)
+			remote := dst.NewRemote()
+			_, err = source.Push(ctx, remote, "main", SyncOptions{})
+			requireOK(t, err)
+			_, err = db.Pull(ctx, remote, "main", SyncOptions{Mode: SyncPartial})
+			requireOK(t, err)
+			if db.current.Load().store.Flags&1 == 0 {
+				t.Fatal("missing partial boundary")
+			}
+			read := func(s Snapshot) error {
+				b, ok, err := s.Get([]byte("blob"))
+				if err != nil || !ok || !bytes.Equal(b, blobValue) {
+					t.Fatal("raw blob", ok, err)
+				}
+				table, err := s.Table(1)
+				if err != nil {
+					return err
+				}
+				row, ok, err := table.Get([]byte("k"))
+				if err != nil || !ok {
+					t.Fatal("typed row", ok, err)
+				}
+				getters(t, row)
+				return nil
+			}
+			requireOK(t, db.View("main", read))
+			requireOK(t, db.FlushCache(ctx))
+			_, err = db.Pull(ctx, remote, "main", SyncOptions{})
+			requireOK(t, err)
+			mustPut(t, db, "main", "key", []byte("local"))
+			mustPut(t, source, "main", "key", []byte("remote"))
+			_, err = source.Push(ctx, remote, "main", SyncOptions{})
+			requireOK(t, err)
+			_, err = db.Sync(ctx, remote, "main", SyncOptions{})
+			var conflict *MergeConflictError
+			if !errors.As(err, &conflict) {
+				t.Fatal(err)
+			}
+			cs, err := db.Conflicts("main")
+			requireOK(t, err)
+			if len(cs) != 1 {
+				t.Fatal(cs)
+			}
+			h, err := db.ResolveConflict(ctx, cs[0], WithResolver(ResolveOurs))
+			requireOK(t, err)
+			_, err = db.Sync(ctx, remote, "main", SyncOptions{})
+			requireOK(t, err)
+			requireOK(t, db.RebuildDerived(ctx, QueryTarget{Commit: h}, 1, "columnar", nil, nil))
+			entries, err := db.DerivedEntries()
+			requireOK(t, err)
+			if len(entries) != 1 {
+				t.Fatal(entries)
+			}
+			_, err = db.Compact(ctx, RetentionPolicy{KeepLastCommits: 1})
+			requireOK(t, err)
+			requireOK(t, db.Close())
+			r, err := OpenReadOnly(path)
+			requireOK(t, err)
+			defer r.Close()
+			requireOK(t, r.View("main", read))
+			got, err := r.Head("main")
+			if got != h || err != nil {
+				t.Fatal(got, err)
+			}
+		})
 	}
 }

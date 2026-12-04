@@ -278,6 +278,9 @@ func cached[T any](q *tableQuery, k viewID, decode func([]byte) (T, error), buil
 		}
 		a.mu.Lock()
 		if err == nil {
+			err = q.db.life.Err()
+		}
+		if err == nil {
 			if a.owner == q.s.g.owner {
 				a.views[k] = v
 			}

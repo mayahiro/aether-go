@@ -39,7 +39,7 @@ func TestReverseReaders(t *testing.T) {
 	if !bytes.Equal(got, []byte{2, 5, 1, 4, 0, 3}) {
 		t.Fatal(got)
 	}
-	db := openV2(t, dst.New(1), "db")
+	db := openNamed(t, dst.New(1), "db")
 	check := func(r Reader) {
 		t.Helper()
 		bounds := [][]byte{nil, {}, numberKey(0), numberKey(50), numberKey(1025), numberKey(3500), bytes.Repeat([]byte{255}, MaxKeyBytes)}

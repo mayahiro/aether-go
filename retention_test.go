@@ -27,7 +27,7 @@ func TestRetainedHistory(t *testing.T) {
 	} {
 		t.Run(fmt.Sprint(tc), func(t *testing.T) {
 			clock := &dst.Clock{}
-			db, err := Open("db", &Options{FormatVersion: 2, FS: dst.New(1), Clock: clock})
+			db, err := Open("db", &Options{FS: dst.New(1), Clock: clock})
 			requireOK(t, err)
 			defer db.Close()
 			var commits []Hash32
@@ -60,13 +60,13 @@ func TestRetainedHistory(t *testing.T) {
 
 func TestRetentionMissingParent(t *testing.T) {
 	r := dst.NewRemote()
-	src := openV2(t, dst.New(1), "source")
+	src := openNamed(t, dst.New(1), "source")
 	old := mustPut(t, src, "main", "old", nil)
 	head := mustPut(t, src, "main", "new", nil)
 	_, err := src.Push(t.Context(), r, "main", SyncOptions{})
 	requireOK(t, err)
 	for _, p := range []RetentionPolicy{{KeepLastCommits: 1}, {KeepLastCommits: 2}, {KeepDuration: 1}, {KeepLastCommits: 1, KeepDuration: 1}} {
-		db := openV2(t, dst.New(2), "target")
+		db := openNamed(t, dst.New(2), "target")
 		_, err := db.Pull(t.Context(), r, "main", SyncOptions{Mode: SyncPartial})
 		requireOK(t, err)
 		_, err = db.Compact(t.Context(), p)
@@ -80,35 +80,16 @@ func TestRetentionMissingParent(t *testing.T) {
 	}
 }
 
-func TestLimitedLegacyOpenAndCompactPreserveTail(t *testing.T) {
+func TestAutoRetentionUnsupportedFSDoesNotCreate(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "db")
-	db, err := Open(path, nil)
-	requireOK(t, err)
-	defer db.Close()
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0)
-	requireOK(t, err)
-	_, err = f.Write([]byte("uncommitted tail"))
-	requireOK(t, err)
-	requireOK(t, f.Close())
-	before, err := os.ReadFile(path)
-	requireOK(t, err)
-	policy := RetentionPolicy{KeepLastCommits: 1}
-	_, err = db.Compact(t.Context(), policy)
-	wantErr(t, err, ErrRetentionUnsupported)
-	requireOK(t, db.Close())
-	_, err = Open(path, &Options{FormatVersion: 2, AutoCompact: AutoCompactOptions{Enabled: true, Policy: policy}})
-	wantErr(t, err, ErrRetentionUnsupported)
-	_, err = Open(path, &Options{FS: basicFS{storage.OSFS{}}, AutoCompact: AutoCompactOptions{Enabled: true, Policy: policy}})
-	wantErr(t, err, ErrRetentionUnsupported)
-	after, err := os.ReadFile(path)
-	requireOK(t, err)
-	if !bytes.Equal(before, after) {
-		t.Fatal("legacy bytes changed")
-	}
+	_, err := Open(path, &Options{FS: basicFS{storage.OSFS{}}, AutoCompact: AutoCompactOptions{Enabled: true, Policy: RetentionPolicy{KeepLastCommits: 1}}})
+	wantErr(t, err, ErrCompactUnsupported)
+	_, err = os.Stat(path)
+	wantErr(t, err, os.ErrNotExist)
 }
 
 func TestRetentionPendingCandidate(t *testing.T) {
-	db := openV2(t, dst.New(1), "db")
+	db := openNamed(t, dst.New(1), "db")
 	r := dst.NewRemote()
 	mustPut(t, db, "main", "base", nil)
 	requireOK(t, db.Branch("work", "main"))
@@ -132,7 +113,7 @@ func TestRetentionPendingCandidate(t *testing.T) {
 
 func TestAutoRetention(t *testing.T) {
 	fs := dst.New(2)
-	db := openV2(t, fs, "db")
+	db := openNamed(t, fs, "db")
 	old := mustPut(t, db, "main", "small", nil)
 	requireOK(t, db.Close())
 	done := make(chan error, 1)
@@ -149,7 +130,7 @@ func TestAutoRetention(t *testing.T) {
 func TestRetentionCatchupKeepsCutoff(t *testing.T) {
 	fs := dst.New(1)
 	clock := &dst.Clock{Time: 89}
-	db, err := Open("db", &Options{FormatVersion: 2, FS: fs, Clock: clock})
+	db, err := Open("db", &Options{FS: fs, Clock: clock})
 	requireOK(t, err)
 	defer db.Close()
 	before := mustPut(t, db, "main", "before", nil)
@@ -181,7 +162,7 @@ func TestRetentionCatchupKeepsCutoff(t *testing.T) {
 }
 
 func TestRetentionAcrossMergeParents(t *testing.T) {
-	db := openV2(t, dst.New(1), "db")
+	db := openNamed(t, dst.New(1), "db")
 	old := mustPut(t, db, "main", "base", nil)
 	requireOK(t, db.Branch("side", "main"))
 	left := mustPut(t, db, "main", "left", nil)

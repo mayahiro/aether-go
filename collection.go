@@ -51,8 +51,6 @@ type RecordView = record.View
 type RecordBuilder = record.Builder
 
 var (
-	// ErrUpgradeRequired indicates that the operation requires file format two.
-	ErrUpgradeRequired = errors.New("aether: format upgrade required")
 	// ErrInvalidSchema indicates a malformed schema definition.
 	ErrInvalidSchema = record.ErrInvalidSchema
 	// ErrIncompatibleSchema indicates conflicting or unsupported schema evolution.
@@ -112,9 +110,6 @@ func (s *snapshot) Schema() (*Schema, error) {
 	if s.g == nil {
 		return nil, ErrClosed
 	}
-	if s.g.store.Format != 2 {
-		return nil, ErrUpgradeRequired
-	}
 	if s.schema == nil {
 		return nil, nil
 	}
@@ -122,25 +117,9 @@ func (s *snapshot) Schema() (*Schema, error) {
 	return &result, nil
 }
 
-func (t *transaction) initTables() error {
-	if t.base.Format != 2 || t.head == (Hash32{}) {
-		return nil
-	}
-	v, err := t.base.Borrow(t.head)
-	if err != nil {
-		return err
-	}
-	t.tableRoot, t.schemaHash = v.TableRoot(), v.SchemaHash()
-	t.schema, err = loadSchema(t.base, t.schemaHash)
-	t.baseSchema = t.schema
-	return err
-}
 func (t *transaction) SetSchema(s Schema) error {
 	if t.closed {
 		return ErrClosed
-	}
-	if t.base.Format != 2 {
-		return ErrUpgradeRequired
 	}
 	if t.scanning != 0 {
 		return ErrTxMutateDuringScan
@@ -208,9 +187,6 @@ func (s *snapshot) Table(id uint32) (Collection, error) {
 	if s.g == nil {
 		return Collection{}, ErrClosed
 	}
-	if s.g.store.Format != 2 {
-		return Collection{}, ErrUpgradeRequired
-	}
 	t := s.schema.Table(id)
 	if t == nil {
 		return Collection{}, ErrTableNotFound
@@ -220,9 +196,6 @@ func (s *snapshot) Table(id uint32) (Collection, error) {
 func (t *transaction) Table(id uint32) (WriteCollection, error) {
 	if t.closed {
 		return WriteCollection{}, ErrClosed
-	}
-	if t.base.Format != 2 {
-		return WriteCollection{}, ErrUpgradeRequired
 	}
 	schema := t.schema.Table(id)
 	if schema == nil {

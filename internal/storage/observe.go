@@ -37,7 +37,7 @@ func Observe(ctx context.Context, path string) (*Observation, error) {
 	if e != nil {
 		return nil, e
 	}
-	s, n, e := readGeneration(ctx, f, nil, 0, false, false)
+	s, n, e := readGeneration(ctx, f, nil, false, false)
 	if e != nil {
 		f.Close()
 		return nil, e

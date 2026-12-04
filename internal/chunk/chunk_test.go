@@ -5,6 +5,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"testing"
+
+	"github.com/mayahiro/aether-go/internal/record"
 )
 
 func TestLayoutsAndInvalidChunks(t *testing.T) {
@@ -13,7 +15,18 @@ func TestLayoutsAndInvalidChunks(t *testing.T) {
 	parents := []Hash32{{1}, {2}}
 	commit := EncodeCommit(Hash32{3}, -1, parents)
 	blob := EncodeBlob(make([]byte, 2049))
-	for _, p := range []View{leaf, internal, commit, blob} {
+	schema, err := EncodeSchema(record.Schema{Version: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []View{leaf, internal, commit, blob, schema} {
+		for _, version := range []byte{0, 2} {
+			bad := bytes.Clone(p)
+			bad[2] = version
+			if _, err := Decode(bad); !errors.Is(err, ErrCorrupt) {
+				t.Fatalf("kind %d version %d: %v", p.Kind(), version, err)
+			}
+		}
 		v, err := Decode(p)
 		if err != nil || !bytes.Equal(v, p) {
 			t.Fatal(err)
@@ -39,7 +52,7 @@ func TestLayoutsAndInvalidChunks(t *testing.T) {
 		offset int
 		value  byte
 	}{
-		{leaf, 16, 1}, {leaf, 18, 255}, {leaf, 20, 255}, {leaf, 30, 31}, {leaf, 31, 0x81}, {leaf, 4, 2}, {internal, 20, 1}, {internal, 24, 0}, {internal, 32, 0}, {internal, 4, 0}, {commit, 48, 1}, {commit, 88, 0}, {blob, 6, 1}, {blob, 4, 1},
+		{leaf, 16, 1}, {leaf, 18, 255}, {leaf, 20, 255}, {leaf, 30, 31}, {leaf, 31, 0x81}, {leaf, 4, 2}, {internal, 20, 1}, {internal, 24, 0}, {internal, 32, 0}, {internal, 4, 0}, {commit, 88, 1}, {commit, 120, 0}, {blob, 6, 1}, {blob, 4, 1},
 	} {
 		bad := bytes.Clone(tc.raw)
 		bad[tc.offset] = tc.value
@@ -50,6 +63,18 @@ func TestLayoutsAndInvalidChunks(t *testing.T) {
 	for _, p := range []View{EncodeTree(0, nil), EncodeTree(0, []Item{{Key: []byte("same")}, {Key: []byte("same")}}), EncodeBlob(make([]byte, 2048)), EncodeCommit(Hash32{}, 0, []Hash32{{1}, {2}, {3}})} {
 		if _, err := Decode(p); err == nil {
 			t.Fatal("accepted invalid kind", p.Kind())
+		}
+	}
+}
+
+func TestRejectShortLegacyCommits(t *testing.T) {
+	for n := 0; n <= 2; n++ {
+		v := header(Commit, 0, n, 88+32*n)
+		for i := range n {
+			v[88+32*i] = byte(i + 1)
+		}
+		if _, err := Decode(v); !errors.Is(err, ErrCorrupt) {
+			t.Fatalf("legacy %d bytes: %v", len(v), err)
 		}
 	}
 }

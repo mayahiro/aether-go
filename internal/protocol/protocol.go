@@ -107,7 +107,7 @@ func ValidateChunk(h Hash, p []byte) error {
 	if len(p) > 16+chunk.MaxBlobBytes || h == (Hash{}) || Hash(blake3.Sum256(p)) != h {
 		return ErrCorrupt
 	}
-	if _, err := chunk.DecodeFormat(p, 2); err != nil {
+	if _, err := chunk.Decode(p); err != nil {
 		return ErrCorrupt
 	}
 	return nil

@@ -167,8 +167,6 @@ type Options struct {
 	SearchDefinitions []SearchDefinition
 	// Models maps application model names to immutable offline embedders.
 	Models map[string]*StaticEmbedder
-	// FormatVersion selects the format for a new database. Zero creates format one.
-	FormatVersion uint32
 	// Remote supplies the fetch source when opening a partial database.
 	Remote Remote
 	// FS supplies the storage backend. Nil selects the OS filesystem.

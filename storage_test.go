@@ -3,8 +3,12 @@ package aether
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"math"
+	"os"
+	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/mayahiro/aether-go/internal/blake3"
@@ -58,8 +62,8 @@ func TestSuperblockSelectionAndPreservation(t *testing.T) {
 		name  string
 		alter func([]byte)
 	}{
-		{"checksum", func(b []byte) { b[72] ^= 255 }}, {"reserved", func(b []byte) { b[104] = 1 }},
-		{"flags", func(b []byte) { b[64] = 1 }}, {"reserved-word", func(b []byte) { b[12] = 1 }}, {"version", func(b []byte) { b[8] = 2 }}, {"magic", func(b []byte) { b[0] = 0 }},
+		{"checksum", func(b []byte) { b[104] ^= 255 }}, {"reserved", func(b []byte) { b[136] = 1 }},
+		{"flags", func(b []byte) { b[64] = 4 }}, {"reserved-word", func(b []byte) { b[12] = 1 }}, {"version", func(b []byte) { b[8] = 0 }}, {"magic", func(b []byte) { b[0] = 0 }},
 		{"parity", func(b []byte) { little.PutUint64(b[16:], 3) }}, {"overflow", func(b []byte) { little.PutUint64(b[56:], math.MaxUint64) }}, {"unaligned", func(b []byte) { little.PutUint64(b[56:], 8193) }}, {"short", func(b []byte) { little.PutUint64(b[56:], 4096) }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -67,8 +71,8 @@ func TestSuperblockSelectionAndPreservation(t *testing.T) {
 			b := refSuper(2, refs, tail)
 			tc.alter(b)
 			if tc.name != "checksum" {
-				sum := blake3.Sum256(b[:72])
-				copy(b[72:], sum[:])
+				sum := blake3.Sum256(b[:104])
+				copy(b[104:], sum[:])
 			}
 			image := append(refSuper(1, Hash32{}, 8192), b...)
 			image = append(image, log...)
@@ -210,5 +214,148 @@ func TestPrepublicationIOFailures(t *testing.T) {
 				t.Fatal(head, err)
 			}
 		})
+	}
+}
+
+type preflightFS struct {
+	storage.OSFS
+	fault        string
+	recoverCalls int
+}
+type preflightFile struct {
+	File
+	fault string
+}
+
+func (fs *preflightFS) OpenOwned(path string) (File, error) {
+	f, err := fs.OSFS.OpenOwned(path)
+	if err != nil {
+		return nil, err
+	}
+	return preflightFile{f, fs.fault}, nil
+}
+func (fs *preflightFS) RecoverCompact(f File) error {
+	fs.recoverCalls++
+	return fs.OSFS.RecoverCompact(f.(preflightFile).File)
+}
+func (f preflightFile) Size() (int64, error) {
+	if f.fault == "size" {
+		return 0, io.ErrClosedPipe
+	}
+	return f.File.Size()
+}
+func (f preflightFile) ReadAt(p []byte, off int64) (int, error) {
+	if f.fault == "read" {
+		return 0, io.ErrClosedPipe
+	}
+	return f.File.ReadAt(p, off)
+}
+
+func TestOpenPreflightPreservesWorkspace(t *testing.T) {
+	check := func(t *testing.T, data []byte, fault string, want error) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "db")
+		data = append(data, []byte("uncommitted tail")...)
+		requireOK(t, os.WriteFile(path, data, 0600))
+		fs := &preflightFS{fault: fault}
+		f, err := fs.OSFS.OpenOwned(path)
+		requireOK(t, err)
+		work, err := fs.BeginCompact(f)
+		requireOK(t, err)
+		requireOK(t, storage.WriteAt(work.Candidate(), []byte("candidate data"), 0))
+		requireOK(t, work.Candidate().Close())
+		requireOK(t, f.Close())
+		snapshot := func() map[string][]byte {
+			files := map[string][]byte{}
+			requireOK(t, filepath.Walk(dir, func(p string, info os.FileInfo, err error) error {
+				if err != nil {
+					return err
+				}
+				if info.IsDir() {
+					files[p] = nil
+					return nil
+				}
+				files[p], err = os.ReadFile(p)
+				return err
+			}))
+			return files
+		}
+		before := snapshot()
+		_, err = Open(path, &Options{FS: fs})
+		wantErr(t, err, want)
+		after := snapshot()
+		if len(before) != 5 || len(after) != len(before) || fs.recoverCalls != 0 {
+			t.Fatal("workspace or recovery", len(before), len(after), fs.recoverCalls)
+		}
+		for p, b := range before {
+			if a, ok := after[p]; !ok || !bytes.Equal(a, b) {
+				t.Fatal("changed", p)
+			}
+		}
+		f, err = fs.OSFS.OpenOwned(path)
+		requireOK(t, err)
+		requireOK(t, f.Close())
+	}
+	for _, version := range []byte{2, 3} {
+		for slot := range 2 {
+			for _, validChecksum := range []bool{false, true} {
+				t.Run(fmt.Sprintf("v%d/slot%d/checksum%t", version, slot, validChecksum), func(t *testing.T) {
+					image := append(refSuper(1, Hash32{}, 8192), refSuper(2, Hash32{}, 8192)...)
+					block := image[slot*4096:][:4096]
+					block[8] = version
+					if validChecksum {
+						sum := blake3.Sum256(block[:104])
+						copy(block[104:], sum[:])
+					}
+					check(t, image, "", ErrCorrupt)
+				})
+			}
+		}
+	}
+	t.Run("old-72-byte-header", func(t *testing.T) {
+		var image []byte
+		for _, n := range []uint64{1, 2} {
+			b := refSuper(n, Hash32{}, 8192)
+			clear(b[72:])
+			sum := blake3.Sum256(b[:72])
+			copy(b[72:], sum[:])
+			image = append(image, b...)
+		}
+		check(t, image, "", ErrCorrupt)
+	})
+	for _, fault := range []string{"size", "read"} {
+		t.Run(fault, func(t *testing.T) {
+			check(t, append(refSuper(1, Hash32{}, 8192), make([]byte, 4096)...), fault, io.ErrClosedPipe)
+		})
+	}
+}
+
+func TestInvalidTableRootRecovery(t *testing.T) {
+	v := chunk.EncodeCommitRoots(Hash32{}, Hash32{1}, Hash32{}, 0, nil)
+	log := refLog(v)
+	for _, mode := range []Durability{DurabilityFull, DurabilityNormal} {
+		for _, older := range []bool{false, true} {
+			before := refSuper(1, Hash32{}, 8192)
+			if !older {
+				clear(before)
+			}
+			data := append(before, refSuper(2, Hash32{}, uint64(8192+len(log)))...)
+			data = append(data, log...)
+			fs := dst.New(1)
+			fs.Restore("db", data)
+			db, err := Open("db", &Options{FS: fs, Durability: mode})
+			if mode == DurabilityNormal && older {
+				requireOK(t, err)
+				if db.current.Load().store.Generation != 1 || len(fs.Image("db")) != 8192 {
+					t.Fatal("fallback")
+				}
+				requireOK(t, db.Close())
+			} else {
+				wantErr(t, err, ErrCorrupt)
+				if !slices.Equal(data, fs.Image("db")) {
+					t.Fatal("changed corrupt file")
+				}
+			}
+		}
 	}
 }

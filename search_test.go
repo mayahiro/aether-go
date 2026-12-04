@@ -51,7 +51,7 @@ func insertRows(t testing.TB, db *DB, branch string, rows map[string]RecordBuild
 }
 func TestSearchCommitAndProjection(t *testing.T) {
 	fs := dst.New(9)
-	db := openV2(t, fs, "data")
+	db := openNamed(t, fs, "data")
 	seedTable(t, db)
 	_, e := db.Update("main", func(tx WriteTx) error {
 		c, e := tx.Table(1)
@@ -139,7 +139,7 @@ func TestSearchCommitAndProjection(t *testing.T) {
 	}
 }
 func TestAggregateExceptionalGroups(t *testing.T) {
-	db := openV2(t, dst.New(4), "db")
+	db := openNamed(t, dst.New(4), "db")
 	seedTable(t, db)
 	ctx := t.Context()
 	r := func(n float64, i int64) RecordBuilder {
@@ -186,7 +186,7 @@ func TestDefinitionsModelsAndValidation(t *testing.T) {
 	ctx := t.Context()
 	fs := dst.New(6)
 	path := "db"
-	db := openV2(t, fs, path)
+	db := openNamed(t, fs, path)
 	seedTable(t, db)
 	raw, e := os.ReadFile("internal/vector/testdata/tiny.aemb")
 	requireOK(t, e)
@@ -258,7 +258,7 @@ func TestDefinitionsModelsAndValidation(t *testing.T) {
 }
 func TestPartialSearchRetryAndOffline(t *testing.T) {
 	ctx := t.Context()
-	src := openV2(t, dst.New(1), "src")
+	src := openNamed(t, dst.New(1), "src")
 	seedTable(t, src)
 	long := strings.Repeat("a ", 65536)
 	key := strings.Repeat("x", MaxKeyBytes-5)
@@ -267,7 +267,7 @@ func TestPartialSearchRetryAndOffline(t *testing.T) {
 	_, e := src.Push(ctx, remote, "main", SyncOptions{})
 	requireOK(t, e)
 	fs := dst.New(3)
-	db := openV2(t, fs, "dst")
+	db := openNamed(t, fs, "dst")
 	_, e = db.Pull(ctx, remote, "main", SyncOptions{Mode: SyncPartial})
 	requireOK(t, e)
 	requireOK(t, db.Close())
@@ -303,7 +303,7 @@ func TestSearchLifecycle(t *testing.T) {
 	ctx := t.Context()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "data")
-	db, e := Open(path, &Options{FormatVersion: 2})
+	db, e := Open(path, nil)
 	requireOK(t, e)
 	seedTable(t, db)
 	d := directDefinition()
@@ -337,7 +337,7 @@ func TestSearchLifecycle(t *testing.T) {
 	}
 }
 func TestRRFTopOutsideFirstAndLinear(t *testing.T) {
-	db := openV2(t, dst.New(3), "db")
+	db := openNamed(t, dst.New(3), "db")
 	seedTable(t, db)
 	d := directDefinition()
 	requireOK(t, db.RegisterSearchDefinition(d))

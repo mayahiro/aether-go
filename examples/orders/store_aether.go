@@ -10,13 +10,13 @@ import (
 const AetherDSLVersion = 1
 
 // SchemaHash identifies the latest schema chunk.
-const SchemaHash = "87fecf8a339d15afb770553129cfed6fa6bdb3c02f03e570368a14ec73f94661"
+const SchemaHash = "68321876a73a1f3ca63c71207092c08ea008b836bbea5a8591053c4ce5244e93"
 
 var schemaHistory = []aether.Schema{
 	{Version: 1, Tables: []aether.TableSchema{{TableID: 1, Name: "Order", Fields: []aether.FieldSchema{{FieldID: 0, Name: "id", Type: 7, Nullable: false, Deprecated: false}, {FieldID: 1, Name: "amount", Type: 2, Nullable: false, Deprecated: false}, {FieldID: 2, Name: "note", Type: 7, Nullable: true, Deprecated: false}, {FieldID: 3, Name: "embedding", Type: 6, Nullable: true, Deprecated: false}}}}},
 }
 var latest = &schemaHistory[len(schemaHistory)-1]
-var digest = aether.Hash32{0x87, 0xfe, 0xcf, 0x8a, 0x33, 0x9d, 0x15, 0xaf, 0xb7, 0x70, 0x55, 0x31, 0x29, 0xcf, 0xed, 0x6f, 0xa6, 0xbd, 0xb3, 0xc0, 0x2f, 0x03, 0xe5, 0x70, 0x36, 0x8a, 0x14, 0xec, 0x73, 0xf9, 0x46, 0x61}
+var digest = aether.Hash32{0x68, 0x32, 0x18, 0x76, 0xa7, 0x3a, 0x1f, 0x3c, 0xa6, 0x3c, 0x71, 0x20, 0x70, 0x92, 0xc0, 0x8e, 0xa0, 0x08, 0xb8, 0x36, 0xbb, 0xea, 0x5a, 0x85, 0x91, 0x05, 0x3c, 0x4c, 0xe5, 0x24, 0x4e, 0x93}
 
 // RegisterSchema stages the generated version in one transaction.
 func RegisterSchema(tx aether.WriteTx) error { return tx.SetSchema(*latest) }

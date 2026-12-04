@@ -17,7 +17,7 @@ import (
 
 func TestMergedSearchRowsAndSchemaOnly(t *testing.T) {
 	ctx := t.Context()
-	db := openV2(t, dst.New(42), "db")
+	db := openNamed(t, dst.New(42), "db")
 	seedTable(t, db)
 	requireOK(t, db.Branch("other", "main"))
 	def := directDefinition()
@@ -73,7 +73,7 @@ func TestMergedSearchRowsAndSchemaOnly(t *testing.T) {
 	wantErr(t, e, ErrInvalidSearchDefinition)
 }
 func TestTableDiffBlobAndLastTable(t *testing.T) {
-	db := openV2(t, dst.New(1), "db")
+	db := openNamed(t, dst.New(1), "db")
 	seedTable(t, db)
 	ctx := t.Context()
 	long := strings.Repeat("京都 ", 1500)
@@ -103,7 +103,7 @@ func TestTableDiffBlobAndLastTable(t *testing.T) {
 }
 func TestSearchCloseCancelsAndWaits(t *testing.T) {
 	fs := dst.New(5)
-	db := openV2(t, fs, "db")
+	db := openNamed(t, fs, "db")
 	seedTable(t, db)
 	entered, release := make(chan struct{}), make(chan struct{})
 	fs.Hook = func(p string) error {
@@ -133,12 +133,12 @@ func TestSearchCloseCancelsAndWaits(t *testing.T) {
 func TestQueriesWithDeferredIntermediateSchema(t *testing.T) {
 	fs := dst.New(2)
 	remote := dst.NewRemote()
-	src := openV2(t, dst.New(1), "src")
+	src := openNamed(t, dst.New(1), "src")
 	seedTable(t, src)
 	ctx := t.Context()
 	_, e := src.Push(ctx, remote, "main", SyncOptions{})
 	requireOK(t, e)
-	db := openV2(t, fs, "db")
+	db := openNamed(t, fs, "db")
 	_, e = db.Pull(ctx, remote, "main", SyncOptions{})
 	requireOK(t, e)
 	schema := typedSchema()
@@ -184,7 +184,7 @@ type mainOnly struct{ FS }
 func TestFallbackAndOriginalBytes(t *testing.T) {
 	ctx := t.Context()
 	fs := dst.New(4)
-	src := openV2(t, fs, "data")
+	src := openNamed(t, fs, "data")
 	h := seedTable(t, src)
 	requireOK(t, src.Close())
 	before := fs.Image("data")
@@ -204,9 +204,6 @@ func TestFallbackAndOriginalBytes(t *testing.T) {
 	db, e := Open(path, nil)
 	requireOK(t, e)
 	defer db.Close()
-	_, e = db.ProjectColumnar(ctx, QueryTarget{Branch: "main"}, 1)
-	wantErr(t, e, ErrUpgradeRequired)
-	requireOK(t, db.UpgradeFormat(ctx))
 	_, e = db.ProjectColumnar(ctx, QueryTarget{Branch: "main"}, 1)
 	wantErr(t, e, ErrTableNotFound)
 }
@@ -230,10 +227,11 @@ func TestOnlineReplacementRebindsExistingSidecar(t *testing.T) {
 		return id.File.Number
 	}
 	old := check()
-	requireOK(t, db.UpgradeFormat(t.Context()))
+	_, e = db.Compact(t.Context(), RetentionPolicy{})
+	requireOK(t, e)
 	next := check()
 	if next == old {
-		t.Fatal("upgrade did not replace main")
+		t.Fatal("compact did not replace main")
 	}
 	requireOK(t, db.Close())
 	db, e = Open("db", &Options{FS: fs})
