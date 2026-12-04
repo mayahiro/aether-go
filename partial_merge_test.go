@@ -209,6 +209,18 @@ func TestInheritDeferredSubtree(t *testing.T) {
 			wantErr(t, s.FinalizeMetadata(), ErrMissingLocalChunks)
 		})
 	}
+	t.Run("undeclared target", func(t *testing.T) {
+		s := &storage.Stage{Base: g.store}
+		unknown := Hash32{99}
+		h, err := s.Put(chunk.EncodeCommit(unknown, 3, []Hash32{tip}))
+		requireOK(t, err)
+		before := fs.Image("db")
+		err = db.publish(g, s, "main", h)
+		wantErr(t, err, ErrCorrupt)
+		if errors.Is(err, ErrMissingLocalChunks) || db.current.Load() != g || !bytes.Equal(before, fs.Image("db")) {
+			t.Fatal("undeclared target", err)
+		}
+	})
 	stage = &storage.Stage{Base: g.store}
 	newTree, err := stage.Put(chunk.EncodeTree(1, []chunk.Item{child}))
 	requireOK(t, err)
@@ -223,6 +235,74 @@ func TestInheritDeferredSubtree(t *testing.T) {
 	if !m.Missing(chunk.Edge{Owner: newTree, Role: chunk.ChildRole}, deferred) ||
 		!m.Missing(chunk.Edge{Owner: tree, Role: chunk.ChildRole, Slot: 1}, deferred) || m.Remote != id {
 		t.Fatal("inherited subtree or source missing")
+	}
+}
+
+func TestPartialUpdateReportsDeferredLeaf(t *testing.T) {
+	const oldBoundary, newBoundary, deferredKey, lastKey = "b392", "a2", "c0", "d6"
+	ctx := t.Context()
+	value := bytes.Repeat([]byte("v"), 1024)
+	remote := dst.NewRemote()
+	source := openNamed(t, dst.New(1), "src")
+	head, err := source.Update("main", func(tx WriteTx) error {
+		for _, key := range []string{oldBoundary, deferredKey, lastKey} {
+			if err := tx.Put([]byte(key), value); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	requireOK(t, err)
+	_, err = source.Push(ctx, remote, "main", SyncOptions{})
+	requireOK(t, err)
+	fs := dst.New(2)
+	db := openNamed(t, fs, "db")
+	_, err = db.Pull(ctx, remote, "main", SyncOptions{Mode: SyncPartial})
+	requireOK(t, err)
+	readAndFlush := func(keys ...string) {
+		t.Helper()
+		s, err := db.SnapshotAtContext(ctx, head)
+		requireOK(t, err)
+		defer s.Close()
+		for _, key := range keys {
+			got, ok, err := s.Get([]byte(key))
+			if err != nil || !ok || !bytes.Equal(got, value) {
+				t.Fatalf("read %q: found %v, err %v", key, ok, err)
+			}
+		}
+		requireOK(t, db.FlushCache(ctx))
+	}
+	readAndFlush(oldBoundary, lastKey)
+	moveBoundary := func(tx WriteTx) error {
+		if err := tx.Delete([]byte(oldBoundary)); err != nil {
+			return err
+		}
+		return tx.Put([]byte(newBoundary), value)
+	}
+	before := fs.Image("db")
+	_, err = db.Update("main", moveBoundary)
+	wantErr(t, err, ErrMissingLocalChunks)
+	var missing *MissingChunksError
+	want := Hash32(blake3.Sum256(chunk.EncodeTree(0, []chunk.Item{{Key: []byte(deferredKey), Val: value}})))
+	if errors.Is(err, ErrCorrupt) || !errors.As(err, &missing) || len(missing.Hashes) != 1 || missing.Hashes[0] != want {
+		t.Fatalf("missing leaf %x: got %#v", want, err)
+	}
+	current, err := db.Head("main")
+	requireOK(t, err)
+	if current != head || !bytes.Equal(before, fs.Image("db")) {
+		t.Fatal("partial update published a change")
+	}
+	readAndFlush(deferredKey)
+	next, err := db.Update("main", moveBoundary)
+	requireOK(t, err)
+	s, err := db.SnapshotAt(next)
+	requireOK(t, err)
+	defer s.Close()
+	if _, ok, err := s.Get([]byte(oldBoundary)); err != nil || ok {
+		t.Fatal("old boundary after retry", ok, err)
+	}
+	if got, ok, err := s.Get([]byte(newBoundary)); err != nil || !ok || !bytes.Equal(got, value) {
+		t.Fatal("new boundary after retry", ok, err)
 	}
 }
 

@@ -373,6 +373,8 @@ func (db *DB) ViewContext(ctx context.Context, branch string, fn func(Snapshot) 
 }
 
 // Update runs fn under the file's writer lock. An error or panic in fn discards its writes.
+// If a partial database needs more chunks to complete the update, a *MissingChunksError
+// lists the required addresses and the transaction is discarded.
 // Do not reenter a writer or Close from fn. ErrCommitUnknown returns the candidate commit.
 func (db *DB) Update(branch string, fn func(WriteTx) error) (Hash32, error) {
 	db.writer.Lock()
@@ -521,7 +523,7 @@ func (db *DB) persistMode(g *generation, stage *storage.Stage, refs Hash32, name
 		return ErrGenerationOverflow
 	}
 	if err := stage.FinalizeMetadata(); err != nil {
-		return publicationError(err)
+		return err
 	}
 	if stage.ResolvedMissing() || checkHead != (Hash32{}) {
 		meta := g.store.Meta
@@ -530,10 +532,10 @@ func (db *DB) persistMode(g *generation, stage *storage.Stage, refs Hash32, name
 		}
 		if stage.ResolvedMissing() {
 			if err := meta.VerifyHeads(stage, names); err != nil {
-				return publicationError(err)
+				return publicationGraphError(err)
 			}
 		} else if err := graph.NewCache().Verify(stage, checkHead, meta.Skip); err != nil {
-			return publicationError(err)
+			return publicationGraphError(err)
 		}
 	}
 	nextGen := g.store.Generation + 1
@@ -566,7 +568,7 @@ func (db *DB) persistMode(g *generation, stage *storage.Stage, refs Hash32, name
 	return nil
 }
 
-func publicationError(err error) error {
+func publicationGraphError(err error) error {
 	if errors.Is(err, storage.ErrMissingLocalChunks) {
 		return ErrCorrupt
 	}

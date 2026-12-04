@@ -96,7 +96,8 @@ func (db *DB) RebuildDerived(ctx context.Context, target QueryTarget, table uint
 	return nil
 }
 
-// DerivedEntries returns the persisted index keys and their commit addresses in the owned sidecar.
+// DerivedEntries returns a copy of the owned sidecar's persisted index keys
+// mapped to their commit addresses. It returns an error if the sidecar is unavailable.
 func (db *DB) DerivedEntries() (map[Hash32]Hash32, error) {
 	a := &db.analytics
 	a.mu.Lock()

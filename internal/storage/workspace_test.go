@@ -143,11 +143,26 @@ func TestRecoverAfterWorkspaceDirectoryRemoval(t *testing.T) {
 }
 
 func TestWorkspaceIgnoresNonregularOwner(t *testing.T) {
-	parent := t.TempDir()
-	target := filepath.Join(parent, "db")
-	dir := filepath.Join(parent, workPrefix(target)+"work")
+	target := filepath.Join(t.TempDir(), "db")
+	fs := OSFS{}
+	main, err := fs.OpenOwned(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer main.Close()
+	work, err := fs.BeginCompact(main)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := work.(*workspace)
+	defer w.next.Close()
+	dir := w.dir
 	owner := dir + ".owner"
-	if err := os.Symlink(target, owner); err != nil {
+	saved := owner + ".saved"
+	if err := os.Rename(owner, saved); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(saved, owner); err != nil {
 		t.Fatal(err)
 	}
 	if w, err := loadWorkspace(dir, target); w != nil || err != nil {
@@ -161,5 +176,8 @@ func TestWorkspaceIgnoresNonregularOwner(t *testing.T) {
 	}
 	if w, err := loadWorkspace(dir, target); w != nil || err != nil {
 		t.Fatal(w, err)
+	}
+	if w, err := loadWorkspace(filepath.Join(target, "work"), target); w != nil || !errors.Is(err, syscall.ENOTDIR) {
+		t.Fatal("owner open error", w, err)
 	}
 }

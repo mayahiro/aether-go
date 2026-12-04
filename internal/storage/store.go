@@ -157,6 +157,9 @@ func (s *Stage) inheritEdge(sources *Metadata, raw chunk.View, edge chunk.Edge, 
 		return err
 	}
 	if !matched {
+		if !sources.Target(h) {
+			return chunk.ErrCorrupt
+		}
 		return &MissingChunksError{[]Hash{h}}
 	}
 	s.Meta.Set(EdgeKey(edge), string(h[:]))

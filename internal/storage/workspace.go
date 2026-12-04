@@ -51,10 +51,10 @@ func loadWorkspace(dir, target string) (*workspace, error) {
 	w := &workspace{dir: dir, target: target}
 	record := dir + ".owner"
 	f, err := os.OpenFile(record, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
-	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ELOOP) {
-		return nil, nil
-	}
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, noFollowErrno) || errors.Is(err, syscall.ELOOP) {
+			return nil, nil
+		}
 		return nil, err
 	}
 	defer f.Close()

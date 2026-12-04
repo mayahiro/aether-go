@@ -299,6 +299,39 @@ func TestPartialSearchRetryAndOffline(t *testing.T) {
 	_, e = db.SearchFTS(ctx, target, 1, arg)
 	wantErr(t, e, ErrRemoteUnavailable)
 }
+func TestDerivedEntries(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "db")
+	db, err := Open(path, nil)
+	requireOK(t, err)
+	t.Cleanup(func() { requireOK(t, db.Close()) })
+	if entries, err := db.DerivedEntries(); err == nil || entries != nil {
+		t.Fatal("absent sidecar", entries, err)
+	}
+	if _, err := os.Stat(path + ".derived"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("sidecar created by inspection", err)
+	}
+
+	head := seedTable(t, db)
+	_, err = db.ProjectColumnar(t.Context(), QueryTarget{Commit: head}, 1)
+	requireOK(t, err)
+	schema, err := SchemaDigest(typedSchema())
+	requireOK(t, err)
+	keys, err := DerivedIndexKeys(head, schema, 1, nil)
+	requireOK(t, err)
+	key := keys["columnar"]
+	entries, err := db.DerivedEntries()
+	requireOK(t, err)
+	if len(entries) != 1 || entries[key] != head {
+		t.Fatalf("index %x at commit %x: got %v", key, head, entries)
+	}
+	delete(entries, key)
+	again, err := db.DerivedEntries()
+	requireOK(t, err)
+	if again[key] != head {
+		t.Fatal("editing the returned map changed the index listing")
+	}
+}
+
 func TestSearchLifecycle(t *testing.T) {
 	ctx := t.Context()
 	dir := t.TempDir()
