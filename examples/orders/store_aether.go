@@ -2,8 +2,11 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	aether "github.com/mayahiro/aether-go"
+	"iter"
+	"strings"
 )
 
 // AetherDSLVersion identifies the generated query metadata format.
@@ -49,6 +52,25 @@ type OrderView struct {
 
 // Key returns the borrowed physical key.
 func (v OrderView) Key() OrderKey { return v.key }
+
+// Copy returns an independently owned key and row.
+func (v OrderView) Copy() Order {
+	out := Order{Key: OrderKey(strings.Clone(string(v.key)))}
+	out.ID = strings.Clone(v.ID())
+	out.Amount = v.Amount()
+	if x, ok := v.Note(); ok {
+		x = strings.Clone(x)
+		out.Note = &x
+	}
+	if x, ok := v.Embedding(); ok {
+		x = bytes.Clone(x)
+		out.Embedding = &x
+	}
+	return out
+}
+
+// OrderQueryName names the generated snapshot query.
+const OrderQueryName = "Orders"
 
 // OrderPrimaryKey selects a physical point or range.
 const OrderPrimaryKey aether.PrimaryKey[OrderView, OrderKey] = 0
@@ -120,14 +142,14 @@ func PutOrder(tx aether.WriteTx, v Order) error {
 	if e != nil {
 		return e
 	}
-	vals := []any{v.ID, v.Amount, nil, nil}
+	vals := [4]any{v.ID, v.Amount, nil, nil}
 	if v.Note != nil {
 		vals[2] = *v.Note
 	}
 	if v.Embedding != nil {
 		vals[3] = *v.Embedding
 	}
-	return c.Put([]byte(v.Key), aether.RecordBuilder{Values: vals})
+	return c.Put([]byte(v.Key), aether.RecordBuilder{Values: vals[:]})
 }
 
 // GetOrder reads a single key from the supplied snapshot.
@@ -140,7 +162,20 @@ func GetOrder(s aether.Snapshot, k OrderKey) (OrderView, bool, error) {
 	if !ok || e != nil {
 		return OrderView{}, false, e
 	}
-	return viewOrder(string(k), r), true, nil
+	return viewOrder(strings.Clone(string(k)), r), true, nil
+}
+
+// GetOrderTx reads a staged row until the next mutation or callback return.
+func GetOrderTx(tx aether.WriteTx, k OrderKey) (OrderView, bool, error) {
+	c, e := aether.BindTxTable(tx, tableOrder)
+	if e != nil {
+		return OrderView{}, false, e
+	}
+	r, ok, e := c.Get([]byte(k))
+	if !ok || e != nil {
+		return OrderView{}, false, e
+	}
+	return viewOrder(strings.Clone(string(k)), r), true, nil
 }
 
 // DeleteOrder deletes a physical key in the supplied transaction.
@@ -160,4 +195,14 @@ func Orders(s aether.Snapshot, opts ...aether.QueryOption) aether.TypedQuery[Ord
 // OrdersTx reads staged rows in the caller's transaction.
 func OrdersTx(tx aether.WriteTx) aether.TypedQuery[OrderView] {
 	return aether.TypedTxRows(tx, tableOrder, viewOrder)
+}
+
+// DiffOrders compares committed rows, borrowing values during each yield.
+func DiffOrders(ctx context.Context, src aether.DiffSource, from, to aether.Hash32) iter.Seq2[aether.TypedDiffEntry[OrderKey, OrderView], error] {
+	return aether.TypedDiffCommits[OrderKey](ctx, src, tableOrder, viewOrder, from, to)
+}
+
+// DiffOrdersBranches compares both branch heads from one generation per iteration.
+func DiffOrdersBranches(ctx context.Context, src aether.DiffSource, from, to string) iter.Seq2[aether.TypedDiffEntry[OrderKey, OrderView], error] {
+	return aether.TypedDiffBranches[OrderKey](ctx, src, tableOrder, viewOrder, from, to)
 }

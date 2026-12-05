@@ -6,6 +6,9 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"runtime"
+	"sync"
+	"sync/atomic"
 
 	"github.com/mayahiro/aether-go/internal/blake3"
 	"github.com/mayahiro/aether-go/internal/chunk"
@@ -175,38 +178,141 @@ func (s *Store) recoverIndex(ctx context.Context) (map[string]Hash, error) {
 	if uint64(len(data)) < s.Tail {
 		return nil, chunk.ErrCorrupt
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	var index table
-	for pos := uint64(DataStart); pos < s.Tail; {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		if s.Tail-pos < 16 {
-			return nil, chunk.ErrCorrupt
-		}
-		size := 16 + uint64(binary.LittleEndian.Uint32(data[pos+8:]))
-		end := pos + size
-		next := (end + 7) &^ 7
-		if next > s.Tail {
-			return nil, chunk.ErrCorrupt
-		}
-		raw := data[pos:end]
-		if _, err := chunk.Decode(raw); err != nil {
-			return nil, err
-		}
-		for _, b := range data[end:next] {
-			if b != 0 {
-				return nil, chunk.ErrCorrupt
+	workers := min(runtime.GOMAXPROCS(0), 64)
+	if s.Tail <= DataStart || s.Tail-DataStart < 256<<10 || workers == 1 {
+		for pos := uint64(DataStart); pos < s.Tail; {
+			if err := ctx.Err(); err != nil {
+				return nil, err
 			}
+			frame, next, err := readFrame(data, pos, s.Tail)
+			if err != nil {
+				return nil, err
+			}
+			h, err := frame.hash(data)
+			if err != nil {
+				return nil, err
+			}
+			frame.insert(&index, h)
+			pos = next
 		}
-		h := Hash(blake3.Sum256(raw))
-		if h == (Hash{}) {
-			return nil, chunk.ErrCorrupt
-		}
-		if _, present := index.get(h); !present {
-			index.insert(slot{hash: h, offset: pos, length: uint32(size)})
-		}
-		pos = next
+	} else if err := recoverBatches(ctx, data, s.Tail, workers, &index); err != nil {
+		return nil, err
 	}
 	s.index = publishTable(nil, index)
 	return verify(s)
+}
+
+type logFrame struct {
+	offset uint64
+	length uint32
+}
+
+func readFrame(data []byte, pos, tail uint64) (logFrame, uint64, error) {
+	if tail-pos < 16 {
+		return logFrame{}, 0, chunk.ErrCorrupt
+	}
+	body := uint64(binary.LittleEndian.Uint32(data[pos+8:]))
+	if body > chunk.MaxBlobBytes || body > tail-pos-16 {
+		return logFrame{}, 0, chunk.ErrCorrupt
+	}
+	end := pos + 16 + body
+	next := (end + 7) &^ 7
+	if next < end || next > tail {
+		return logFrame{}, 0, chunk.ErrCorrupt
+	}
+	return logFrame{pos, uint32(16 + body)}, next, nil
+}
+func (f logFrame) hash(data []byte) (Hash, error) {
+	end := f.offset + uint64(f.length)
+	raw := data[f.offset:end:end]
+	if _, err := chunk.Decode(raw); err != nil {
+		return Hash{}, chunk.ErrCorrupt
+	}
+	for _, b := range data[end : (end+7)&^7] {
+		if b != 0 {
+			return Hash{}, chunk.ErrCorrupt
+		}
+	}
+	h := Hash(blake3.Sum256(raw))
+	if h == (Hash{}) {
+		return h, chunk.ErrCorrupt
+	}
+	return h, nil
+}
+func (f logFrame) insert(idx *table, h Hash) {
+	if _, ok := idx.get(h); !ok {
+		idx.insert(slot{hash: h, offset: f.offset, length: f.length})
+	}
+}
+func recoverBatches(ctx context.Context, data []byte, tail uint64, workers int, index *table) error {
+	const maxFrames = 4096
+	frames := make([]logFrame, 0, maxFrames)
+	hashes := make([]Hash, maxFrames)
+	for pos := uint64(DataStart); pos < tail; {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		start := pos
+		stride := 16
+		frames = frames[:0]
+		for pos < tail && len(frames) < maxFrames {
+			frame, next, err := readFrame(data, pos, tail)
+			if err != nil {
+				return err
+			}
+			if len(frames) > 0 && next-start > 32<<20 {
+				break
+			}
+			if frame.length > chunk.MaxChunkBytes {
+				stride = 1
+			}
+			frames = append(frames, frame)
+			pos = next
+		}
+		if len(frames) < workers*stride {
+			stride = 1
+		}
+		if err := hashFrames(ctx, data, frames, hashes, workers, stride); err != nil {
+			return err
+		}
+		for i, frame := range frames {
+			frame.insert(index, hashes[i])
+		}
+	}
+	return nil
+}
+func hashFrames(ctx context.Context, data []byte, frames []logFrame, hashes []Hash, workers, stride int) error {
+	var cursor atomic.Int64
+	var corrupt atomic.Bool
+	var wg sync.WaitGroup
+	for range min(workers, len(frames)) {
+		wg.Go(func() {
+			for {
+				first := int(cursor.Add(int64(stride))) - stride
+				if first >= len(frames) {
+					return
+				}
+				for i := first; i < min(first+stride, len(frames)); i++ {
+					if corrupt.Load() || ctx.Err() != nil {
+						return
+					}
+					h, err := frames[i].hash(data)
+					if err != nil {
+						corrupt.Store(true)
+						return
+					}
+					hashes[i] = h
+				}
+			}
+		})
+	}
+	wg.Wait()
+	if corrupt.Load() {
+		return chunk.ErrCorrupt
+	}
+	return ctx.Err()
 }

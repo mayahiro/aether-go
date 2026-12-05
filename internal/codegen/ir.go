@@ -51,6 +51,7 @@ type Lock struct {
 type Names struct {
 	TableID uint32   `json:"table_id"`
 	Table   string   `json:"table"`
+	Plural  string   `json:"plural"`
 	Fields  []string `json:"fields"`
 }
 type IR struct {
@@ -68,6 +69,7 @@ type inputTable struct {
 	ID         uint32       `json:"id"`
 	Name       string       `json:"name"`
 	GoName     string       `json:"go_name,omitempty"`
+	GoPlural   string       `json:"go_plural,omitempty"`
 	PrimaryKey Key          `json:"primary_key"`
 	Fields     []inputField `json:"fields"`
 }
@@ -147,14 +149,61 @@ func (v Version) schema() (a.Schema, error) {
 	}
 	return s, e
 }
+
+var initialisms = map[string]string{
+	"id": "ID", "ids": "IDs", "url": "URL", "urls": "URLs", "uri": "URI", "uris": "URIs",
+	"http": "HTTP", "https": "HTTPS", "json": "JSON", "uuid": "UUID", "uuids": "UUIDs",
+	"sql": "SQL", "api": "API", "apis": "APIs", "fts": "FTS", "ip": "IP", "ips": "IPs",
+	"utf8": "UTF8", "html": "HTML", "xml": "XML", "css": "CSS", "ttl": "TTL", "eof": "EOF", "uid": "UID", "gid": "GID",
+}
+
+func pluralName(name, override string) (string, error) {
+	if override != "" {
+		return exported("", override)
+	}
+	lower := strings.ToLower(name)
+	for _, suffix := range []string{"s", "x", "z", "ch", "sh"} {
+		if strings.HasSuffix(lower, suffix) {
+			return name + "es", nil
+		}
+	}
+	if n := len(lower); n > 1 && lower[n-1] == 'y' {
+		c := lower[n-2]
+		if c >= 'a' && c <= 'z' && !strings.ContainsRune("aeiou", rune(c)) {
+			return name[:len(name)-1] + "ies", nil
+		}
+	}
+	return name + "s", nil
+}
+
+func checkNames(t Names, seen map[string]bool) error {
+	n, p := t.Table, t.Plural
+	ids := []string{n, n + "TableID", n + "Key", n + "View", n + "PrimaryKey", n + "QueryName", "Put" + n, "Get" + n, "Get" + n + "Tx", "Delete" + n, p, p + "Tx", "Diff" + p, "Diff" + p + "Branches"}
+	for _, f := range t.Fields {
+		if f == "Key" || f == "Copy" {
+			return fmt.Errorf("reserved field %s.%s", n, f)
+		}
+		for _, suffix := range []string{"", "ID", "Type", "FTS", "Vector", "Dimension", "Metric"} {
+			ids = append(ids, n+"Field"+f+suffix)
+		}
+	}
+	for _, id := range ids {
+		if seen[id] {
+			return fmt.Errorf("duplicate generated name %s", id)
+		}
+		seen[id] = true
+	}
+	return nil
+}
+
 func exported(name, override string) (string, error) {
 	if override != "" {
 		name = override
 	} else {
 		parts := strings.FieldsFunc(name, func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) })
 		for i, s := range parts {
-			if strings.EqualFold(s, "id") {
-				parts[i] = "ID"
+			if abbreviation, ok := initialisms[strings.ToLower(s)]; ok {
+				parts[i] = abbreviation
 			} else {
 				r := []rune(s)
 				r[0] = unicode.ToUpper(r[0])
@@ -197,12 +246,17 @@ func Parse(data []byte) (IR, error) {
 	}
 	ir = IR{Physical: Version{Version: src.SchemaVersion, Tables: []Table{}}, GoPackage: src.Package, GoNames: []Names{}, PrimaryKeys: []Primary{}, Search: append([]a.SearchDefinition{}, src.Search...)}
 	slices.SortFunc(src.Tables, func(x, y inputTable) int { return cmpID(x.ID, y.ID) })
+	seen := map[string]bool{"AetherDSLVersion": true, "SchemaHash": true, "RegisterSchema": true, "MigrateSchema": true}
 	for _, t := range src.Tables {
 		n, e := exported(t.Name, t.GoName)
 		if e != nil {
 			return ir, e
 		}
-		names := Names{TableID: t.ID, Table: n}
+		p, e := pluralName(n, t.GoPlural)
+		if e != nil {
+			return ir, e
+		}
+		names := Names{TableID: t.ID, Table: n, Plural: p}
 		tab := Table{ID: t.ID, Name: t.Name}
 		slices.SortFunc(t.Fields, func(x, y inputField) int { return int(x.ID) - int(y.ID) })
 		for _, f := range t.Fields {
@@ -212,6 +266,9 @@ func Parse(data []byte) (IR, error) {
 			}
 			names.Fields = append(names.Fields, n)
 			tab.Fields = append(tab.Fields, f.Field)
+		}
+		if err := checkNames(names, seen); err != nil {
+			return ir, err
 		}
 		ir.Physical.Tables = append(ir.Physical.Tables, tab)
 		ir.GoNames = append(ir.GoNames, names)

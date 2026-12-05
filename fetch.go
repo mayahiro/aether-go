@@ -3,9 +3,7 @@ package aether
 import (
 	"bytes"
 	"context"
-	"errors"
-	"maps"
-	"slices"
+
 	"sync"
 
 	"github.com/mayahiro/aether-go/internal/chunk"
@@ -15,56 +13,82 @@ import (
 )
 
 type received struct {
-	base   *storage.Store
+	base    *storage.Store
+	overlay interface {
+		Lookup(Hash32) (chunk.View, error)
+	}
 	chunks map[Hash32]chunk.View
 	meta   *storage.MetaEdit
 }
 
 func newReceived(s *storage.Store) *received {
-	return &received{s, make(map[Hash32]chunk.View), storage.EditMeta(s.Meta)}
+	return &received{base: s, chunks: make(map[Hash32]chunk.View), meta: storage.EditMeta(s.Meta)}
+}
+func (b *received) lookupLocal(ctx context.Context, h Hash32) (chunk.View, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	if p := b.chunks[h]; p != nil {
+		return p, true, nil
+	}
+	var v chunk.View
+	var err error
+	if b.overlay != nil {
+		v, err = b.overlay.Lookup(h)
+	} else {
+		v, err = b.base.Lookup(h)
+	}
+	if err == ErrChunkNotFound {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, &storage.BaseError{Err: err}
+	}
+	return v, true, nil
 }
 func (b *received) Borrow(h Hash32) (chunk.View, error) {
-	if p := b.chunks[h]; p != nil {
-		return p, nil
+	v, ok, err := b.lookupLocal(context.Background(), h)
+	if ok || err != nil {
+		return v, err
 	}
-	v, err := b.base.Lookup(h)
-	if err == ErrChunkNotFound {
-		if b.meta.Target(h) {
-			return nil, &MissingChunksError{Hashes: []Hash32{h}}
-		}
-		return nil, ErrCorrupt
+	if b.meta.Target(h) {
+		return nil, &MissingChunksError{Hashes: []Hash32{h}}
 	}
-	return v, err
-}
-func (b *received) has(h Hash32) bool {
-	if b.chunks[h] != nil {
-		return true
-	}
-	_, err := b.base.Lookup(h)
-	return err == nil
+	return nil, ErrCorrupt
 }
 func (b *received) add(h Hash32, p chunk.View, id Hash32) error {
-	if b.has(h) {
-		return nil
+	return b.addContext(context.Background(), h, p, id)
+}
+func (b *received) addContext(ctx context.Context, h Hash32, p chunk.View, id Hash32) error {
+	if _, exists, err := b.lookupLocal(ctx, h); err != nil || exists {
+		return err
 	}
-	b.chunks[h] = p
-	b.meta.Resolve(h)
+	edit := storage.EditMeta(&b.meta.Metadata)
+	edit.Resolve(h)
 	for e, target := range p.Edges(h) {
-		if !b.has(target) && !b.meta.Cut(e, target) {
-			if b.meta.Flags()&1 != 0 && b.meta.Remote != id {
-				return ErrRemoteMismatch
-			}
-			b.meta.Set("\x01", string(id[:]))
-			b.meta.Set(storage.EdgeKey(e), string(target[:]))
+		_, exists, err := b.lookupLocal(ctx, target)
+		if err != nil {
+			return err
 		}
+		if exists || edit.Cut(e, target) {
+			continue
+		}
+		if edit.Flags()&1 != 0 && edit.Remote != id {
+			return ErrRemoteMismatch
+		}
+		edit.Set("\x01", string(id[:]))
+		edit.Set(storage.EdgeKey(e), string(target[:]))
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	b.meta.Merge(edit)
+	b.chunks[h] = p
 	return nil
 }
-func (b *received) verify(head Hash32) error {
-	if err := graph.NewCache().Verify(b, head, b.meta.Skip); err != nil {
-		return errors.Join(ErrCorruptChunk, err)
-	}
-	return nil
+func (b *received) verify(head Hash32) error { return b.verifyContext(context.Background(), head) }
+func (b *received) verifyContext(ctx context.Context, head Hash32) error {
+	return graphError(graph.NewCache().Verify(contextReader{ctx, b}, head, b.meta.Skip))
 }
 func (b *received) stage() (*storage.Stage, error) {
 	stage := &storage.Stage{Base: b.base, Meta: b.meta}
@@ -85,9 +109,14 @@ type flight struct {
 	err     error
 }
 type fetchCache struct {
-	mu      sync.Mutex
-	flights map[fetchKey]*flight
-	pending map[fetchKey]chunk.View
+	mu                           sync.Mutex
+	flights                      map[fetchKey]*flight
+	pending, flushing, triage    map[fetchKey]chunk.View
+	quarantined, quarantinedEver map[fetchKey]bool
+	epoch                        uint64
+	pubDone                      chan struct{}
+	stageLock                    writerLock
+	stage                        *pendingStage
 }
 
 func (db *DB) source() Remote { db.fetch.mu.Lock(); defer db.fetch.mu.Unlock(); return db.remote }
@@ -99,7 +128,11 @@ func (db *DB) fetchChunk(ctx context.Context, r Remote, h Hash32) (chunk.View, f
 	key := fetchKey{r.ID(), h}
 	c := &db.fetch
 	c.mu.Lock()
-	if p := c.pending[key]; p != nil {
+	p := c.pending[key]
+	if p == nil {
+		p = c.flushing[key]
+	}
+	if p != nil {
 		c.mu.Unlock()
 		return p, func() {}, nil
 	}
@@ -113,7 +146,11 @@ func (db *DB) fetchChunk(ctx context.Context, r Remote, h Hash32) (chunk.View, f
 		c.flights[key] = call
 		go func() {
 			p, err := r.GetChunk(fetchCtx, h)
+			if err == nil && len(p) > 16+chunk.MaxBlobBytes {
+				err = ErrCorruptChunk
+			}
 			if err == nil {
+				p = bytes.Clone(p)
 				err = protocol.ValidateChunk(h, p)
 			}
 			c.mu.Lock()
@@ -154,6 +191,9 @@ type lazy struct {
 	ctx         context.Context
 	remote      Remote
 	head, other Hash32
+	g           *generation
+	tracker     *graph.Tracker
+	extra       []Hash32
 	mu          sync.Mutex
 	b           *received
 }
@@ -166,7 +206,7 @@ func (db *DB) lazyReader(ctx context.Context, g *generation, h Hash32) *lazy {
 	if r != nil && r.ID() != g.store.Meta.Remote {
 		r = nil
 	}
-	return &lazy{db: db, ctx: ctx, remote: r, head: h, b: newReceived(g.store)}
+	return &lazy{db: db, ctx: ctx, remote: r, head: h, g: g, b: newReceived(g.store)}
 }
 func (l *lazy) Borrow(h Hash32) (chunk.View, error) {
 	if err := l.ctx.Err(); err != nil {
@@ -195,31 +235,62 @@ func (l *lazy) Borrow(h Hash32) (chunk.View, error) {
 	if existing := l.b.chunks[h]; existing != nil {
 		return existing, nil
 	}
-	before := l.b.meta.Metadata
-	if err = l.b.add(h, p, l.remote.ID()); err == nil {
-		for _, head := range [...]Hash32{l.head, l.other} {
-			if head != (Hash32{}) && l.b.has(head) {
-				if err = l.b.verify(head); err != nil {
-					break
-				}
-			}
+	if l.tracker == nil {
+		l.tracker = graph.NewTracker()
+		roots := append(l.roots(), l.extra...)
+		if err = l.tracker.AddRoots(l.ctx, contextReader{l.ctx, l.b}, l.b.meta, roots); err != nil {
+			l.tracker = nil
+			return nil, baseCause(graphError(err))
 		}
+	}
+	before := l.b.meta
+	l.b.meta = storage.EditMeta(&before.Metadata)
+	owners, err := trackChunk(l.ctx, l.b, l.tracker, h, p, l.remote.ID())
+	if err == nil {
+		err = l.db.admitPending(l.ctx, fetchKey{l.remote.ID(), h}, p)
 	}
 	if err != nil {
 		delete(l.b.chunks, h)
-		l.b.meta = storage.EditMeta(&before)
+		l.b.meta = before
+		l.tracker = nil
+		return nil, baseCause(err)
+	}
+	before.Merge(l.b.meta)
+	l.b.meta = before
+	l.extra = append(l.extra, owners...)
+	return p, nil
+}
+func (l *lazy) roots() []Hash32 {
+	roots := heldHeads(l.g)
+	return append(roots, l.head, l.other)
+}
+func heldHeads(g *generation) []Hash32 {
+	roots := g.store.Meta.Heads()
+	for _, h := range g.names {
+		roots = append(roots, h)
+	}
+	return roots
+}
+func trackChunk(ctx context.Context, b *received, t *graph.Tracker, h Hash32, p chunk.View, id Hash32) ([]Hash32, error) {
+	if !b.meta.AcceptsKind(h, p.Kind()) {
+		return nil, graphError(ErrCorrupt)
+	}
+	r := contextReader{ctx, b}
+	var extra []Hash32
+	for _, owner := range b.meta.MissingCommitOwners(h) {
+		if !t.Visited(owner) {
+			extra = append(extra, owner)
+		}
+	}
+	if len(extra) > 0 {
+		if err := t.AddRoots(ctx, r, b.meta, extra); err != nil {
+			return nil, graphError(err)
+		}
+	}
+	if err := b.addContext(ctx, h, p, id); err != nil {
 		return nil, err
 	}
-	c := &l.db.fetch
-	c.mu.Lock()
-	if !l.db.closing.Load() {
-		if c.pending == nil {
-			c.pending = map[fetchKey]chunk.View{}
-		}
-		c.pending[fetchKey{l.remote.ID(), h}] = p
-	}
-	c.mu.Unlock()
-	return p, nil
+	return extra, graphError(t.VerifyAdded(ctx, r, b.meta, h, p))
 }
 
 func (l *lazy) count(root Hash32) (uint64, error) {
@@ -263,86 +334,12 @@ func (db *DB) FlushCache(ctx context.Context) error {
 	}
 	return db.syncLocked(db.current.Load())
 }
-func (db *DB) flushLocked(ctx context.Context, g *generation) error {
-	c := &db.fetch
-	c.mu.Lock()
-	pending := c.pending
-	c.pending = nil
-	c.mu.Unlock()
-	if len(pending) == 0 {
-		return nil
-	}
-	success := false
-	defer func() {
-		if !success {
-			c.mu.Lock()
-			if c.pending == nil {
-				c.pending = pending
-			} else {
-				for k, v := range pending {
-					c.pending[k] = v
-				}
-			}
-			c.mu.Unlock()
-		}
-	}()
-	b := newReceived(g.store)
-	// A reader can finish several generations of dependencies before the writer flushes.
-	waiting := make(map[Hash32]chunk.View, len(pending))
-	for k, v := range pending {
-		if k.id == b.meta.Remote {
-			waiting[k.h] = v
-		}
-	}
-	queue := make([]Hash32, 0, len(waiting))
-	for h := range waiting {
-		if b.meta.Target(h) {
-			queue = append(queue, h)
-		}
-	}
-	for len(queue) > 0 {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		h := queue[0]
-		queue = queue[1:]
-		v := waiting[h]
-		if v == nil {
-			continue
-		}
-		delete(waiting, h)
-		if err := b.add(h, v, g.store.Meta.Remote); err != nil {
-			return err
-		}
-		for _, child := range v.Edges(h) {
-			if waiting[child] != nil && b.meta.Target(child) {
-				queue = append(queue, child)
-			}
-		}
-	}
-	if len(b.chunks) > 0 {
-		for _, head := range append(b.meta.Heads(), slices.Collect(maps.Values(g.names))...) {
-			if err := b.verify(head); err != nil {
-				return err
-			}
-		}
-		stage, err := b.stage()
-		if err != nil {
-			return err
-		}
-		if err = db.persist(g, stage, g.store.Refs, g.names); err != nil {
-			return err
-		}
-	}
-	success = true
-	return nil
-}
 func (b *received) receive(ctx context.Context, r Remote, h Hash32) (chunk.View, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if b.has(h) {
-		return b.Borrow(h)
+	if v, exists, err := b.lookupLocal(ctx, h); exists || err != nil {
+		return v, baseCause(err)
 	}
 	p, err := r.GetChunk(ctx, h)
 	if err != nil {
@@ -352,7 +349,7 @@ func (b *received) receive(ctx context.Context, r Remote, h Hash32) (chunk.View,
 		return nil, err
 	}
 	p = bytes.Clone(p)
-	if err = b.add(h, p, r.ID()); err != nil {
+	if err = b.addContext(ctx, h, p, r.ID()); err != nil {
 		return nil, err
 	}
 	return p, nil
@@ -382,7 +379,11 @@ func (b *received) download(ctx context.Context, r Remote, head Hash32, depth fe
 		seen[h] = true
 		var v chunk.View
 		var err error
-		if depth != fetchTip && !b.has(h) {
+		_, local, err := b.lookupLocal(ctx, h)
+		if err != nil {
+			return baseCause(err)
+		}
+		if depth != fetchTip && !local {
 			var raw []byte
 			raw, err = r.GetChunk(ctx, h)
 			if err == nil {
@@ -412,7 +413,7 @@ func (b *received) download(ctx context.Context, r Remote, head Hash32, depth fe
 			stack = append(stack, child)
 		}
 	}
-	return b.verify(head)
+	return b.verifyContext(ctx, head)
 }
 
 type localReader struct{ l *lazy }

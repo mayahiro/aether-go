@@ -158,6 +158,7 @@ func get() int64 { return 5 }
 		{"d.Update(\"main\",func(tx a.WriteTx)error{_,e:=d.Update(\"main\",nil);return e})", "reentrant Update"},
 		{"alias:=tx;alias.Scan(nil,nil,func(a.Entry)bool{tx.Put(nil,nil);return false})", "mutation during scan"},
 		{"c,_:=tx.Table(1);alias:=c;alias.Scan(nil,nil,func([]byte,a.RecordView)bool{c.Delete(nil);return false})", "mutation during scan"},
+		{"var c,_=tx.Table(1);c.Scan(nil,nil,func([]byte,a.RecordView)bool{tx.Delete(nil);return false})", "mutation during scan"},
 		{"m.OrdersTx(tx).AllowFullScan().Iter()(func(m.OrderView,error)bool{tx.Delete(nil);return false})", "mutation during scan"},
 		{"alias:=tx;for range m.OrdersTx(alias).AllowFullScan().Iter(){m.DeleteOrder(tx,\"a\")}", "mutation during scan"},
 		{"for range m.OrdersTx(tx).AllowFullScan().Desc().Iter(){m.RegisterSchema(tx)}", "generated mutation during scan"},
@@ -218,6 +219,30 @@ func allowed(s a.Snapshot, tx, other a.WriteTx) {
 	compiler := filepath.Join(runtime.GOROOT(), "pkg", "tool", runtime.GOOS+"_"+runtime.GOARCH, "compile")
 	if s := must(client, false, bin, compiler, "@"+rsp); !strings.Contains(s, "aether-fuse=") {
 		t.Fatal(s)
+	}
+	for _, p := range []string{"AuditTx", "PutLogs"} {
+		write(schema, strings.Replace(string(data), "\"name\": \"Order\"", "\"name\": \"Order\", \"go_plural\": \""+p+"\"", 1))
+		generate()
+		allowed := strings.ReplaceAll(good, "Orders", p)
+		write(filepath.Join(client, "allowed.go"), header+"var _=m.Order{};var _ a.Snapshot")
+		write(source, header+allowed+"func ok(s a.Snapshot,tx,other a.WriteTx){m."+p+"(s).Count(); open:=m."+p+"Tx; for range open(tx).AllowFullScan().Iter(){m.GetOrderTx(tx,\"k\");m.PutOrder(other,m.Order{});m."+p+"Tx(tx)}}")
+		must(client, true, "go", "build", tool, ".")
+		pre := "type opener func(a.WriteTx) a.TypedQuery[m.OrderView];func (p *opener) Set(v opener){*p=v}\n"
+		for _, body := range []string{
+			"open:=m." + p + "Tx;for range open(tx).AllowFullScan().Iter(){m.PutOrder(tx,m.Order{})}",
+			"open:=m." + p + "Tx;for range open(tx).AllowFullScan().Iter(){m.DeleteOrder(tx,\"k\")}",
+			"open:=m." + p + ";for _,open=range []func(a.Snapshot,...a.QueryOption)a.TypedQuery[m.OrderView]{open}{};open(s).Count()",
+			"open:=m." + p + ";_= &open;open(s).Count()",
+			"open:=m." + p + ";open=m." + p + ";open(s).Count()",
+			"var open func(a.Snapshot,...a.QueryOption)a.TypedQuery[m.OrderView];if s!=nil{open=m." + p + "};open(s).Count()",
+			"var open opener=m." + p + "Tx;open.Set(m." + p + "Tx);open(tx).Count()",
+		} {
+			write(source, header+pre+"func bad(s a.Snapshot,tx a.WriteTx){"+body+"}")
+			out, e := execIn(client, true, "go", "build", tool, ".")
+			if e == nil || !strings.Contains(out, "aether-fuse:") {
+				t.Fatalf("%s: %s %v", body, out, e)
+			}
+		}
 	}
 	_, e = execIn(client, false, bin, compiler, "-unknown-aether-flag")
 	var exit *exec.ExitError

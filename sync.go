@@ -131,7 +131,7 @@ func (db *DB) ResolveConflict(ctx context.Context, c ConflictHeads, opts ...Merg
 			return Hash32{}, err
 		}
 	}
-	err = db.publishBranch(g, stage, c.Branch, next, DurabilityFull, Hash32{})
+	err = db.publishBranch(ctx, g, stage, c.Branch, next, DurabilityFull, Hash32{})
 	return next, err
 }
 
@@ -351,7 +351,7 @@ func (s syncRun) step(ctx context.Context, g *generation, res SyncResult) (SyncR
 				if s.direction == push {
 					return res, nil
 				}
-				if err = b.verify(remote); err != nil {
+				if err = b.verifyContext(ctx, remote); err != nil {
 					return res, err
 				}
 				err = s.install(ctx, g, b, res, next, false)
@@ -425,13 +425,13 @@ func (s syncRun) step(ctx context.Context, g *generation, res SyncResult) (SyncR
 		if err != nil {
 			var conflicts *MergeConflictError
 			if errors.As(err, &conflicts) || errors.Is(err, ErrIncompatibleSchema) {
-				if e := s.saveConflict(g, b, res); e != nil {
+				if e := s.saveConflict(ctx, g, b, res); e != nil {
 					return res, e
 				}
 			}
 			return res, err
 		}
-		if err = s.db.publishBranch(g, stage, s.branch, next, DurabilityFull, Hash32{}); err != nil {
+		if err = s.db.publishBranch(ctx, g, stage, s.branch, next, DurabilityFull, Hash32{}); err != nil {
 			return res, err
 		}
 	} else {
@@ -501,7 +501,7 @@ func (s syncRun) fillLocal(ctx context.Context, b *received, head Hash32) error 
 			}
 		}
 	}
-	return b.verify(head)
+	return b.verifyContext(ctx, head)
 }
 
 type remoteHistory struct {
@@ -557,18 +557,18 @@ func (s syncRun) install(ctx context.Context, g *generation, b *received, res Sy
 		s.db.bind(s.r)
 	}
 	if metadataOnly || next == res.LocalHead {
-		return s.db.persist(g, stage, g.store.Refs, g.names)
+		return baseCause(s.db.persistMode(ctx, g, stage, g.store.Refs, g.names, DurabilityFull, Hash32{}, nil, nil))
 	}
-	return s.db.publishBranch(g, stage, s.branch, next, DurabilityFull, Hash32{})
+	return s.db.publishBranch(ctx, g, stage, s.branch, next, DurabilityFull, Hash32{})
 }
-func (s syncRun) saveConflict(g *generation, b *received, res SyncResult) error {
+func (s syncRun) saveConflict(ctx context.Context, g *generation, b *received, res SyncResult) error {
 	c := ConflictHeads{s.r.ID(), s.branch, res.LocalHead, *res.Remote.Commit}
 	b.meta.Set(c.key(), "")
 	stage, err := b.stage()
 	if err != nil {
 		return err
 	}
-	return s.db.persist(g, stage, g.store.Refs, g.names)
+	return baseCause(s.db.persistMode(ctx, g, stage, g.store.Refs, g.names, DurabilityFull, Hash32{}, nil, nil))
 }
 func (s syncRun) protect(ctx context.Context, g *generation, b *received, res SyncResult) error {
 	if err := s.db.writer.lockContext(ctx); err != nil {
@@ -578,7 +578,7 @@ func (s syncRun) protect(ctx context.Context, g *generation, b *received, res Sy
 	if err := s.current(g); err != nil {
 		return err
 	}
-	return s.saveConflict(g, b, res)
+	return s.saveConflict(ctx, g, b, res)
 }
 
 func (s syncRun) send(ctx context.Context, g *generation, res SyncResult) (SyncResult, error) {
@@ -624,7 +624,7 @@ func (s syncRun) clear(ctx context.Context, value string) error {
 	e := storage.EditMeta(g.store.Meta)
 	e.Delete(s.key)
 	stage := &storage.Stage{Base: g.store, Meta: e}
-	return s.db.persist(g, stage, g.store.Refs, g.names)
+	return baseCause(s.db.persistMode(ctx, g, stage, g.store.Refs, g.names, DurabilityFull, Hash32{}, nil, nil))
 }
 func pendingUpdate(value string) RefUpdate {
 	h := Hash32([]byte(value))
@@ -776,7 +776,7 @@ func (s syncRun) upload(ctx context.Context, g *generation, res SyncResult) erro
 				return e
 			}
 			v = raw
-			if e = batch.add(h, v, batch.meta.Remote); e != nil {
+			if e = batch.addContext(ctx, h, v, batch.meta.Remote); e != nil {
 				return e
 			}
 		}
@@ -807,7 +807,7 @@ func (s syncRun) upload(ctx context.Context, g *generation, res SyncResult) erro
 		return err
 	}
 	if len(batch.chunks) > 0 {
-		if err := batch.verify(res.LocalHead); err != nil {
+		if err := batch.verifyContext(ctx, res.LocalHead); err != nil {
 			return err
 		}
 	}

@@ -2,6 +2,7 @@ package storage
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"iter"
 	"maps"
@@ -122,6 +123,9 @@ type Metadata struct {
 
 func (m *Metadata) Flags() uint64 {
 	var v uint64
+	if m == nil {
+		return 0
+	}
 	if m.missing > 0 {
 		v |= 1
 	}
@@ -152,6 +156,63 @@ func (m *Metadata) Target(h Hash) bool {
 	found := false
 	m.reverse.walk(string(h[:]), "", func(k, v string) bool { found = true; return false })
 	return found
+}
+
+func (m *Metadata) missingEdges(h Hash) iter.Seq[chunk.Edge] {
+	return func(yield func(chunk.Edge) bool) {
+		if m == nil || m.missing == 0 {
+			return
+		}
+		m.reverse.walk(string(h[:]), "", func(k, _ string) bool {
+			return yield(chunk.Edge{Owner: Hash([]byte(k[33:65])), Role: k[65], Slot: binary.LittleEndian.Uint16([]byte(k[66:]))})
+		})
+	}
+}
+func (m *Metadata) AcceptsKind(h Hash, kind byte) bool {
+	for e := range m.missingEdges(h) {
+		switch e.Role {
+		case chunk.BlobRole:
+			if kind != chunk.Blob {
+				return false
+			}
+		case chunk.SchemaRole:
+			if kind != chunk.Schema {
+				return false
+			}
+		case chunk.ParentRole:
+			if kind != chunk.Commit {
+				return false
+			}
+		case chunk.TableRole, chunk.RawRole, chunk.ChildRole:
+			if kind != chunk.Leaf && kind != chunk.Internal {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func (m *Metadata) HasMissingRole(h Hash, role byte) bool {
+	for e := range m.missingEdges(h) {
+		if e.Role == role {
+			return true
+		}
+	}
+	return false
+}
+func (m *Metadata) MissingCommitOwners(h Hash) []Hash {
+	var owners []Hash
+	for e := range m.missingEdges(h) {
+		switch e.Role {
+		case chunk.ParentRole, chunk.SchemaRole, chunk.RawRole, chunk.TableRole:
+			if len(owners) == 0 || owners[len(owners)-1] != e.Owner {
+				owners = append(owners, e.Owner)
+			}
+		}
+	}
+	return owners
 }
 
 func EdgeKey(e chunk.Edge) string {
@@ -278,9 +339,27 @@ func (e *MetaEdit) Resolve(h Hash) bool {
 }
 func (e *MetaEdit) Changed() bool { return len(e.changes) > 0 }
 
-type metadataWriter struct{ *Stage }
+func (e *MetaEdit) Merge(next *MetaEdit) {
+	e.Metadata = next.Metadata
+	maps.Copy(e.changes, next.changes)
+}
+
+type metadataWriter struct {
+	*Stage
+	ctx context.Context
+}
+
+func (w metadataWriter) Borrow(h Hash) (chunk.View, error) {
+	if err := w.ctx.Err(); err != nil {
+		return nil, err
+	}
+	return w.Stage.Borrow(h)
+}
 
 func (w metadataWriter) Put(raw []byte) (Hash, error) {
+	if err := w.ctx.Err(); err != nil {
+		return Hash{}, err
+	}
 	h, err := w.Stage.Put(raw)
 	if err == nil && w.Meta.missing > 0 {
 		w.resolve(h)
@@ -288,10 +367,13 @@ func (w metadataWriter) Put(raw []byte) (Hash, error) {
 	return h, err
 }
 
-func (s *Stage) writeMetadata() error {
+func (s *Stage) writeMetadata(ctx context.Context) error {
 	e := s.Meta
 	s.metaRoot = s.Base.MetaRoot
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if e.missing == 0 {
 			e.Delete("\x01")
 		}
@@ -302,9 +384,9 @@ func (s *Stage) writeMetadata() error {
 		slices.SortFunc(ms, func(a, b prolly.Mutation) int { return bytes.Compare(a.Key, b.Key) })
 		// A new management node can also be a deferred data node. Apply its deletions to this root.
 		clear(e.changes)
-		root, err := prolly.Apply(metadataWriter{s}, s.metaRoot, ms)
+		root, err := prolly.Apply(metadataWriter{s, ctx}, s.metaRoot, ms)
 		if err != nil {
-			return err
+			return &BaseError{err}
 		}
 		s.metaRoot = root
 	}

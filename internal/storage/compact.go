@@ -255,7 +255,7 @@ func (p *CopyPlan) markMetadata() error {
 	}
 	retained := e.Metadata
 	stage := &Stage{Base: p.source, Meta: e}
-	if err := stage.FinalizeMetadata(); err != nil {
+	if err := stage.FinalizeMetadataContext(p.ctx); err != nil {
 		return err
 	}
 	p.metaStage = stage

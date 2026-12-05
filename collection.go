@@ -357,7 +357,8 @@ func (c WriteCollection) Put(key []byte, b RecordBuilder) error {
 	if err != nil {
 		return err
 	}
-	return c.tx.rows.Put(primary(nil, c.table.TableID, key), raw)
+	var buf [MaxKeyBytes]byte
+	return c.tx.rows.putOwned(primary(buf[:0], c.table.TableID, key), raw)
 }
 
 // Delete removes the row if present.
@@ -371,5 +372,6 @@ func (c WriteCollection) Delete(key []byte) error {
 	if len(key) == 0 || len(key) > MaxKeyBytes-5 {
 		return ErrInvalidRecord
 	}
-	return c.tx.rows.Delete(primary(nil, c.table.TableID, key))
+	var buf [MaxKeyBytes]byte
+	return c.tx.rows.Delete(primary(buf[:0], c.table.TableID, key))
 }

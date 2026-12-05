@@ -22,7 +22,7 @@ Linux、macOS、FreeBSD、OpenBSD、NetBSD、DragonFly BSD の `Open` は DB 本
 
 新規 DB は Core Format v1 を使います。`Open(path, nil)` で生キーと型付きテーブルの両方を扱えます。統合前の DB ファイルとリモートのコミットは互換性がありません。旧データを保全する場合はローカルファイルを分け、HTTP CAS ストアまたは S3 のバケットやプレフィックスも分けます。保留中のリモート更新は切り替え前に元のストアで確定してください。コンパクションの復旧は、DB の親ディレクトリで名前を変更できる主体が信頼できることを前提とします
 
-`Update` 内で `tx.SetSchema` と `tx.Table(id)` を使うと、行と生キーの変更をまとめて公開できます。`RecordBuilder` にフィールド順で値を渡します。`snapshot.Table(id)` で取得した行は借用値で、各型のアクセサは値の有無も返します。既存テーブルには末尾に NULL 許可の列を追加できます。公開 Diff の対象は生キーです。行の競合には `WithRowResolver` を使います
+`Update` 内で `tx.SetSchema` と `tx.Table(id)` を使うと、行と生キーの変更をまとめて公開できます。`RecordBuilder` にフィールド順で値を渡します。`snapshot.Table(id)` で取得した行は借用値で、各型のアクセサは値の有無も返します。既存テーブルには末尾に NULL 許可の列を追加できます。生キーの差分は `DiffCommits` と `DiffBranches` で取得します。`DiffTableCommits` と `DiffTableBranches` は対象テーブルを比較し、Blob に格納した行も解決します。生成コードでも型付き差分、トランザクション内の点引き、行の所有コピーを利用できます。行の競合には `WithRowResolver` を使います
 
 `Push`、`Pull`、`Sync` は `Remote` とブランチ履歴を同期します。`httpcas` はクライアントと永続ストア用の HTTP Handler を提供します。`s3remote` は静的認証情報または認証情報を更新するコールバックで S3 と Cloudflare R2 のリクエストに署名します。バケットを一覧取得でき、対象のプレフィックスのオブジェクトを読み書きできる権限が必要です。参照されるチャンクは履歴を保持する期間中、同じ内容で保存してください。R2 の署名リージョンは `auto` です
 

@@ -272,10 +272,15 @@ func (db *DB) replaceFile(ctx context.Context, policy RetentionPolicy) (stats Co
 			}
 			return stats, err
 		}
-		if db.checkpoint != nil {
-			db.checkpoint("compact-verified")
-		}
 		retry, installErr := func() (bool, error) {
+			defer func() {
+				if !installed {
+					next.Release()
+				}
+			}()
+			if db.checkpoint != nil {
+				db.checkpoint("compact-verified")
+			}
 			if err := db.writer.lockContext(ctx); err != nil {
 				return false, err
 			}
@@ -302,26 +307,48 @@ func (db *DB) replaceFile(ctx context.Context, policy RetentionPolicy) (stats Co
 			if err != nil {
 				return false, err
 			}
-			if err = work.Replace(); err != nil {
-				if errors.Is(err, ErrCompactUnknown) {
-					db.recovery.Store(true)
-					db.uncertain = candidate
-					unknown = true
+			pubCh, err := db.beginPublish(ctx, next, next.Meta, names)
+			if err != nil {
+				return false, baseCause(err)
+			}
+			uncertainReplace := true
+			defer func() {
+				if installed {
+					return
 				}
+				if uncertainReplace {
+					unknown = true
+					db.uncertain = candidate
+					db.markRecovery(pubCh)
+				} else {
+					db.releasePublish(pubCh)
+				}
+			}()
+			err = work.Replace()
+			if err != nil {
+				uncertainReplace = errors.Is(err, ErrCompactUnknown)
 				return false, err
 			}
 			if db.checkpoint != nil {
 				db.checkpoint("compact-before-publish")
 			}
-			db.physicalFile = &physicalFile{file: candidate}
+			pf := &physicalFile{file: candidate}
+			nextGen := db.generationWithOwner(pf, next, names)
+			c := &db.fetch
+			c.mu.Lock()
+			db.physicalFile = pf
 			db.durableGen = next.Generation
-			maintain = db.analytics.replaced(db.physicalFile, next)
-			db.current.Store(db.generation(next, names))
+			db.current.Store(nextGen)
 			installed = true
+			clear(c.quarantined)
+			c.epoch++
+			c.endPublish(pubCh)
+			c.mu.Unlock()
+			defer g.release()
+			maintain = db.analytics.replaced(pf, next)
 			db.jobMu.Lock()
 			db.pending = false
 			db.jobMu.Unlock()
-			g.release()
 			db.baseline, db.lastCompact, db.hasCompacted = next.Tail, db.clock.NowUnixNano(), true
 			stats = CompactStats{BeforeBytes: before, AfterBytes: after, ReclaimedBytes: max(0, before-after), LiveChunks: live}
 			if db.checkpoint != nil {
@@ -329,9 +356,6 @@ func (db *DB) replaceFile(ctx context.Context, policy RetentionPolicy) (stats Co
 			}
 			return false, nil
 		}()
-		if !installed {
-			next.Release()
-		}
 		if !retry {
 			return stats, installErr
 		}

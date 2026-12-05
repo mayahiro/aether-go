@@ -2,6 +2,7 @@ package storage
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"math"
@@ -75,6 +76,7 @@ type Stage struct {
 	Meta            *MetaEdit
 	metaRoot        Hash
 	resolvedMissing bool
+	finalized       bool
 	additions       table
 	log             []byte
 }
@@ -97,6 +99,22 @@ func (s *Stage) resolve(h Hash) {
 
 // FinalizeMetadata reconciles every staged chunk, including the new refs, before publication.
 func (s *Stage) FinalizeMetadata() error {
+	return s.FinalizeMetadataContext(context.Background())
+}
+
+type BaseError struct{ Err error }
+
+func (e *BaseError) Error() string { return e.Err.Error() }
+func (e *BaseError) Unwrap() error { return e.Err }
+
+func (s *Stage) FinalizeMetadataContext(ctx context.Context) error {
+	if s.finalized {
+		return errors.New("aether: stage already finalized")
+	}
+	s.finalized = true
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if s.Meta == nil {
 		if s.Base.Flags&1 == 0 {
 			return nil
@@ -106,6 +124,9 @@ func (s *Stage) FinalizeMetadata() error {
 	sources := s.Meta.Metadata
 	if sources.missing > 0 || s.Base.Flags&1 != 0 {
 		for _, loc := range s.additions.slots {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if loc.hash == (Hash{}) {
 				continue
 			}
@@ -115,29 +136,41 @@ func (s *Stage) FinalizeMetadata() error {
 				return err
 			}
 			for edge, h := range raw.Edges(loc.hash) {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
 				if has, _ := s.Has(h); has || s.Meta.Skip(edge, h) {
 					continue
 				}
-				if err := s.inheritEdge(&sources, raw, edge, h); err != nil {
+				if err := s.inheritEdge(ctx, &sources, raw, edge, h); err != nil {
 					return err
 				}
 			}
 		}
 	}
-	return s.writeMetadata()
+	return s.writeMetadata(ctx)
 }
 
-func (s *Stage) inheritEdge(sources *Metadata, raw chunk.View, edge chunk.Edge, h Hash) error {
+func (s *Stage) inheritEdge(ctx context.Context, sources *Metadata, raw chunk.View, edge chunk.Edge, h Hash) error {
 	matched := false
 	var err error
 	sources.reverse.walk(string(h[:]), "", func(k, _ string) bool {
+		if err = ctx.Err(); err != nil {
+			return false
+		}
 		old := k[32:]
 		if old[33] != edge.Role {
 			return true
 		}
 		if edge.Role == chunk.ChildRole {
 			var owner chunk.View
-			owner, err = s.Borrow(Hash([]byte(old[1:33])))
+			ownerID := Hash([]byte(old[1:33]))
+			owner, err = s.Borrow(ownerID)
+			if err != nil {
+				if _, staged := s.additions.get(ownerID); !staged {
+					err = &BaseError{err}
+				}
+			}
 			if err != nil {
 				return false
 			}
@@ -175,6 +208,26 @@ func (s *Stage) Get(h Hash) ([]byte, error) {
 		return nil, err
 	}
 	return bytes.Clone(v), nil
+}
+
+func (s *Stage) Lookup(h Hash) (chunk.View, error) {
+	if _, ok := s.additions.get(h); ok {
+		return s.Borrow(h)
+	}
+	return s.Base.Lookup(h)
+}
+func (s *Stage) VerifyBorrow(h Hash) (chunk.View, error) {
+	raw, err := s.Lookup(h)
+	if err == ErrChunkNotFound {
+		if s.Meta != nil && s.Meta.Target(h) || s.Base.Meta.Target(h) {
+			return nil, &MissingChunksError{[]Hash{h}}
+		}
+		return nil, chunk.ErrCorrupt
+	}
+	if err != nil {
+		return nil, &BaseError{err}
+	}
+	return raw, nil
 }
 
 func (s *Stage) Borrow(h Hash) (chunk.View, error) {
@@ -278,11 +331,16 @@ func (s *Stage) PersistGeneration(f File, refs Hash, block *[BlockSize]byte, gen
 		if m == nil {
 			return nil, chunk.ErrCorrupt
 		}
-		if uint64(len(m.Bytes())) < tail {
-			m.Close()
-			return nil, chunk.ErrCorrupt
-		}
 		r = newRegion(m)
+	}
+	owned := true
+	defer func() {
+		if owned {
+			r.release()
+		}
+	}()
+	if uint64(len(r.Bytes())) < tail {
+		return nil, chunk.ErrCorrupt
 	}
 	next.region = r
 	err := WriteAt(f, block[:], next.Super.offset())
@@ -290,8 +348,8 @@ func (s *Stage) PersistGeneration(f File, refs Hash, block *[BlockSize]byte, gen
 		err = f.Sync()
 	}
 	if err != nil {
-		r.release()
 		return nil, errors.Join(ErrCommitUnknown, err)
 	}
+	owned = false
 	return next, nil
 }

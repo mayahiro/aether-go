@@ -38,10 +38,16 @@ func (db *DB) syncLocked(g *generation) error {
 	if db.durableGen == g.store.Generation {
 		return nil
 	}
+	synced := false
+	defer func() {
+		if !synced {
+			db.markRecovery(nil)
+		}
+	}()
 	if err := g.owner.file.Sync(); err != nil {
-		db.recovery.Store(true)
 		return errors.Join(ErrCommitUnknown, err)
 	}
+	synced = true
 	db.durableGen = g.store.Generation
 	return nil
 }

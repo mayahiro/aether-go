@@ -45,14 +45,14 @@ func (r *ReadOnlyDB) View(branch string, fn func(Snapshot) error) error { return
 // SnapshotAt pins commit until the caller closes its snapshot.
 func (r *ReadOnlyDB) SnapshotAt(commit Hash32) (Snapshot, error) { return r.db.SnapshotAt(commit) }
 
-// DiffCommits compares two committed versions during iteration.
+// DiffCommits compares addresses that are local commits or declared missing parents in the starting generation.
 func (r *ReadOnlyDB) DiffCommits(ctx context.Context, from, to Hash32) iter.Seq2[DiffEntry, error] {
-	return r.db.diffCommits(ctx, from, to)
+	return r.diffDB().diffCommits(ctx, from, to)
 }
 
 // DiffBranches compares the named branch heads during iteration.
 func (r *ReadOnlyDB) DiffBranches(ctx context.Context, from, to string) iter.Seq2[DiffEntry, error] {
-	return r.db.diffBranches(ctx, from, to)
+	return r.diffDB().diffBranches(ctx, from, to)
 }
 
 // Close releases the observer. Previously acquired snapshots and running diffs retain their generation.

@@ -85,9 +85,10 @@ func (t *transaction) Get(k []byte) ([]byte, bool, error) {
 	return prolly.Get(t.base, t.root, k)
 }
 
-func (t *transaction) Put(k, v []byte) error { return t.mutate(k, v, false) }
-func (t *transaction) Delete(k []byte) error { return t.mutate(k, nil, true) }
-func (t *transaction) mutate(k, v []byte, del bool) error {
+func (t *transaction) Put(k, v []byte) error      { return t.mutate(k, v, false, false) }
+func (t *transaction) Delete(k []byte) error      { return t.mutate(k, nil, true, true) }
+func (t *transaction) putOwned(k, v []byte) error { return t.mutate(k, v, false, true) }
+func (t *transaction) mutate(k, v []byte, del, owned bool) error {
 	if t.closed {
 		return ErrClosed
 	}
@@ -100,7 +101,10 @@ func (t *transaction) mutate(k, v []byte, del bool) error {
 	if len(v) > MaxBlobBytes {
 		return ErrValueTooLarge
 	}
-	t.changes[string(k)] = prolly.Mutation{Key: bytes.Clone(k), Val: bytes.Clone(v), Delete: del}
+	if !owned {
+		v = bytes.Clone(v)
+	}
+	t.changes[string(k)] = prolly.Mutation{Key: bytes.Clone(k), Val: v, Delete: del}
 	return nil
 }
 

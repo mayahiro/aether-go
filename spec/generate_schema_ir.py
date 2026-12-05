@@ -25,6 +25,7 @@ for index, label in enumerate(("Initial", "Evolved"), 1):
     ir = dict(physical=dict(version=index, tables=tables, hash=physical[label]["hash"]),
               primary_keys=[dict(table_id=t["id"], **key) for t in tables], search=search,
               go_package="store", go_names=[dict(table_id=t["id"], table=t["name"].title(),
+                  plural=("Rowses" if t["name"] == "rows" else "Lasts"),
                   fields=[f["name"].title() for f in t["fields"]]) for t in tables])
     cases.append(dict(input=source, ir=ir, chunk=physical[label]["bytes_hex"]))
 bad = copy.deepcopy(cases[0]["input"])

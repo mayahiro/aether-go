@@ -215,6 +215,17 @@ func TestGeneratedWideTable(t *testing.T) {
 		in.Tables[0].Fields = append(in.Tables[0].Fields, inputField{Field: Field{ID: uint16(i), Name: fmt.Sprintf("f%d", i), Type: "string", Nullable: i > 0}})
 	}
 	in.Tables[0].Fields[63].Type = "float64"
+	values := inputTable{ID: 2, Name: "ValueSet", PrimaryKey: Key{"collection_key", "bytes"}}
+	for _, nullable := range []bool{false, true} {
+		for i, kind := range []string{"bool", "int64", "uint64", "float64", "timestamp_ns", "bytes", "string", "hash32"} {
+			name := []string{"flag", "signed", "unsigned", "number", "stamp", "data", "text", "digest"}[i]
+			if nullable {
+				name = "maybe_" + name
+			}
+			values.Fields = append(values.Fields, inputField{Field: Field{ID: uint16(len(values.Fields)), Name: name, Type: kind, Nullable: nullable}})
+		}
+	}
+	in.Tables = append(in.Tables, values)
 	in.Search = []aether.SearchDefinition{}
 	o := Options{In: filepath.Join(dir, "schema.json"), Out: filepath.Join(dir, "rows.go")}
 	for i := 1; i <= 3; i++ {
@@ -240,10 +251,96 @@ import (
 	"errors"
 	"math"
 	"path/filepath"
+	"reflect"
 	"testing"
 
 	a "github.com/mayahiro/aether-go"
 )
+
+func TestOwnedValues(t *testing.T) {
+	db, err := a.Open(filepath.Join(t.TempDir(), "values"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	full := ValueSet{Key: "full", Flag: true, Signed: -31, Unsigned: 13, Number: 2.25, Stamp: -572, Data: []byte{1, 2}, Text: "text", Digest: [32]byte{91}}
+	full.MaybeFlag, full.MaybeSigned, full.MaybeUnsigned = &full.Flag, &full.Signed, &full.Unsigned
+	full.MaybeNumber, full.MaybeStamp = &full.Number, &full.Stamp
+	full.MaybeData, full.MaybeText, full.MaybeDigest = &full.Data, &full.Text, &full.Digest
+	empty := ValueSet{Key: "empty", Data: []byte{}}
+	nonNull := ValueSet{Key: "nonNull", Data: []byte{}, MaybeText: &empty.Text, MaybeData: &empty.Data}
+	want := []ValueSet{full, empty, nonNull}
+	if _, err = MigrateSchema(t.Context(), db, "main"); err != nil {
+		t.Fatal(err)
+	}
+	head, err := db.Update("main", func(tx a.WriteTx) error {
+		for _, v := range want {
+			if err := PutValueSet(tx, v); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, err := db.SnapshotAt(head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []ValueSet
+	for _, expected := range want {
+		view, ok, err := GetValueSet(snap, expected.Key)
+		if err != nil || !ok {
+			t.Fatal(ok, err)
+		}
+		got = append(got, view.Copy())
+	}
+	got[0].Data[0] = 17
+	if (*got[0].MaybeData)[0] != 1 {
+		t.Fatal("shared byte fields")
+	}
+	got[0].Data[0] = 1
+	if _, err = db.Compact(t.Context(), a.RetentionPolicy{}); err != nil {
+		t.Fatal(err)
+	}
+	if err = snap.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, want) || !reflect.DeepEqual((ValueSetView{}).Copy(), ValueSet{}) {
+		t.Fatal(got)
+	}
+	var ended a.WriteTx
+	stop := errors.New("stop")
+	_, err = db.Update("main", func(tx a.WriteTx) error {
+		ended = tx
+		full.Signed = 9
+		if err := PutValueSet(tx, full); err != nil {
+			return err
+		}
+		v, ok, err := GetValueSetTx(tx, "full")
+		if err != nil || !ok || v.Signed() != 9 {
+			t.Fatal(ok, err)
+		}
+		return stop
+	})
+	if !errors.Is(err, stop) {
+		t.Fatal(err)
+	}
+	if _, _, err = GetValueSetTx(ended, "full"); !errors.Is(err, a.ErrClosed) {
+		t.Fatal(err)
+	}
+	err = db.View("main", func(s a.Snapshot) error {
+		v, ok, err := GetValueSet(s, "full")
+		if err != nil || !ok || v.Signed() != -31 {
+			t.Fatal(ok, err)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestWide(t *testing.T) {
 	db, err := a.Open(filepath.Join(t.TempDir(), "data"), nil)
@@ -251,6 +348,7 @@ func TestWide(t *testing.T) {
 	defer db.Close()
 	head, err := db.Update("main", func(tx a.WriteTx) error {
 		if err := tx.SetSchema(schemaHistory[0]); err != nil { return err }
+		if _, _, err := GetItemTx(tx, "old"); !errors.Is(err, a.ErrIncompatibleSchema) { t.Fatal(err) }
 		c, err := tx.Table(1)
 		if err != nil { return err }
 		return c.Put([]byte("old"), a.RecordBuilder{Values: []any{"x"}})
@@ -296,6 +394,57 @@ func TestWide(t *testing.T) {
 		c.Env = append(os.Environ(), "GOWORK=off", "GOPROXY=off", "GOTOOLCHAIN=local", "CGO_ENABLED=0")
 		if out, err := c.CombinedOutput(); err != nil {
 			t.Fatal(err, string(out))
+		}
+	}
+}
+
+func TestGeneratedIdentifierSpace(t *testing.T) {
+	for n, p := range map[string]string{"Series": "Serieses", "Actress": "Actresses", "ActressAlias": "ActressAliases", "Key": "Keys", "Day": "Days", "Box": "Boxes", "Quiz": "Quizes", "Match": "Matches", "Brush": "Brushes", "Category": "Categories", "Entry": "Entries", "A1y": "A1ys"} {
+		if got, err := pluralName(n, ""); err != nil || got != p {
+			t.Fatal(n, got, err)
+		}
+	}
+	for lower, abbr := range initialisms {
+		got, err := exported("my_"+lower, "")
+		if err != nil || got != "My"+abbr {
+			t.Fatal(lower, got, err)
+		}
+	}
+	for _, name := range []string{"Order", "OrderKey", "DiffLogs", "GetOrderTx", "OrderFieldIDType", "AetherDSLVersion", "private"} {
+		var in input
+		json.Unmarshal(example(t), &in)
+		in.Tables[0].GoPlural = name
+		if name == "DiffLogs" {
+			in.Tables = append(in.Tables, inputTable{ID: 2, Name: "Log", PrimaryKey: in.Tables[0].PrimaryKey, Fields: in.Tables[0].Fields})
+		}
+		raw, _ := json.Marshal(in)
+		if _, err := Parse(raw); err == nil {
+			t.Fatal(name)
+		}
+	}
+	var in input
+	json.Unmarshal(example(t), &in)
+	in.Tables[0].Fields[0].GoName = "Copy"
+	raw, _ := json.Marshal(in)
+	if _, err := Parse(raw); err == nil {
+		t.Fatal("reserved field")
+	}
+	for _, tables := range [][]inputTable{{}, {{ID: 1, Name: "Row", PrimaryKey: Key{"collection_key", "bytes"}, Fields: []inputField{{Field: Field{ID: 0, Name: "n", Type: "int64"}}}}}} {
+		raw, _ := json.Marshal(input{SpecVersion: 1, SchemaVersion: 1, Package: "model", Tables: tables, Search: []aether.SearchDefinition{}})
+		ir, err := Parse(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lock, err := reconcile(nil, ir, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		src, err := render(ir, lock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bytes.Contains(src, []byte("\"bytes\"")) || bytes.Contains(src, []byte("\"iter\"")) != (len(tables) > 0) {
+			t.Fatal(string(src))
 		}
 	}
 }

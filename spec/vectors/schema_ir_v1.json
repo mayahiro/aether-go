@@ -219,6 +219,7 @@
           {
             "table_id": 1,
             "table": "Rows",
+            "plural": "Rowses",
             "fields": [
               "Bool",
               "Int",
@@ -233,6 +234,7 @@
           {
             "table_id": 4294967295,
             "table": "Last",
+            "plural": "Lasts",
             "fields": [
               "V"
             ]
@@ -473,6 +475,7 @@
           {
             "table_id": 1,
             "table": "Rows",
+            "plural": "Rowses",
             "fields": [
               "Bool",
               "Int",
@@ -488,6 +491,7 @@
           {
             "table_id": 4294967295,
             "table": "Last",
+            "plural": "Lasts",
             "fields": [
               "V"
             ]

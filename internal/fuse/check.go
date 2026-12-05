@@ -10,11 +10,12 @@ import (
 )
 
 type checker struct {
-	fs      *token.FileSet
-	info    *types.Info
-	aliases map[types.Object]ast.Expr
-	edits   map[string][]edit
-	errors  []error
+	fs           *token.FileSet
+	info         *types.Info
+	aliases      map[types.Object]ast.Expr
+	collectionTx map[types.Object]ast.Expr
+	edits        map[string][]edit
+	errors       []error
 }
 
 func (a *checker) problem(n ast.Node, why string) {
@@ -30,34 +31,90 @@ func (a *checker) object(e ast.Expr) types.Object {
 	return nil
 }
 func (a *checker) bind(f *ast.File) {
-	set := func(lhs, rhs ast.Expr) {
-		id, ok := lhs.(*ast.Ident)
+	set := func(lhs, rhs ast.Expr) *types.Var {
+		id, ok := ast.Unparen(lhs).(*ast.Ident)
 		if !ok || id.Name == "_" {
-			return
+			return nil
 		}
-		obj := a.info.ObjectOf(id)
-		if obj == nil {
-			return
+		obj, ok := a.info.ObjectOf(id).(*types.Var)
+		if !ok {
+			return nil
 		}
-		if _, seen := a.aliases[obj]; seen {
-			rhs = nil
+		_, namedFunc := types.Unalias(obj.Type()).(*types.Named)
+		_, function := obj.Type().Underlying().(*types.Signature)
+		delete(a.collectionTx, obj)
+		if _, seen := a.aliases[obj]; seen || namedFunc && function || obj.Exported() && obj.Pkg() != nil && obj.Parent() == obj.Pkg().Scope() {
+			a.aliases[obj] = nil
+			return nil
 		}
 		a.aliases[obj] = rhs
+		return obj
+	}
+	bindValue := func(lhs ast.Expr, i, count int, values []ast.Expr) {
+		if count == len(values) {
+			set(lhs, values[i])
+			return
+		}
+		obj := set(lhs, nil)
+		if obj == nil || i != 0 || count != 2 || len(values) != 1 || !typeIs(obj.Type(), "WriteCollection") {
+			return
+		}
+		if call, ok := ast.Unparen(values[0]).(*ast.CallExpr); ok {
+			if method, tx := a.method(call); method == "Table" && coreType(a.info.TypeOf(tx), "WriteTx") {
+				if a.collectionTx == nil {
+					a.collectionTx = map[types.Object]ast.Expr{}
+				}
+				a.collectionTx[obj] = tx
+			}
+		}
 	}
 	ast.Inspect(f, func(n ast.Node) bool {
 		switch x := n.(type) {
 		case *ast.AssignStmt:
 			for i, lhs := range x.Lhs {
-				var rhs ast.Expr
-				if (x.Tok == token.ASSIGN || x.Tok == token.DEFINE) && i < len(x.Rhs) {
-					rhs = x.Rhs[i]
+				if x.Tok == token.ASSIGN || x.Tok == token.DEFINE {
+					bindValue(lhs, i, len(x.Lhs), x.Rhs)
+				} else {
+					set(lhs, nil)
 				}
-				set(lhs, rhs)
 			}
 		case *ast.ValueSpec:
 			for i, id := range x.Names {
-				if i < len(x.Values) {
-					set(id, x.Values[i])
+				bindValue(id, i, len(x.Names), x.Values)
+			}
+		case *ast.RangeStmt:
+			set(x.Key, nil)
+			set(x.Value, nil)
+		case *ast.UnaryExpr:
+			if x.Op == token.AND {
+				set(x.X, nil)
+			}
+		case *ast.SelectorExpr:
+			if sel := a.info.Selections[x]; sel != nil {
+				if fn, ok := sel.Obj().(*types.Func); ok && fn.Signature().Recv() != nil {
+					_, ptr := types.Unalias(fn.Signature().Recv().Type()).(*types.Pointer)
+					_, already := types.Unalias(sel.Recv()).(*types.Pointer)
+					if ptr && !already {
+						set(x.X, nil)
+					}
+				}
+			}
+		case *ast.FuncType:
+			for _, fields := range []*ast.FieldList{x.Params, x.Results} {
+				if fields != nil {
+					for _, f := range fields.List {
+						for _, id := range f.Names {
+							set(id, nil)
+						}
+					}
+				}
+			}
+		case *ast.FuncDecl:
+			if x.Recv != nil {
+				for _, f := range x.Recv.List {
+					for _, id := range f.Names {
+						set(id, nil)
+					}
 				}
 			}
 		case *ast.IncDecStmt:
@@ -128,14 +185,30 @@ func (a *checker) view(e ast.Expr) *types.Package {
 	}
 	return nil
 }
-func (a *checker) entry(c *ast.CallExpr) bool {
-	o := a.object(c.Fun)
-	if o == nil || !generated(o.Pkg()) || a.view(c) != o.Pkg() {
-		return false
+func exactType(t types.Type, pkg *types.Package, name string) bool {
+	n, ok := types.Unalias(t).(*types.Named)
+	return ok && n.Obj().Pkg() == pkg && n.Obj().Name() == name
+}
+func coreType(t types.Type, name string) bool {
+	n, ok := types.Unalias(t).(*types.Named)
+	return ok && n.Obj().Pkg() != nil && n.Obj().Pkg().Path() == core && n.Obj().Name() == name
+}
+func (a *checker) entry(c *ast.CallExpr) (bool, bool) {
+	fn, ok := a.object(a.resolve(c.Fun)).(*types.Func)
+	if !ok || !generated(fn.Pkg()) || fn.Pkg().Scope().Lookup(fn.Name()) != fn || a.view(c) != fn.Pkg() {
+		return false, false
 	}
-	n := named(named(a.info.TypeOf(c)).TypeArgs().At(0)).Obj().Name()
-	name := strings.TrimSuffix(n, "View") + "s"
-	return o.Name() == name || o.Name() == name+"Tx"
+	base := strings.TrimSuffix(named(named(a.info.TypeOf(c)).TypeArgs().At(0)).Obj().Name(), "View")
+	plural := base + "s"
+	if v := meta(fn.Pkg(), base+"QueryName"); v != nil && v.Val().Kind() == constant.String {
+		plural = constant.StringVal(v.Val())
+	}
+	params := fn.Signature().Params()
+	if params.Len() == 0 {
+		return false, false
+	}
+	tx := fn.Name() == plural+"Tx" && params.Len() == 1 && coreType(params.At(0).Type(), "WriteTx")
+	return tx || fn.Name() == plural && coreType(params.At(0).Type(), "Snapshot"), tx
 }
 
 type plan struct {
@@ -151,9 +224,9 @@ func (a *checker) plan(e ast.Expr, depth int) plan {
 	if !ok {
 		return plan{}
 	}
-	if a.entry(c) {
+	if ok, tx := a.entry(c); ok {
 		p := plan{known: true}
-		if strings.HasSuffix(a.object(c.Fun).Name(), "Tx") {
+		if tx {
 			p.tx = c.Args[0]
 		}
 		return p
@@ -267,6 +340,9 @@ func (a *checker) txOf(e ast.Expr) ast.Expr {
 	if typeIs(a.info.TypeOf(e), "WriteTx") {
 		return e
 	}
+	if tx := a.collectionTx[a.object(a.resolve(e))]; tx != nil {
+		return tx
+	}
 	if c, ok := a.resolve(e).(*ast.CallExpr); ok {
 		m, r := a.method(c)
 		if m == "Table" && typeIs(a.info.TypeOf(r), "WriteTx") {
@@ -297,15 +373,22 @@ func generatedMutation(obj types.Object) bool {
 	if !ok || !generated(fn.Pkg()) || fn.Pkg().Scope().Lookup(fn.Name()) != fn {
 		return false
 	}
-	if fn.Name() != "RegisterSchema" {
-		return strings.HasPrefix(fn.Name(), "Put") || strings.HasPrefix(fn.Name(), "Delete")
-	}
 	sig := fn.Signature()
-	if sig.Params().Len() != 1 || sig.Results().Len() != 1 {
+	params := sig.Params()
+	if sig.Results().Len() != 1 || !types.Identical(sig.Results().At(0).Type(), types.Universe.Lookup("error").Type()) || params.Len() == 0 || !coreType(params.At(0).Type(), "WriteTx") {
 		return false
 	}
-	tx, ok := types.Unalias(sig.Params().At(0).Type()).(*types.Named)
-	return ok && typeIs(tx, "WriteTx") && types.Identical(sig.Results().At(0).Type(), types.Universe.Lookup("error").Type())
+	if fn.Name() == "RegisterSchema" {
+		return params.Len() == 1
+	}
+	if params.Len() != 2 {
+		return false
+	}
+	if n, ok := strings.CutPrefix(fn.Name(), "Put"); ok && n != "" {
+		return exactType(params.At(1).Type(), fn.Pkg(), n)
+	}
+	n, ok := strings.CutPrefix(fn.Name(), "Delete")
+	return ok && n != "" && exactType(params.At(1).Type(), fn.Pkg(), n+"Key")
 }
 
 func (a *checker) guard(body ast.Node, target ast.Expr, db bool) {

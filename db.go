@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"github.com/mayahiro/aether-go/internal/chunk"
-	"github.com/mayahiro/aether-go/internal/graph"
+
 	"github.com/mayahiro/aether-go/internal/prolly"
 	"github.com/mayahiro/aether-go/internal/storage"
 )
@@ -88,7 +88,10 @@ type physicalFile struct {
 }
 
 func (db *DB) generation(s *storage.Store, names map[string]Hash32) *generation {
-	g := &generation{owner: db.physicalFile, store: s, names: names}
+	return db.generationWithOwner(db.physicalFile, s, names)
+}
+func (db *DB) generationWithOwner(owner *physicalFile, s *storage.Store, names map[string]Hash32) *generation {
+	g := &generation{owner: owner, store: s, names: names}
 	if s.Flags&1 != 0 {
 		r := db.source()
 		if r != nil && r.ID() == s.Meta.Remote {
@@ -213,7 +216,9 @@ func (db *DB) Close() error {
 	db.closeOnce.Do(func() {
 		db.jobMu.Lock()
 		db.batches.mu.Lock()
+		db.fetch.mu.Lock()
 		db.closing.Store(true)
+		db.fetch.mu.Unlock()
 		db.batches.mu.Unlock()
 		if db.stop != nil {
 			db.stop()
@@ -227,9 +232,16 @@ func (db *DB) Close() error {
 		db.analytics.shutdown()
 		db.writer.Lock()
 		defer db.writer.Unlock()
-		if g := db.current.Load(); g != nil && !db.recovery.Load() {
-			db.closeErr = db.flushLocked(context.Background(), g)
+		for g := db.current.Load(); g != nil && !db.recovery.Load(); g = db.current.Load() {
+			out := db.flushOnce(context.Background(), g)
+			db.closeErr = errors.Join(db.closeErr, out.corruptErr, baseCause(out.abortErr))
+			if out.abortErr != nil || !out.progressed {
+				break
+			}
 		}
+		db.fetch.stageLock.Lock()
+		db.fetch.stage = nil
+		db.fetch.stageLock.Unlock()
 		if g := db.current.Load(); g != nil && !db.recovery.Load() {
 			db.closeErr = errors.Join(db.closeErr, db.syncLocked(g))
 		}
@@ -489,13 +501,13 @@ func (db *DB) branch(name, from string, h Hash32, at bool) error {
 			}
 		}
 	}
-	return db.publishBranch(g, &storage.Stage{Base: g.store}, name, h, db.durability, checkHead)
+	return db.publishBranch(context.Background(), g, &storage.Stage{Base: g.store}, name, h, db.durability, checkHead)
 }
 
 func (db *DB) publish(g *generation, stage *storage.Stage, name string, h Hash32) error {
-	return db.publishBranch(g, stage, name, h, db.durability, Hash32{})
+	return db.publishBranch(context.Background(), g, stage, name, h, db.durability, Hash32{})
 }
-func (db *DB) publishBranch(g *generation, stage *storage.Stage, name string, h Hash32, mode Durability, checkHead Hash32) error {
+func (db *DB) publishBranch(ctx context.Context, g *generation, stage *storage.Stage, name string, h Hash32, mode Durability, checkHead Hash32) error {
 	refs, err := prolly.Apply(stage, g.store.Refs, []prolly.Mutation{{Key: []byte(name), Val: h[:], Delete: h == (Hash32{})}})
 	if err != nil {
 		return err
@@ -513,51 +525,78 @@ func (db *DB) publishBranch(g *generation, stage *storage.Stage, name string, h 
 	} else {
 		names[name] = h
 	}
-	return db.persistMode(g, stage, refs, names, mode, checkHead)
+	return baseCause(db.persistMode(ctx, g, stage, refs, names, mode, checkHead, nil, nil))
 }
 func (db *DB) persist(g *generation, stage *storage.Stage, refs Hash32, names map[string]Hash32) error {
-	return db.persistMode(g, stage, refs, names, DurabilityFull, Hash32{})
+	return baseCause(db.persistMode(context.Background(), g, stage, refs, names, DurabilityFull, Hash32{}, nil, nil))
 }
-func (db *DB) persistMode(g *generation, stage *storage.Stage, refs Hash32, names map[string]Hash32, mode Durability, checkHead Hash32) error {
+func (db *DB) persistMode(ctx context.Context, g *generation, stage *storage.Stage, refs Hash32, names map[string]Hash32, mode Durability, checkHead Hash32, pubCh chan struct{}, published *bool) error {
 	if g.store.Generation == math.MaxUint64 {
 		return ErrGenerationOverflow
 	}
-	if err := stage.FinalizeMetadata(); err != nil {
-		return err
-	}
-	if stage.ResolvedMissing() || checkHead != (Hash32{}) {
-		meta := g.store.Meta
-		if stage.Meta != nil {
-			meta = &stage.Meta.Metadata
-		}
-		if stage.ResolvedMissing() {
-			if err := meta.VerifyHeads(stage, names); err != nil {
-				return publicationGraphError(err)
-			}
-		} else if err := graph.NewCache().Verify(stage, checkHead, meta.Skip); err != nil {
-			return publicationGraphError(err)
-		}
-	}
-	nextGen := g.store.Generation + 1
+	generationID := g.store.Generation + 1
 	if mode == DurabilityNormal && g.store.Generation != db.durableGen {
-		if g.store.Generation >= math.MaxUint64-1 {
+		if generationID == math.MaxUint64 {
 			return ErrGenerationOverflow
 		}
-		nextGen++
+		generationID++
 	}
-	s, err := stage.PersistGeneration(db.file, refs, &db.block, nextGen, mode == DurabilityFull)
+	flush := published != nil
+	meta, err := verifyStage(ctx, stage, names, checkHead, flush)
 	if err != nil {
-		db.recovery.Store(true)
 		return err
 	}
-	if mode == DurabilityFull {
-		db.durableGen = s.Generation
+	if !flush {
+		pubCh, err = db.beginPublish(ctx, stage, meta, names)
+		if err != nil {
+			return err
+		}
 	}
-	next := db.generation(s, names)
+	var uninstalled *storage.Store
+	var next *generation
+	started, installed := false, false
+	defer func() {
+		if installed {
+			return
+		}
+		if started {
+			db.markRecovery(pubCh)
+		} else if !flush {
+			db.releasePublish(pubCh)
+		}
+		if next != nil {
+			next.release()
+		} else if uninstalled != nil {
+			uninstalled.Release()
+		}
+	}()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	started = true
+	uninstalled, err = stage.PersistGeneration(db.file, refs, &db.block, generationID, mode == DurabilityFull)
+	if err != nil {
+		return err
+	}
+	next = db.generation(uninstalled, names)
 	if db.checkpoint != nil {
 		db.checkpoint("before-publish")
 	}
+	c := &db.fetch
+	c.mu.Lock()
 	db.current.Swap(next)
+	installed = true
+	if mode == DurabilityFull {
+		db.durableGen = generationID
+	}
+	if flush {
+		*published = true
+		c.flushing = nil
+	}
+	clear(c.quarantined)
+	c.epoch++
+	c.endPublish(pubCh)
+	c.mu.Unlock()
 	g.release()
 	if db.checkpoint != nil {
 		db.checkpoint("before-response")
