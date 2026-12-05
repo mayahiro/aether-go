@@ -25,6 +25,10 @@ import (
 const core = "github.com/mayahiro/aether-go"
 
 func Run(args []string, in io.Reader, out, stderr io.Writer) int {
+	if len(args) > 0 && (args[0] == "-h" || args[0] == "--help" || args[0] == "help") {
+		fmt.Fprint(out, toolHelp)
+		return 0
+	}
 	dump := os.Getenv("AETHER_FUSE_DUMP") == "1"
 	if len(args) > 0 && args[0] == "-aether-fuse-dump" {
 		dump = true
@@ -32,7 +36,8 @@ func Run(args []string, in io.Reader, out, stderr io.Writer) int {
 	}
 	fail := func(e error) int { fmt.Fprintln(stderr, e); return 1 }
 	if len(args) == 0 {
-		return fail(errors.New("aether-fuse: missing tool"))
+		fmt.Fprintln(stderr, "aether-fuse: missing tool\nsee: aether-fuse --help")
+		return 2
 	}
 	tool, args := args[0], args[1:]
 	invoke := func(args []string, out io.Writer) int {
@@ -167,6 +172,34 @@ func Run(args []string, in io.Reader, out, stderr io.Writer) int {
 	}
 	return invoke(expanded, out)
 }
+
+const toolHelp = `Usage: aether-fuse [-aether-fuse-dump] <go-tool> [tool arguments]
+Use as a Go compiler wrapper to specialize generated queries.
+  go build -toolexec=/path/to/aether-fuse ./...
+  go test -race -toolexec=/path/to/aether-fuse ./...
+  AETHER_FUSE_DUMP=1 go build -toolexec=/path/to/aether-fuse ./...
+  go build -toolexec="/path/to/aether-fuse -aether-fuse-dump" ./...
+Dump writes transformed source to stderr. Use -a to force a cached build to run.
+Eligible Where predicates become FusedWhere. Iter, Count, Sum, Avg, Min, Max
+and Search use their Fused* implementations.
+
+Static checks and fixes
+  Full table scan: add Filter(<T>PrimaryKey.EQ/GE/GT/LE/LT(...)) or
+    AllowFullScan() to unbounded iteration and transaction aggregates. Build
+    constraints in one chain or unconditionally in the same block. Conditional
+    filters and loop-carried constraints cannot establish a bound.
+  Mutation during scan: move Put/Delete/SetSchema and generated Put<T>,
+    Delete<T> or RegisterSchema on the scanned transaction outside its range
+    loop or callback. Collect keys or call Copy() on rows, then update.
+  Reentrant DB write: finish the Update/Batch callback before calling Update,
+    Batch, SyncToDisk or Close on the same *DB.
+  Search fields and vector dimensions: use an indexed column for MatchFTS or
+    NearVector. Match fixed array and slice literal lengths to the schema dimension.
+
+Exit codes: 0 success or help, 1 static check or tool launch failure,
+2 missing tool. A child Go tool's exit code is passed through.
+`
+
 func version(line string, digest []byte, full bool) (string, error) {
 	fields := strings.Fields(line)
 	if len(fields) < 3 || fields[0] != "compile" || fields[1] != "version" {
@@ -398,9 +431,13 @@ func analyze(args []string, c config) (map[string][]edit, error) {
 	if _, e := conf.Check(path, fs, files, info); e != nil {
 		return nil, e
 	}
-	a := checker{info: info, fs: fs, aliases: map[types.Object]ast.Expr{}, edits: map[string][]edit{}}
+	a := checker{info: info, fs: fs, aliases: map[types.Object]ast.Expr{}, edits: map[string][]edit{},
+		escaped: map[types.Object]bool{}, querySources: map[types.Object][]ast.Expr{}, queryPlans: map[*ast.Ident]plan{}}
 	for _, f := range files {
 		a.bind(f)
+	}
+	for _, f := range files {
+		a.flow(f, nil)
 	}
 	for _, f := range files {
 		a.inspect(f)

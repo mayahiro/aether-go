@@ -32,7 +32,7 @@ func address(h a.Hash32) any {
 	if h == (a.Hash32{}) {
 		return nil
 	}
-	return hex.EncodeToString(h[:])
+	return h.String()
 }
 func resolve(o *observation, ref string) (a.Hash32, error) {
 	return resolveRef(ref, func(name string) (a.Hash32, error) {
@@ -65,8 +65,7 @@ func resolveRef(ref string, head func(string) (a.Hash32, error), checkCommit fun
 			return h, err
 		}
 	}
-	if raw, err := hex.DecodeString(hexID); err == nil && len(raw) == 32 {
-		id := a.Hash32(raw)
+	if id, err := a.ParseHash32(hexID); err == nil {
 		if err = checkCommit(id); err == nil {
 			if hasBranch {
 				return id, usage("ambiguous reference; use branch: or commit:")
@@ -198,6 +197,22 @@ func inspect(o *observation, x options) (any, error) {
 	state["unidentified"] = unknown
 	return obj{"format": storage.FormatVersion, "flags": o.Flags, "generation": o.Generation, "slots": slots, "branch_count": len(o.Names), "committed_bytes": o.Tail, "uncommitted_tail": uint64(o.Size) - o.Tail, "chunk_kinds": stats, "dead_ratio": ratio, "local_only": o.Flags&1 != 0, "derived": state}, nil
 }
+func verify(o *observation, x options) (any, error) {
+	b := boundaries(o)
+	missing := 0
+	for _, edge := range b {
+		if edge["reason"] == "missing" {
+			missing++
+		}
+	}
+	cut := len(b) - missing
+	result := obj{"generation": o.Generation, "boundaries": b, "missing_count": missing, "history_cut_count": cut}
+	if x.strict && missing != 0 || x.noHistoryCut && cut != 0 {
+		return result, fmt.Errorf("%w (missing=%d, history_cut=%d)", strictBoundary, missing, cut)
+	}
+	return result, nil
+}
+
 func boundaries(o *observation) []obj {
 	out := []obj{}
 	for _, kind := range []byte{2, 3} {

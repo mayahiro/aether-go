@@ -3,9 +3,10 @@ package aether
 import (
 	"context"
 	"errors"
+	"iter"
+
 	"github.com/mayahiro/aether-go/internal/chunk"
 	"github.com/mayahiro/aether-go/internal/prolly"
-	"iter"
 )
 
 // DiffOp describes a change between two stored versions of a key.
@@ -28,10 +29,12 @@ type DiffEntry = prolly.DiffEntry
 // Both addresses must be local commits or declared missing parents in the starting generation.
 // Each iteration pins one generation and reports at most one terminal error.
 func (db *DB) DiffCommits(from, to Hash32) iter.Seq2[DiffEntry, error] {
-	return db.diffCommits(context.Background(), from, to)
+	return db.DiffCommitsContext(context.Background(), from, to)
 }
 
-func (db *DB) diffCommits(ctx context.Context, from, to Hash32) iter.Seq2[DiffEntry, error] {
+// DiffCommitsContext compares the same endpoints as DiffCommits. A nil context yields
+// ErrInvalidQuery. Cancellation yields ctx.Err() once, unless the caller stops iteration.
+func (db *DB) DiffCommitsContext(ctx context.Context, from, to Hash32) iter.Seq2[DiffEntry, error] {
 	return db.diff(ctx, commitEnds(from, to))
 }
 
@@ -49,10 +52,12 @@ func commitEnds(from, to Hash32) diffEnds {
 // DiffBranches resolves both heads anew at the start of each iteration.
 // An uncommitted main denotes the empty tree. Stop iteration to release the reader.
 func (db *DB) DiffBranches(from, to string) iter.Seq2[DiffEntry, error] {
-	return db.diffBranches(context.Background(), from, to)
+	return db.DiffBranchesContext(context.Background(), from, to)
 }
 
-func (db *DB) diffBranches(ctx context.Context, from, to string) iter.Seq2[DiffEntry, error] {
+// DiffBranchesContext resolves both heads at iteration time and observes cancellation
+// during reads. It has the same context and early-stop contract as DiffCommitsContext.
+func (db *DB) DiffBranchesContext(ctx context.Context, from, to string) iter.Seq2[DiffEntry, error] {
 	return db.diff(ctx, branchEnds(from, to))
 }
 func branchEnds(from, to string) diffEnds {

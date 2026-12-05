@@ -14,6 +14,9 @@ type checker struct {
 	info         *types.Info
 	aliases      map[types.Object]ast.Expr
 	collectionTx map[types.Object]ast.Expr
+	escaped      map[types.Object]bool
+	querySources map[types.Object][]ast.Expr
+	queryPlans   map[*ast.Ident]plan
 	edits        map[string][]edit
 	errors       []error
 }
@@ -31,6 +34,7 @@ func (a *checker) object(e ast.Expr) types.Object {
 	return nil
 }
 func (a *checker) bind(f *ast.File) {
+	var ancestors []ast.Node
 	set := func(lhs, rhs ast.Expr) *types.Var {
 		id, ok := ast.Unparen(lhs).(*ast.Ident)
 		if !ok || id.Name == "_" {
@@ -39,6 +43,20 @@ func (a *checker) bind(f *ast.File) {
 		obj, ok := a.info.ObjectOf(id).(*types.Var)
 		if !ok {
 			return nil
+		}
+		if coreType(obj.Type(), "TypedQuery") {
+			if rhs != nil {
+				a.querySources[obj] = append(a.querySources[obj], rhs)
+			}
+			if obj.Parent() == obj.Pkg().Scope() {
+				a.escaped[obj] = true
+			}
+			for _, n := range ancestors {
+				if lit, ok := n.(*ast.FuncLit); ok && obj.Pos() < lit.Pos() {
+					a.escaped[obj] = true
+					break
+				}
+			}
 		}
 		_, namedFunc := types.Unalias(obj.Type()).(*types.Named)
 		_, function := obj.Type().Underlying().(*types.Signature)
@@ -68,7 +86,8 @@ func (a *checker) bind(f *ast.File) {
 			}
 		}
 	}
-	ast.Inspect(f, func(n ast.Node) bool {
+	ast.PreorderStack(f, nil, func(n ast.Node, stack []ast.Node) bool {
+		ancestors = stack
 		switch x := n.(type) {
 		case *ast.AssignStmt:
 			for i, lhs := range x.Lhs {
@@ -87,6 +106,7 @@ func (a *checker) bind(f *ast.File) {
 			set(x.Value, nil)
 		case *ast.UnaryExpr:
 			if x.Op == token.AND {
+				a.escaped[a.object(x.X)] = true
 				set(x.X, nil)
 			}
 		case *ast.SelectorExpr:
@@ -95,6 +115,7 @@ func (a *checker) bind(f *ast.File) {
 					_, ptr := types.Unalias(fn.Signature().Recv().Type()).(*types.Pointer)
 					_, already := types.Unalias(sel.Recv()).(*types.Pointer)
 					if ptr && !already {
+						a.escaped[a.object(x.X)] = true
 						set(x.X, nil)
 					}
 				}
@@ -214,13 +235,23 @@ func (a *checker) entry(c *ast.CallExpr) (bool, bool) {
 type plan struct {
 	known, bound, allow, opaque, search bool
 	tx                                  ast.Expr
+	source                              types.Object
 }
 
-func (a *checker) plan(e ast.Expr, depth int) plan {
-	if depth > 64 {
-		return plan{}
+func (a *checker) plan(e ast.Expr) plan {
+	if id, ok := ast.Unparen(e).(*ast.Ident); ok {
+		if p, found := a.queryPlans[id]; found {
+			return p
+		}
+		if source := a.addressedQuery(id); source != nil {
+			return plan{source: source}
+		}
+		return plan{source: a.info.ObjectOf(id)}
 	}
-	c, ok := a.resolve(e).(*ast.CallExpr)
+	if ptr, ok := ast.Unparen(e).(*ast.StarExpr); ok {
+		return plan{source: a.addressedQuery(ptr.X)}
+	}
+	c, ok := ast.Unparen(e).(*ast.CallExpr)
 	if !ok {
 		return plan{}
 	}
@@ -235,7 +266,7 @@ func (a *checker) plan(e ast.Expr, depth int) plan {
 	if r == nil || a.view(r) == nil {
 		return plan{}
 	}
-	p := a.plan(r, depth+1)
+	p := a.plan(r)
 	switch m {
 	case "AllowFullScan":
 		p.allow = true
@@ -264,10 +295,10 @@ func (a *checker) queryCall(c *ast.CallExpr, m string, r ast.Expr, pkg *types.Pa
 			a.inlineWhere(c, pkg)
 		}
 	case "Iter", "Count", "Sum", "Avg", "Min", "Max", "Search":
-		p := a.plan(r, 0)
+		p := a.plan(r)
 		txAggregate := p.tx != nil && terminal != "Iter" && terminal != "Search"
 		if !p.allow && !p.bound && (!p.known || p.opaque || txAggregate || terminal == "Iter" && !p.search) {
-			a.problem(c, "full table scan requires AllowFullScan() or a physical key constraint")
+			a.problem(c, "full table scan requires AllowFullScan() or a physical key constraint (build constraints in one chain or unconditionally in the same block)")
 			return
 		}
 		if compiled {
@@ -425,7 +456,7 @@ func (a *checker) inspect(f *ast.File) {
 			if c, ok := a.resolve(x.X).(*ast.CallExpr); ok {
 				m, r := a.method(c)
 				if (m == "Iter" || m == "FusedIter") && a.view(r) != nil {
-					a.guard(x.Body, a.plan(r, 0).tx, false)
+					a.guardQuery(x.Body, r)
 				}
 			}
 		case *ast.CallExpr:
@@ -433,7 +464,7 @@ func (a *checker) inspect(f *ast.File) {
 				m, r := a.method(seq)
 				if (m == "Iter" || m == "FusedIter") && a.view(r) != nil {
 					if fn, ok := a.resolve(x.Args[0]).(*ast.FuncLit); ok {
-						a.guard(fn.Body, a.plan(r, 0).tx, false)
+						a.guardQuery(fn.Body, r)
 					}
 				}
 			}
@@ -445,7 +476,7 @@ func (a *checker) inspect(f *ast.File) {
 				a.queryCall(x, m, r, pkg)
 				if m == "Where" && len(x.Args) == 1 {
 					if fn, ok := a.resolve(x.Args[0]).(*ast.FuncLit); ok {
-						a.guard(fn.Body, a.plan(r, 0).tx, false)
+						a.guardQuery(fn.Body, r)
 					}
 				}
 			}

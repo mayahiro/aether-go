@@ -4,9 +4,10 @@ package store
 import (
 	"bytes"
 	"context"
-	aether "github.com/mayahiro/aether-go"
 	"iter"
 	"strings"
+
+	aether "github.com/mayahiro/aether-go"
 )
 
 // AetherDSLVersion identifies the generated query metadata format.

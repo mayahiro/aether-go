@@ -197,6 +197,64 @@ func TestGenerateCheckAndConcurrency(t *testing.T) {
 	}
 }
 
+func TestGeneratedImportsAndModes(t *testing.T) {
+	for _, variant := range []string{"bytes", "no-bytes", "empty"} {
+		t.Run(variant, func(t *testing.T) {
+			dir := t.TempDir()
+			o := Options{In: filepath.Join(dir, "schema.json"), Out: filepath.Join(dir, "store.go"), IR: filepath.Join(dir, "ir.json")}
+			var schema input
+			if err := json.Unmarshal(example(t), &schema); err != nil {
+				t.Fatal(err)
+			}
+			imports := []string{"context"}
+			switch variant {
+			case "empty":
+				schema.Tables, schema.Search = []inputTable{}, []aether.SearchDefinition{}
+			case "no-bytes":
+				schema.Tables[0].Fields = schema.Tables[0].Fields[:1]
+				schema.Search = []aether.SearchDefinition{}
+				imports = append(imports, "iter", "strings")
+			case "bytes":
+				imports = []string{"bytes", "context", "iter", "strings"}
+			}
+			input, err := json.Marshal(schema)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(o.In, input, 0600); err != nil {
+				t.Fatal(err)
+			}
+			lock := filepath.Join(dir, "schema.lock.json")
+			outputs := []string{o.Out, lock, o.IR}
+			for i := range 2 {
+				if err := Generate(o); err != nil {
+					t.Fatal(err)
+				}
+				for _, path := range append(slices.Clone(outputs), lock+".guard") {
+					want := os.FileMode(0o644)
+					if path == lock+".guard" {
+						want = 0o600
+					}
+					info, err := os.Stat(path)
+					if err != nil || info.Mode().Perm() != want {
+						t.Fatal(path, info, err)
+					}
+					if i == 0 && want == 0o644 {
+						if err := os.Chmod(path, 0o600); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+			}
+			src, err := os.ReadFile(o.Out)
+			want := "import (\n\t\"" + strings.Join(imports, "\"\n\t\"") + "\"\n\n\taether \"github.com/mayahiro/aether-go\"\n)"
+			if err != nil || !strings.Contains(string(src), want) {
+				t.Fatalf("expected import group:\n%s\n%v\n%s", want, err, src)
+			}
+		})
+	}
+}
+
 func TestGeneratedWideTable(t *testing.T) {
 	dir := t.TempDir()
 	root, e := filepath.Abs("../..")

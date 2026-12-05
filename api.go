@@ -2,6 +2,7 @@
 package aether
 
 import (
+	"encoding/hex"
 	"errors"
 	"iter"
 	"time"
@@ -14,6 +15,17 @@ import (
 
 // Hash32 identifies a canonical chunk by its unkeyed BLAKE3 digest.
 type Hash32 = chunk.Hash32
+
+// ParseHash32 decodes exactly 64 ASCII hexadecimal digits, including the zero digest.
+func ParseHash32(s string) (Hash32, error) {
+	var h Hash32
+	if len(s) == hex.EncodedLen(len(h)) {
+		if _, err := hex.Decode(h[:], []byte(s)); err == nil {
+			return h, nil
+		}
+	}
+	return Hash32{}, ErrInvalidHash
+}
 
 const (
 	// TargetChunkBytes is the target size of tree nodes.
@@ -29,6 +41,8 @@ const (
 )
 
 var (
+	// ErrInvalidHash indicates that a digest is not exactly 64 hexadecimal digits.
+	ErrInvalidHash = errors.New("aether: expected 64 hexadecimal digits")
 	// ErrAlreadyOpen indicates that another writer owns the file.
 	ErrAlreadyOpen = storage.ErrAlreadyOpen
 	// ErrCorrupt indicates an invalid persistent structure or a missing reference.

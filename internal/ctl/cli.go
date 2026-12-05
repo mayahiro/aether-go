@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -28,81 +29,62 @@ type usage string
 func (e usage) Error() string { return string(e) }
 
 type options struct {
+	spec                                                                                                 *commandSpec
 	cmd, action, db, table, at, branch, from, to, out, kind, definition, model, remote, endpoint, region string
 	limit, keep                                                                                          int
 	duration                                                                                             time.Duration
-	strict, json, all, partial                                                                           bool
+	strict, noHistoryCut, json, all, partial, help                                                       bool
+}
+
+func (x options) commandPath() string {
+	if x.action != "" {
+		return x.cmd + " " + x.action
+	}
+	return x.cmd
 }
 
 func parse(args []string) (options, error) {
 	var x options
-	if len(args) < 1 {
+	explicitHelp := len(args) > 0 && args[0] == "help"
+	if explicitHelp {
+		args = args[1:]
+	}
+	help := explicitHelp || slices.Contains(args, "--help") || slices.Contains(args, "-h")
+	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
+		if help {
+			x.help = true
+			return x, nil
+		}
 		return x, usage("expected a command and database path")
 	}
+	x.spec = namedCommand(commands, args[0])
+	if x.spec == nil {
+		return x, usage("unknown command " + args[0])
+	}
 	x.cmd, args = args[0], args[1:]
-	if x.cmd == "derived" || x.cmd == "sync" {
-		if len(args) < 1 {
-			return x, usage("missing action")
+	if x.spec.actions != nil {
+		if len(args) == 0 || strings.HasPrefix(args[0], "-") {
+			if help {
+				x.help = true
+				return x, nil
+			}
+			return x, usage("expected an action for " + x.cmd)
 		}
+		action := namedCommand(x.spec.actions, args[0])
+		if action == nil {
+			return x, usage("unknown action " + args[0])
+		}
+		x.spec = action
 		x.action, args = args[0], args[1:]
 	}
-	f := flag.NewFlagSet(x.cmd, flag.ContinueOnError)
-	f.SetOutput(io.Discard)
-	str := func(dst *string, name, def string) { f.StringVar(dst, name, def, name) }
-	f.BoolVar(&x.json, "json", false, "JSON output")
-	table := func() { str(&x.table, "table", "") }
-	at := func() { str(&x.at, "at", "main") }
-	def := func() { str(&x.definition, "definition", "") }
-	branch := func() { str(&x.branch, "branch", "main") }
-	switch x.cmd {
-	case "inspect":
-		table()
-		at()
-		def()
-	case "verify":
-		f.BoolVar(&x.strict, "strict", false, "complete closure")
-	case "branches":
-	case "log":
-		branch()
-		f.IntVar(&x.limit, "limit", 20, "maximum commits")
-	case "diff":
-		str(&x.from, "from", "")
-		str(&x.to, "to", "")
-		table()
-		f.IntVar(&x.limit, "limit", 100, "maximum changes")
-	case "export":
-		table()
-		at()
-		str(&x.out, "out", "")
-	case "compact":
-		f.BoolVar(&x.all, "keep-all", false, "retain all history")
-		f.IntVar(&x.keep, "keep-last", 0, "commit count")
-		f.DurationVar(&x.duration, "keep-duration", 0, "history duration")
-	case "derived":
-		if x.action != "rebuild" && x.action != "clean" {
-			return x, usage("expected derived rebuild or clean")
+	if help {
+		if explicitHelp && len(args) != 0 {
+			return x, usage("unexpected arguments after help topic")
 		}
-		table()
-		at()
-		def()
-		if x.action == "rebuild" {
-			str(&x.kind, "kind", "all")
-			str(&x.model, "model", "")
-		}
-	case "sync":
-		if !slices.Contains([]string{"status", "push", "pull"}, x.action) {
-			return x, usage("expected sync status, push or pull")
-		}
-		branch()
-		str(&x.remote, "remote", "")
-		str(&x.endpoint, "endpoint", os.Getenv("AWS_ENDPOINT_URL"))
-		str(&x.region, "region", os.Getenv("AWS_REGION"))
-		if x.action == "pull" {
-			f.BoolVar(&x.partial, "partial", false, "fetch partial history")
-		}
-	default:
-		return x, usage("unknown command " + x.cmd)
+		x.help = true
+		return x, nil
 	}
+	f := x.spec.flagSet(&x)
 	if e := f.Parse(args); e != nil {
 		return x, usage(e.Error())
 	}
@@ -110,33 +92,28 @@ func parse(args []string) (options, error) {
 		return x, usage("expected one database path after flags")
 	}
 	x.db = f.Arg(0)
-	if x.cmd == "derived" && x.action == "clean" && x.table == "" {
-		var scoped bool
-		f.Visit(func(f *flag.Flag) {
-			if f.Name == "at" || f.Name == "definition" || f.Name == "table" {
-				scoped = true
-			}
-		})
-		if scoped {
-			return x, usage("scoped clean requires --table")
+	for _, name := range x.spec.required {
+		if f.Lookup(name).Value.String() == "" {
+			return x, usage("--" + name + " is required")
 		}
 	}
+	set := map[string]bool{}
+	f.Visit(func(v *flag.Flag) { set[v.Name] = true })
 	switch {
-	case x.limit < 0 || x.keep < 0 || x.duration < 0 || x.all && (x.keep > 0 || x.duration > 0):
-		return x, usage("negative or conflicting limit")
-	case x.cmd == "diff" && (x.from == "" || x.to == ""):
-		return x, usage("diff requires --from and --to")
-	case x.cmd == "export" && (x.out == "" || x.table == ""):
-		return x, usage("export requires --out and --table")
-	case x.cmd == "derived" && x.action == "rebuild":
-		if x.table == "" || !slices.Contains([]string{"all", "columnar", "fts", "vector"}, x.kind) || x.kind != "columnar" && x.definition == "" {
-			return x, usage("rebuild requires --table, a valid --kind and a search --definition for indexed kinds")
+	case x.cmd == "derived" && x.action == "clean" && x.table == "" && (set["at"] || set["definition"] || set["table"]):
+		return x, usage("scoped clean requires --table")
+	case x.limit < 0 || x.keep < 0 || x.duration < 0:
+		return x, usage("negative limit or retention")
+	case x.all && (set["keep-last"] || set["keep-duration"]):
+		return x, usage("--keep-all conflicts with --keep-last and --keep-duration")
+	case x.action == "rebuild":
+		if !slices.Contains([]string{"all", "columnar", "fts", "vector"}, x.kind) || x.kind != "columnar" && x.definition == "" {
+			return x, usage("rebuild requires a valid --kind and a search --definition for indexed kinds")
 		}
-	case x.cmd == "sync" && x.remote == "":
-		return x, usage("sync requires --remote")
 	}
 	return x, nil
 }
+
 func (x options) loadDefinition() (*a.SearchDefinition, error) {
 	if x.definition == "" {
 		return nil, nil
@@ -227,7 +204,17 @@ func execute(ctx context.Context, x options) (value any, err error) {
 			return nil, err
 		}
 	}
-	if x.cmd != "compact" && (x.cmd != "sync" || x.action == "status") && x.cmd != "derived" {
+	spec := x.spec
+	if spec == nil {
+		spec = namedCommand(commands, x.cmd)
+		if spec != nil && spec.actions != nil {
+			spec = namedCommand(spec.actions, x.action)
+		}
+	}
+	if spec == nil {
+		return nil, usage("unknown command or action")
+	}
+	if spec.access == readOnly {
 		o, e := storage.Observe(ctx, x.db)
 		if e != nil {
 			return nil, e
@@ -237,12 +224,7 @@ func execute(ctx context.Context, x options) (value any, err error) {
 		case "inspect":
 			return inspect(o, x)
 		case "verify":
-			b := boundaries(o)
-			r := obj{"boundaries": b, "generation": o.Generation}
-			if x.strict && len(b) > 0 {
-				return r, strictBoundary
-			}
-			return r, nil
+			return verify(o, x)
 		case "branches":
 			return branches(o)
 		case "log":
@@ -254,6 +236,7 @@ func execute(ctx context.Context, x options) (value any, err error) {
 		case "sync":
 			return status(ctx, o, x, remote)
 		}
+		return nil, usage("unknown read-only command")
 	}
 	opts := &a.Options{FS: existingFS{}}
 	if x.cmd == "sync" && x.action == "pull" {
@@ -390,7 +373,25 @@ func kind(e error) string {
 }
 func Run(ctx context.Context, args []string, out, stderr io.Writer) int {
 	x, e := parse(args)
-	jsonMode := x.json || slices.Contains(args, "--json") || slices.Contains(args, "-json")
+	if e == nil && x.help {
+		if _, err := io.WriteString(out, helpText(x)); err != nil {
+			return 1
+		}
+		return 0
+	}
+	jsonMode := x.json
+	if e != nil {
+		for _, arg := range args {
+			name, value, explicit := strings.Cut(arg, "=")
+			if name == "--json" || name == "-json" {
+				if !explicit {
+					jsonMode = true
+				} else if enabled, err := strconv.ParseBool(value); err == nil {
+					jsonMode = enabled
+				}
+			}
+		}
+	}
 	var result any
 	if e == nil {
 		result, e = execute(ctx, x)
@@ -404,6 +405,8 @@ func Run(ctx context.Context, args []string, out, stderr io.Writer) int {
 		if errors.As(e, &arg) {
 			code = 2
 			k = "arguments"
+			hint := strings.TrimSpace("aetherctl help " + x.commandPath())
+			e = fmt.Errorf("%w\nsee: %s", e, hint)
 		} else if errors.Is(e, strictBoundary) {
 			code = 3
 		}
@@ -411,6 +414,10 @@ func Run(ctx context.Context, args []string, out, stderr io.Writer) int {
 	}
 	if jsonMode {
 		if json.NewEncoder(out).Encode(state) != nil {
+			return 1
+		}
+	} else if code == 3 {
+		if human(out, state) != nil {
 			return 1
 		}
 	} else if e != nil {

@@ -136,6 +136,31 @@ func get() int64 { return 5 }
 	}
 	write(source, header+good)
 
+	write(source, header+`func plans(s a.Snapshot, tx, other a.WriteTx, cond bool) {
+	q := m.Orders(s)
+	q = q.Filter(m.OrderPrimaryKey.GE("a"))
+	q = q.Filter(m.OrderPrimaryKey.LT("z"))
+	for range q.Where(func(v m.OrderView) bool { return v.Amount() >= 1 }).Iter() {}
+	q = m.Orders(s).AllowFullScan()
+	for range q.Iter() {}
+	var declared a.TypedQuery[m.OrderView]
+	declared = m.Orders(s)
+	declared = declared.Filter(m.OrderPrimaryKey.EQ("a"))
+	for range declared.Iter() {}
+	parent := m.Orders(s).Filter(m.OrderPrimaryKey.EQ("a"))
+	if cond { for range parent.Iter() {} }
+	tq := m.OrdersTx(tx)
+	tq = tq.Filter(m.OrderPrimaryKey.EQ("a"))
+	for range tq.Iter() {}
+	tq = m.OrdersTx(other).AllowFullScan()
+	for range tq.Iter() { m.PutOrder(tx, m.Order{}) }
+}`)
+	linear := must(client, true, "go", "build", tool, ".")
+	if strings.Count(linear, ".FusedIter") != 6 || !strings.Contains(linear, ".FusedWhere") {
+		t.Fatal("incomplete sequential query fusion", linear)
+	}
+	write(source, header+good)
+
 	alt := filepath.Join(d, "alternate-fuse")
 	must(root, false, "go", "build", "-ldflags=-s -w", "-o", alt, "./cmd/aether-fuse")
 	if output := must(client, true, "go", "build", "-x", "-toolexec="+alt, "."); !strings.Contains(output, " -p example.org/app ") {
@@ -169,9 +194,28 @@ func get() int64 { return 5 }
 		{"m.OrdersTx(tx).Min(m.OrderFieldAmount)", "full table scan"},
 		{"m.OrdersTx(tx).FusedMax(m.OrderFieldAmount)", "full table scan"},
 		{"m.OrdersTx(tx).Avg(m.OrderFieldAmount)", "full table scan"},
+		{`q:=m.Orders(s); if cond { q=q.Filter(m.OrderPrimaryKey.EQ("a")) }; for range q.Iter(){}`, "full table scan"},
+		{`q:=m.Orders(s); for range 2 { q=q.Filter(m.OrderPrimaryKey.EQ("a")) }; for range q.Iter(){}`, "full table scan"},
+		{`q:=m.Orders(s); goto skip; q=q.Filter(m.OrderPrimaryKey.EQ("a")); skip: for range q.Iter(){}`, "full table scan"},
+		{`q:=m.Orders(s).Filter(m.OrderPrimaryKey.EQ("a")); q=m.Orders(s); for range q.Iter(){}`, "full table scan"},
+		{`q:=m.Orders(s); fn:=func(){q=m.Orders(s)}; q=q.Filter(m.OrderPrimaryKey.EQ("a")); fn(); for range q.Iter(){}`, "full table scan"},
+		{`q:=m.Orders(s); p:=&q; *p=m.Orders(s); q=q.Filter(m.OrderPrimaryKey.EQ("a")); for range q.Iter(){}`, "full table scan"},
+		{`q:=m.OrdersTx(tx); q=q.Filter(m.OrderPrimaryKey.EQ("a")); for range q.Iter(){m.PutOrder(tx,m.Order{})}`, "generated mutation during scan"},
+		{`q:=m.OrdersTx(tx); if cond {q=m.OrdersTx(other)}; for range q.AllowFullScan().Iter(){m.PutOrder(tx,m.Order{})}`, "generated mutation during scan"},
+		{`q:=m.OrdersTx(tx); if cond {q=m.OrdersTx(other)}; for range q.AllowFullScan().Iter(){m.PutOrder(other,m.Order{})}`, "generated mutation during scan"},
+		{`q:=m.OrdersTx(tx); if cond {q=m.OrdersTx(other)}; copy:=q.Desc(); copy.AllowFullScan().Iter()(func(m.OrderView,error)bool{tx.Delete(nil);return true})`, "mutation during scan"},
+		{`q:=m.OrdersTx(tx); p:=&q; *p=m.OrdersTx(other); for range q.AllowFullScan().Iter(){m.DeleteOrder(other,"a")}`, "generated mutation during scan"},
+		{`q:=m.Orders(s); switch {case cond: q=q.AllowFullScan()}; for range q.Iter(){}`, "full table scan"},
+		{`q:=m.Orders(s); switch any(s).(type){case nil: q=q.AllowFullScan()}; for range q.Iter(){}`, "full table scan"},
+		{`q:=m.Orders(s); select {default: q=q.AllowFullScan()}; for range q.Iter(){}`, "full table scan"},
+		{`q:=m.Orders(s).AllowFullScan(); switch {case cond: q=m.Orders(s); fallthrough; default: for range q.Iter(){}}`, "full table scan"},
+		{`q:=m.Orders(s).AllowFullScan(); for cond { for range q.Iter(){}; q=m.Orders(s) }`, "full table scan"},
+		{`q:=m.Orders(s).AllowFullScan(); fn:=func(){for range q.Iter(){}}; fn()`, "full table scan"},
+		{`q:=m.Orders(s); if cond {q=q.MatchFTS(m.OrderFieldNote,"x")}; for range q.Iter(){}`, "full table scan"},
+		{`q:=m.Orders(s); if cond {q=m.Orders(s)}; q.Count()`, "full table scan"},
 	}
 	for _, tc := range cases {
-		write(source, header+"func bad(s a.Snapshot,d *a.DB,tx a.WriteTx){\n"+tc.body+"\n}\nvar _=m.Order{}\n")
+		write(source, header+"func bad(s a.Snapshot,d *a.DB,tx,other a.WriteTx,cond bool){\n"+tc.body+"\n}\nvar _=m.Order{}\n")
 		out, e := execIn(client, true, "go", "build", tool, ".")
 		if e == nil || !strings.Contains(out, tc.reason) || !regexp.MustCompile(`client.go:4:[0-9]+: aether-fuse:`).MatchString(out) {
 			t.Fatalf("%s: %s %v", tc.body, out, e)

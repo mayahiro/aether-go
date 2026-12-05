@@ -4,7 +4,9 @@ AetherDB はバイト列のキーと値を単一ファイルに保存する組�
 
 `Open` でファイルを開き、`Update` のコールバックで更新し、`View` で読み取ります。`SnapshotAt` で取得したスナップショットは呼び出し側で閉じます。スナップショットから取得したバイト列は読み取り専用で、スナップショットを閉じるまで有効です
 
-`DiffCommits` と `DiffBranches` は、反復開始時に両端を同じ世代で解決し、キーのバイト順で差分を返します。インライン値は生の値を、Blob は32バイトのアドレスと判別フラグを返します。反復が進んだ後も使うバイト列はコピーしてください
+`DiffCommits` と `DiffBranches` は、反復開始時に両端を同じ世代で解決し、キーのバイト順で差分を返します。インライン値は生の値を、Blob は32バイトのアドレスと判別フラグを返します。反復が進んだ後も使うバイト列はコピーしてください。キャンセル可能な差分取得には `db.DiffCommitsContext(ctx, from, to)` または `db.DiffBranchesContext(ctx, from, to)` を使います。nil コンテキストでは `ErrInvalidQuery` を返します。キャンセル後も反復を続けると `ctx.Err()` を 1 回返します。ループを抜けると読み取り参照を直ちに解放します
+
+`Hash32.String()` はダイジェストを小文字 64 桁の 16 進文字列にします。`ParseHash32` は大文字と小文字を受理し、ゼロ値も復号できます。64 桁の 16 進文字列に一致しない入力は `ErrInvalidHash` を返します
 
 `Merge(target, source)` は target、source の順で親を記録します。`WithFastForward()` を指定すると祖先から先端へ直接進み、`WithResolver` で競合の解決方法を指定できます。既定では全競合のキーと値を所有する `*MergeConflictError` を返します。`DeleteBranch` で `main` 以外のブランチを削除できます
 
@@ -30,8 +32,10 @@ Linux、macOS、FreeBSD、OpenBSD、NetBSD、DragonFly BSD の `Open` は DB 本
 
 `Aggregate`、`ProjectColumnar`、`SearchFTS`、`SearchVector`、`HybridQuery` では `QueryTarget{Branch: "main"}` または `QueryTarget{Commit: hash}` で対象を選びます。テーブルで厳密なグループ集計、日本語 BM25、ローカルの AEMB モデルによる埋め込み、ベクトル検索を利用できます。再オープン時に `Options.SearchDefinitions` と `Options.Models` を渡すか、`RegisterSearchDefinition` または問い合わせ固有の定義を使います。結果には評価したコミットと所有された主キーが含まれます。再生成可能な索引は `<path>.derived` に保存します。独自 FS では `DerivedFS` で索引を永続化できます。[検索形式と固定ベクタ](spec/SEARCH.md)
 
-`aether-gen` で型付きの行アクセス、スキーマ移行、Snapshot クエリを生成できます。Go コンパイララッパー `aether-fuse` を有効にすると、クエリを最適化し、全件走査、索引列、トランザクションの使い方を検査します。[スキーマ IR と生成方法](spec/SCHEMA.md)
+`aether-gen` で型付きの行アクセス、スキーマ移行、Snapshot クエリを生成できます。Go ファイル、スキーマロック、任意の IR の権限は `0644` です。`aether-gen --help` にスキーマ、互換性、CI の例があります。Go コンパイララッパー `aether-fuse` を有効にすると、クエリを最適化し、全件走査、索引列、トランザクションの使い方を検査します。同じブロックで無条件に再代入するクエリには、物理キー制約を順に追加できます。`aether-fuse --help` にビルド例と各診断の対処法があります。[スキーマ IR と生成方法](spec/SCHEMA.md)
 
-運用 CLI の形式は `aetherctl <command> [action] [flags] <db>` です。inspect、verify、branches、log、diff、export、compact、derived rebuild/clean、sync status/push/pull を使用できます。診断には書き手を停止した DB または整合したコピーを指定します。読み取り系は未確定末尾を含む本体とサイドカーの内容を保持します。全体の `derived clean` は既存 DB のサイドカーが不在でも成功します。テーブル指定の削除は対象コミットのスキーマから全テーブルの列投影を識別し、そのコミットに未識別の索引があるときは `--definition` を求めます。`--json` を付けると構造化結果を返します。終了コードは成功が 0、実行失敗が 1、引数エラーが 2、厳密検査で宣言済みの履歴・未取得境界が残る場合が 3 です。HTTP トークンと S3 署名用資格情報は環境変数から取得します。`DB.DerivedEntries` は開いているサイドカーの索引キーと対応するコミットアドレスを返します
+運用 CLI の形式は `aetherctl <command> [action] [flags] <db>` です。inspect、verify、branches、log、diff、export、compact、derived rebuild/clean、sync status/push/pull を使用できます。フラグはすべて `<db>` の前に置きます。`aetherctl help` と `aetherctl help <command> [action]` でフラグの制約、アクセス種別、出力項目と例を確認できます。診断には書き手を停止した DB または整合したコピーを指定します。読み取り系は未確定末尾を含む本体とサイドカーの内容を保持します。全体の `derived clean` は既存 DB のサイドカーが不在でも成功します。テーブル指定の削除は対象コミットのスキーマから全テーブルの列投影を識別し、そのコミットに未識別の索引があるときは `--definition` を求めます。HTTP トークンと S3 署名用資格情報は環境変数から取得します。`DB.DerivedEntries` は開いているサイドカーの索引キーと対応するコミットアドレスを返します
+
+`verify --strict` は保持範囲内の未取得チャンクがないこと（`missing_count == 0`）を要求し、履歴圧縮による切断を許容します。`verify --no-history-cut` は `history_cut_count == 0` を要求します。ローカル完全性と全履歴の両方を要求するには `aetherctl verify --strict --no-history-cut --json data.db` を使います。終了コードは成功が 0、実行失敗が 1、引数エラーが 2、指定の検証条件を満たさない場合が 3 です。`--json` は成否を stdout に出力し、stderr は空です。終了コード 3 の出力には `error.kind = "incomplete_closure"`、両方の件数と境界一覧が含まれます。終了コード 3 の人向け表示も stdout に出力します
 
 Go 1.26 以降の標準ライブラリで動作します。1プロセスがファイルを所有し、同じファイルへの更新を直列化します。バイナリ形式とテストベクタは [Core Format](spec/FORMAT.md) にあります

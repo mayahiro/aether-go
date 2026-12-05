@@ -2,9 +2,11 @@ package aether
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"iter"
 	"maps"
 	"slices"
 	"testing"
@@ -13,6 +15,80 @@ import (
 	"github.com/mayahiro/aether-go/internal/chunk"
 	"github.com/mayahiro/aether-go/internal/dst"
 )
+
+func TestRawDiffContext(t *testing.T) {
+	db := openTest(t, dst.New(27))
+	base, err := db.Update("main", func(tx WriteTx) error { return tx.Put([]byte("base"), nil) })
+	requireOK(t, err)
+	requireOK(t, db.Branch("base", "main"))
+	tip, err := db.Update("main", func(tx WriteTx) error {
+		for _, key := range []string{"a", "b"} {
+			if err := tx.Put([]byte(key), []byte(key)); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	requireOK(t, err)
+	for _, rows := range []func(context.Context) iter.Seq2[DiffEntry, error]{
+		func(ctx context.Context) iter.Seq2[DiffEntry, error] { return db.DiffCommitsContext(ctx, base, tip) },
+		func(ctx context.Context) iter.Seq2[DiffEntry, error] {
+			return db.DiffBranchesContext(ctx, "base", "main")
+		},
+	} {
+		var keys []string
+		for row, e := range rows(t.Context()) {
+			requireOK(t, e)
+			if row.Op != DiffAdd || !bytes.Equal(row.Key, row.NewVal) {
+				t.Fatal(row)
+			}
+			keys = append(keys, string(row.Key))
+		}
+		if !slices.Equal(keys, []string{"a", "b"}) {
+			t.Fatal(keys)
+		}
+		g := db.current.Load()
+		refs := g.refs.Load()
+		verifyDiffContext(t, rows)
+		if refs != g.refs.Load() {
+			t.Fatal("diff retained a reader")
+		}
+	}
+}
+
+func TestRawDiffContextPartialPreflightAndCancel(t *testing.T) {
+	f := newCacheFixture(t)
+	parent := f.object(t, chunk.EncodeCommit(Hash32{}, 1, nil), false)
+	root := f.object(t, chunk.EncodeTree(0, []chunk.Item{{Key: []byte("k"), Val: []byte("v")}}), false)
+	tip := f.object(t, chunk.EncodeCommit(root, 2, []Hash32{parent}), true)
+	local := f.object(t, chunk.EncodeCommit(Hash32{}, 3, nil), true)
+	f.install(t, tip, local)
+	for _, pair := range [][2]Hash32{{parent, root}, {root, parent}} {
+		oneDiffError(t, f.db.DiffCommitsContext(t.Context(), pair[0], pair[1]), ErrCommitNotFound)
+	}
+	if len(f.remote.Gets) != 0 {
+		t.Fatal("invalid endpoints caused remote reads", f.remote.Gets)
+	}
+	for _, rows := range []func(context.Context) iter.Seq2[DiffEntry, error]{
+		func(ctx context.Context) iter.Seq2[DiffEntry, error] {
+			return f.db.DiffCommitsContext(ctx, parent, tip)
+		},
+		func(ctx context.Context) iter.Seq2[DiffEntry, error] {
+			return f.db.DiffBranchesContext(ctx, "branch0", "main")
+		},
+	} {
+		ctx, cancel := context.WithCancel(t.Context())
+		f.remote.Before = func(op string) error {
+			if op == "get" {
+				cancel()
+				return ErrRemoteUnavailable
+			}
+			return nil
+		}
+		oneDiffError(t, rows(ctx), context.Canceled)
+		cancel()
+	}
+}
 
 func TestDiffStoredRowsAndLifetimes(t *testing.T) {
 	db := openTest(t, dst.New(27))

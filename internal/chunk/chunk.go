@@ -4,12 +4,33 @@ package chunk
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
-	"github.com/mayahiro/aether-go/internal/record"
+	"fmt"
+	"strings"
 	"unicode/utf8"
+
+	"github.com/mayahiro/aether-go/internal/record"
 )
 
 type Hash32 [32]byte
+
+// String returns the 64 lowercase hexadecimal digits of the digest.
+func (h Hash32) String() string { return hex.EncodeToString(h[:]) }
+
+// Format preserves byte-wise hexadecimal formatting, including width and precision.
+func (h Hash32) Format(s fmt.State, verb rune) {
+	format := fmt.FormatString(s, verb)
+	switch {
+	case verb == 'v' && s.Flag('#'):
+		raw := fmt.Sprintf(format, [32]byte(h))
+		fmt.Fprintf(s, "%T%s", h, strings.TrimPrefix(raw, "[32]uint8"))
+	case verb == 'v' || verb == 's' || verb == 'q':
+		fmt.Fprintf(s, format, h.String())
+	default:
+		fmt.Fprintf(s, format, [32]byte(h))
+	}
+}
 
 const (
 	Leaf byte = iota + 1

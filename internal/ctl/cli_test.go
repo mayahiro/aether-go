@@ -188,7 +188,9 @@ func TestCommandProcess(t *testing.T) {
 	invoke(0, "compact", "--keep-last", "1", "--json", db)
 	invoke(0, "compact", "--keep-duration", "1s", "--json", db)
 	invoke(0, "verify", "--json", db)
-	invoke(3, "verify", "--strict", "--json", db)
+	invoke(0, "verify", "--strict", "--json", db)
+	invoke(3, "verify", "--no-history-cut", "--json", db)
+	invoke(3, "verify", "--strict", "--no-history-cut", "--json", db)
 	legacy := filepath.Join(t.TempDir(), "legacy")
 	owned, err = a.Open(legacy, nil)
 	if err != nil {
@@ -447,7 +449,7 @@ func TestDeclaredHistoryBoundary(t *testing.T) {
 	for _, tc := range []struct {
 		args []string
 		code int
-	}{{[]string{"verify", "--json"}, 0}, {[]string{"verify", "--strict", "--json"}, 3}, {[]string{"log", "--json"}, 0}} {
+	}{{[]string{"verify", "--json"}, 0}, {[]string{"verify", "--strict", "--json"}, 0}, {[]string{"verify", "--no-history-cut", "--json"}, 3}, {[]string{"log", "--json"}, 0}} {
 		out.Reset()
 		if got := Run(ctx, append(tc.args, path), &out, io.Discard); got != tc.code || !strings.Contains(out.String(), "history_cut") {
 			t.Fatal(tc.args, got, out.String())
@@ -456,6 +458,143 @@ func TestDeclaredHistoryBoundary(t *testing.T) {
 	if !bytes.Equal(before, image(t, path)) {
 		t.Fatal("read-only history changed")
 	}
+}
+
+func TestVerifyBoundaryMatrix(t *testing.T) {
+	ctx := t.Context()
+	remote := dst.NewRemote()
+	src, err := a.Open(filepath.Join(t.TempDir(), "source"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	for _, key := range []string{"one", "two"} {
+		if _, err := src.Update("main", func(tx a.WriteTx) error {
+			return tx.Put([]byte(key), bytes.Repeat([]byte(key), 2048))
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := src.Branch("incoming", "main"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := src.Push(ctx, remote, "incoming", a.SyncOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, missing := range []bool{false, true} {
+		for _, cut := range []bool{false, true} {
+			t.Run(fmt.Sprintf("missing=%t/cut=%t", missing, cut), func(t *testing.T) {
+				path := verifyFixture(t, remote, missing, cut)
+				dbBytes, side := image(t, path), image(t, path+".derived")
+				for _, flags := range [][]string{nil, {"--strict"}, {"--no-history-cut"}, {"--strict", "--no-history-cut"}} {
+					want := 0
+					if missing && slices.Contains(flags, "--strict") || cut && slices.Contains(flags, "--no-history-cut") {
+						want = 3
+					}
+					args := append([]string{"verify"}, flags...)
+					run := func(flags ...string) string {
+						t.Helper()
+						argv := append(slices.Clone(args), flags...)
+						var out, stderr bytes.Buffer
+						if code := Run(ctx, append(argv, path), &out, &stderr); code != want || stderr.Len() != 0 {
+							t.Fatalf("%v: code %d, stdout %s, stderr %s", argv, code, &out, &stderr)
+						}
+						if !bytes.Equal(dbBytes, image(t, path)) || !bytes.Equal(side, image(t, path+".derived")) {
+							t.Fatal(argv, "verification changed the DB or sidecar")
+						}
+						return out.String()
+					}
+					m, c := verifyJSONResult(t, run("--json"), missing, cut, want)
+					human := run()
+					containsAll(t, human, "generation", "boundaries", fmt.Sprintf("missing_count  %d", m), fmt.Sprintf("history_cut_count  %d", c))
+					if want == 3 {
+						containsAll(t, human, "incomplete_closure", fmt.Sprintf("missing=%d, history_cut=%d", m, c))
+					}
+				}
+			})
+		}
+	}
+}
+
+func verifyFixture(t *testing.T, remote a.Remote, missing, cut bool) string {
+	t.Helper()
+	ctx := t.Context()
+	path, def := seed(t)
+	db, err := a.Open(path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Update("main", func(tx a.WriteTx) error { return tx.Put([]byte("more"), nil) }); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if cut && Run(ctx, []string{"compact", "--keep-last", "1", path}, io.Discard, io.Discard) != 0 {
+		t.Fatal("compact --keep-last 1")
+	}
+	if missing {
+		db, err = a.Open(path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Pull(ctx, remote, "incoming", a.SyncOptions{Mode: a.SyncPartial}); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if Run(ctx, []string{"derived", "rebuild", "--table", "Order", "--definition", def, path}, io.Discard, io.Discard) != 0 {
+		t.Fatal("build sidecar")
+	}
+	return path
+}
+
+func verifyJSONResult(t *testing.T, output string, missing, cut bool, want int) (int, int) {
+	t.Helper()
+	var reply struct {
+		OK     bool
+		Error  *struct{ Kind, Message string }
+		Result struct {
+			Generation uint64
+			Boundaries []struct {
+				Owner, Target, Reason string
+				Role                  *uint8
+				Slot                  *uint16
+			}
+			Missing *int `json:"missing_count"`
+			Cut     *int `json:"history_cut_count"`
+		}
+	}
+	if err := json.Unmarshal([]byte(output), &reply); err != nil || reply.OK != (want == 0) || (reply.Error != nil) != (want == 3) {
+		t.Fatal(output, err)
+	}
+	r := reply.Result
+	counts := map[string]int{}
+	for _, edge := range r.Boundaries {
+		if edge.Reason != "missing" && edge.Reason != "history_cut" || edge.Role == nil || edge.Slot == nil {
+			t.Fatal(edge)
+		}
+		for _, address := range []string{edge.Owner, edge.Target} {
+			if _, err := a.ParseHash32(address); err != nil {
+				t.Fatal(edge, err)
+			}
+		}
+		counts[edge.Reason]++
+	}
+	if r.Generation == 0 || r.Boundaries == nil || r.Missing == nil || r.Cut == nil ||
+		*r.Missing != counts["missing"] || *r.Cut != counts["history_cut"] ||
+		(*r.Missing > 0) != missing || (*r.Cut > 0) != cut {
+		t.Fatal(output)
+	}
+	if reply.Error != nil {
+		if reply.Error.Kind != "incomplete_closure" {
+			t.Fatal(reply.Error)
+		}
+		containsAll(t, reply.Error.Message, fmt.Sprintf("missing=%d, history_cut=%d", *r.Missing, *r.Cut))
+	}
+	return *r.Missing, *r.Cut
 }
 
 func TestScopedCleanAndModelMismatch(t *testing.T) {
