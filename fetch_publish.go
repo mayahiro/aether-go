@@ -326,6 +326,7 @@ func (db *DB) tryAdmitPending(ctx context.Context, key fetchKey, p chunk.View) (
 			c.mu.Unlock()
 			if len(triage) > 0 {
 				maps.Copy(triage, s.b.chunks)
+				maps.Copy(triage, s.waiting)
 				tmp := newReceived(g.store)
 				_, err = expand(ctx, tmp, key.id, triage)
 				if err == nil && tmp.meta.Target(key.h) {

@@ -111,6 +111,85 @@ func TestFinalizationIsolationWithTriageParent(t *testing.T) {
 		}
 	}
 }
+
+func TestFlushPreservesReadThroughTriageAndWaitingParent(t *testing.T) {
+	f := newCacheFixture(t)
+	rows := TableSchema{TableID: 1, Name: "rows", Fields: []FieldSchema{{Name: "value", Type: FieldInt64}}}
+	extra := TableSchema{TableID: 2, Name: "extra", Fields: rows.Fields}
+	leaf := func(table TableSchema, key string, value int64) chunk.Item {
+		t.Helper()
+		raw, err := (RecordBuilder{Values: []any{value}}).Encode(&table)
+		requireOK(t, err)
+		k := primary(nil, table.TableID, []byte(key))
+		h := f.object(t, chunk.EncodeTree(0, []chunk.Item{{Key: k, Val: raw}}), false)
+		return chunk.Item{Key: k, Hash: h, Count: 1}
+	}
+	node := func(level byte, children ...chunk.Item) chunk.Item {
+		v := chunk.EncodeTree(level, children)
+		return chunk.Item{Key: children[len(children)-1].Key, Hash: f.object(t, v, false), Count: v.Count()}
+	}
+	target := leaf(rows, "a", 42)
+	shared := node(1, target, leaf(rows, "b", 23))
+	sibling := node(1, leaf(extra, "c", 17))
+	mainRoot := node(3, node(2, shared, sibling))
+	sideRoot := node(2, shared, sibling, node(1, leaf(extra, "d", 7)))
+	pull := func(branch string, root chunk.Item, tables ...TableSchema) {
+		t.Helper()
+		schema, err := chunk.EncodeSchema(Schema{Version: 1, Tables: tables})
+		requireOK(t, err)
+		head := f.object(t, chunk.EncodeCommitRoots(Hash32{}, root.Hash, f.object(t, schema, false), 1, nil), false)
+		f.remote.Refs[branch] = RefState{Commit: &head, Version: fmt.Sprintf("%032x", 1), ETag: "\"v\""}
+		_, err = f.db.Pull(t.Context(), f.remote, branch, SyncOptions{Mode: SyncPartial})
+		requireOK(t, err)
+	}
+	checkRow := func(db *DB, branch string, table TableSchema, key string, want int64) {
+		t.Helper()
+		err := db.View(branch, func(s Snapshot) error {
+			c, err := s.Table(table.TableID)
+			if err != nil {
+				return err
+			}
+			row, ok, err := c.Get([]byte(key))
+			if err != nil {
+				return err
+			}
+			if !ok {
+				return fmt.Errorf("missing row %q", key)
+			}
+			value, present, err := row.Int64(0)
+			if err == nil && (!present || value != want) {
+				return fmt.Errorf("row %q: value %d, present %t, want %d", key, value, present, want)
+			}
+			return err
+		})
+		requireOK(t, err)
+	}
+
+	pull("main", mainRoot, rows)
+	pull("side", sideRoot, rows, extra)
+	checkRow(f.db, "side", rows, "b", 23)
+	checkRow(f.db, "side", extra, "c", 17)
+	requireOK(t, f.db.DeleteBranch("side"))
+	_, err := f.db.Compact(t.Context(), RetentionPolicy{})
+	requireOK(t, err)
+	if f.remote.Gets[shared.Hash] != 1 || f.remote.Gets[target.Hash] != 0 {
+		t.Fatal("expected only the shared parent to have been fetched on the target path")
+	}
+	checkRow(f.db, "main", rows, "a", 42)
+	if f.remote.Gets[shared.Hash] != 1 || f.remote.Gets[target.Hash] != 1 {
+		t.Fatal("expected the target to be fetched through the cached parent")
+	}
+
+	f.remote.Before = func(string) error { return ErrRemoteUnavailable }
+	wantErr(t, f.db.FlushCache(t.Context()), ErrCorruptChunk)
+	requireOK(t, f.db.FlushCache(t.Context()))
+	requireOK(t, f.db.Close())
+	offline, err := Open("db", &Options{FS: f.fs})
+	requireOK(t, err)
+	defer offline.Close()
+	checkRow(offline, "main", rows, "a", 42)
+}
+
 func TestFlushSelectionBoundsAndResumption(t *testing.T) {
 	for _, badCount := range []int{1, 3} {
 		for _, interrupt := range []int{0, 2, 5} {
