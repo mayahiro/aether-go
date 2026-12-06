@@ -31,9 +31,9 @@ func (e usage) Error() string { return string(e) }
 type options struct {
 	spec                                                                                                 *commandSpec
 	cmd, action, db, table, at, branch, from, to, out, kind, definition, model, remote, endpoint, region string
-	limit, keep                                                                                          int
+	limit, keep, concurrency                                                                             int
 	duration                                                                                             time.Duration
-	strict, noHistoryCut, json, all, partial, help                                                       bool
+	strict, noHistoryCut, json, all, partial, help, preserveHistory                                      bool
 }
 
 func (x options) commandPath() string {
@@ -99,7 +99,17 @@ func parse(args []string) (options, error) {
 	}
 	set := map[string]bool{}
 	f.Visit(func(v *flag.Flag) { set[v.Name] = true })
+	if x.cmd == "sync" {
+		if !set["endpoint"] {
+			x.endpoint = os.Getenv("AWS_ENDPOINT_URL")
+		}
+		if !set["region"] {
+			x.region = os.Getenv("AWS_REGION")
+		}
+	}
 	switch {
+	case x.concurrency < 0:
+		return x, usage("--concurrency must be nonnegative")
 	case x.cmd == "derived" && x.action == "clean" && x.table == "" && (set["at"] || set["definition"] || set["table"]):
 		return x, usage("scoped clean requires --table")
 	case x.limit < 0 || x.keep < 0 || x.duration < 0:
@@ -127,12 +137,15 @@ func (x options) loadDefinition() (*a.SearchDefinition, error) {
 	return &d, e
 }
 
-type bearer struct{ token string }
+type bearer struct {
+	token     string
+	transport http.RoundTripper
+}
 
 func (b bearer) RoundTrip(r *http.Request) (*http.Response, error) {
 	r = r.Clone(r.Context())
 	r.Header.Set("Authorization", "Bearer "+b.token)
-	return http.DefaultTransport.RoundTrip(r)
+	return b.transport.RoundTrip(r)
 }
 func (x options) client() (a.Remote, error) {
 	u, e := url.Parse(x.remote)
@@ -148,11 +161,11 @@ func (x options) client() (a.Remote, error) {
 		if endpoint == "" {
 			endpoint = "https://s3." + region + ".amazonaws.com"
 		}
-		return s3remote.NewClient(s3remote.Config{Endpoint: endpoint, Region: region, Bucket: u.Host, Prefix: strings.TrimPrefix(u.Path, "/"), PathStyle: x.endpoint != "", Credentials: s3remote.Credentials{AccessKeyID: os.Getenv("AWS_ACCESS_KEY_ID"), SecretAccessKey: os.Getenv("AWS_SECRET_ACCESS_KEY"), SessionToken: os.Getenv("AWS_SESSION_TOKEN")}})
+		return s3remote.NewClient(s3remote.Config{Endpoint: endpoint, Region: region, Bucket: u.Host, Prefix: strings.TrimPrefix(u.Path, "/"), PathStyle: x.endpoint != "", HeadConcurrency: x.concurrency, Credentials: s3remote.Credentials{AccessKeyID: os.Getenv("AWS_ACCESS_KEY_ID"), SecretAccessKey: os.Getenv("AWS_SECRET_ACCESS_KEY"), SessionToken: os.Getenv("AWS_SESSION_TOKEN")}})
 	}
 	var cfg httpcas.Config
 	if token := os.Getenv("AETHER_REMOTE_TOKEN"); token != "" {
-		cfg.HTTPClient = &http.Client{Transport: bearer{token}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+		cfg.HTTPClient = &http.Client{Transport: bearer{token, protocol.PooledTransport(http.DefaultTransport, x.concurrency)}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	}
 	return httpcas.NewClient(x.remote, cfg)
 }
@@ -254,10 +267,10 @@ func execute(ctx context.Context, x options) (value any, err error) {
 		return runDerived(ctx, db, x)
 	case "sync":
 		var result a.SyncResult
+		opts := a.SyncOptions{Concurrency: x.concurrency, PreserveHistoryBoundaries: x.preserveHistory}
 		if x.action == "push" {
-			result, e = db.Push(ctx, remote, x.branch, a.SyncOptions{})
+			result, e = db.Push(ctx, remote, x.branch, opts)
 		} else {
-			var opts a.SyncOptions
 			if x.partial {
 				opts.Mode = a.SyncPartial
 			}

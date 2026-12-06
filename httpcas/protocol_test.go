@@ -23,6 +23,22 @@ import (
 type roundTrip func(*http.Request) (*http.Response, error)
 
 func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestDefaultConnectionPool(t *testing.T) {
+	original := http.DefaultTransport
+	base := &http.Transport{MaxIdleConnsPerHost: 1, MaxIdleConns: 10}
+	http.DefaultTransport = base
+	defer func() { http.DefaultTransport = original }()
+	c, err := NewClient("https://cas.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr, ok := c.http.Transport.(*http.Transport)
+	if !ok || tr == base || tr.MaxIdleConnsPerHost < 64 || tr.MaxIdleConns < 128 || base.MaxIdleConnsPerHost != 1 {
+		t.Fatal("HTTP CAS pool configuration")
+	}
+}
+
 func TestCASProtocolVector(t *testing.T) {
 	p, e := os.ReadFile("../spec/vectors/cas_protocol_v1.json")
 	if e != nil {

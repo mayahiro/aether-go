@@ -4,7 +4,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"os"
 	"slices"
 	"strings"
 )
@@ -46,8 +45,13 @@ func branchFlag(f *flag.FlagSet, x *options) {
 func remoteFlags(f *flag.FlagSet, x *options) {
 	branchFlag(f, x)
 	f.StringVar(&x.remote, "remote", "", "CAS URL (https://host/path or s3://bucket/prefix). Supply credentials through the environment")
-	f.StringVar(&x.endpoint, "endpoint", os.Getenv("AWS_ENDPOINT_URL"), "S3 endpoint URL (AWS_ENDPOINT_URL, otherwise the regional AWS endpoint)")
-	f.StringVar(&x.region, "region", os.Getenv("AWS_REGION"), "S3 signing region (AWS_REGION, otherwise us-east-1). For R2 set AWS_REGION=auto")
+	f.StringVar(&x.endpoint, "endpoint", "", "S3 endpoint URL (AWS_ENDPOINT_URL, otherwise the regional AWS endpoint)")
+	f.StringVar(&x.region, "region", "", "S3 signing region (AWS_REGION, otherwise us-east-1). For R2 set AWS_REGION=auto")
+}
+
+func transferFlags(f *flag.FlagSet, x *options) {
+	remoteFlags(f, x)
+	f.IntVar(&x.concurrency, "concurrency", 0, "Max concurrent chunk transfers (0 uses default 16, >= 0)")
 }
 
 var commands = []commandSpec{
@@ -104,10 +108,11 @@ var commands = []commandSpec{
 		{name: "status", summary: "Compare local and remote heads (--partial is pull-only)", access: readOnly,
 			flags: remoteFlags, required: []string{"remote"}, result: "local_head, remote_head, ahead, behind, boundaries, pending_cas, optional reason", example: "--remote s3://bucket/data"},
 		{name: "push", summary: "Publish local branch state (--partial is pull-only, exit 2 on push)", access: writes,
-			flags: remoteFlags, required: []string{"remote"}, result: "branch, local_head, operation_id", example: "--remote s3://bucket/data"},
+			flags: transferFlags, required: []string{"remote"}, result: "branch, local_head, operation_id", example: "--remote s3://bucket/data"},
 		{name: "pull", summary: "Fetch remote state, validating the remote before creating an absent DB", access: creates,
 			flags: func(f *flag.FlagSet, x *options) {
-				remoteFlags(f, x)
+				transferFlags(f, x)
+				f.BoolVar(&x.preserveHistory, "preserve-history-boundaries", false, "Keep existing retention history_cut boundaries during a full pull")
 				f.BoolVar(&x.partial, "partial", false, "Fetch partial history and declare missing edges (pull only)")
 			}, required: []string{"remote"}, result: "branch, local_head, operation_id", example: "--remote s3://bucket/data"},
 	}},

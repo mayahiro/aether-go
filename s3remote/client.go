@@ -41,7 +41,7 @@ type Config struct {
 	RemoteID aether.Hash32
 	// HTTPClient performs signed requests.
 	HTTPClient *http.Client
-	// HeadConcurrency bounds concurrent existence probes. Zero selects 16.
+	// HeadConcurrency bounds parallel existence probes and publication reads. Zero selects 16.
 	HeadConcurrency int
 }
 
@@ -52,6 +52,8 @@ type Client struct {
 	id       aether.Hash32
 	verifyMu sync.Mutex
 	verified *graph.Cache
+	store    protocol.ChunkStore
+	putCache chunkCache
 }
 
 // NewClient configures a signed remote without performing network I/O.
@@ -65,10 +67,10 @@ func NewClient(c Config) (*Client, error) {
 	}
 	c.Prefix = strings.Trim(c.Prefix, "/")
 	if c.HeadConcurrency == 0 {
-		c.HeadConcurrency = 16
+		c.HeadConcurrency = protocol.DefaultConcurrency
 	}
 	if c.HTTPClient == nil {
-		c.HTTPClient = http.DefaultClient
+		c.HTTPClient = protocol.DefaultHTTPClient(c.HeadConcurrency)
 	}
 	// Signed requests must never be redirected with a session token to another host.
 	client := *c.HTTPClient
@@ -128,7 +130,7 @@ func (c *Client) bucket(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	protocol.DrainClose(resp.Body)
 	if resp.StatusCode != 200 {
 		return protocol.StatusError(resp.StatusCode)
 	}
@@ -141,51 +143,24 @@ func (c *Client) MissingChunks(ctx context.Context, hashes []aether.Hash32) ([]a
 	if err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
 	missing := make([]bool, len(ids))
-	jobs := make(chan int)
-	var wg sync.WaitGroup
-	var once sync.Once
-	var failure error
-	for range min(c.cfg.HeadConcurrency, len(ids)) {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for i := range jobs {
-				resp, err := c.request(ctx, "HEAD", chunkKey(ids[i]), nil, nil, true)
-				if err == nil {
-					resp.Body.Close()
-					switch resp.StatusCode {
-					case 200:
-					case 404:
-						missing[i] = true
-					default:
-						err = protocol.StatusError(resp.StatusCode)
-					}
-				}
-				if err != nil {
-					once.Do(func() { failure = err; cancel() })
-					return
-				}
-			}
-		}()
-	}
-loop:
-	for i := range ids {
-		select {
-		case jobs <- i:
-		case <-ctx.Done():
-			break loop
+	err = protocol.Parallel(ctx, len(ids), c.cfg.HeadConcurrency, func(ctx context.Context, i int) error {
+		resp, err := c.request(ctx, "HEAD", chunkKey(ids[i]), nil, nil, true)
+		if err != nil {
+			return err
 		}
-	}
-	close(jobs)
-	wg.Wait()
-	if failure != nil {
-		return nil, failure
-	}
-	if ctx.Err() != nil {
-		return nil, ctx.Err()
+		protocol.DrainClose(resp.Body)
+		switch resp.StatusCode {
+		case 200:
+		case 404:
+			missing[i] = true
+		default:
+			return protocol.StatusError(resp.StatusCode)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	var out []aether.Hash32
 	for i, b := range missing {
@@ -203,6 +178,10 @@ loop:
 
 // GetChunk retrieves and verifies an immutable object.
 func (c *Client) GetChunk(ctx context.Context, h aether.Hash32) ([]byte, error) {
+	return c.getChunk(ctx, h, nil)
+}
+
+func (c *Client) getChunk(ctx context.Context, h aether.Hash32, budget *prefetchBudget) ([]byte, error) {
 	if h == (aether.Hash32{}) {
 		return nil, aether.ErrCorruptChunk
 	}
@@ -210,7 +189,9 @@ func (c *Client) GetChunk(ctx context.Context, h aether.Hash32) ([]byte, error) 
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		protocol.DrainClose(resp.Body)
+	}
 	if resp.StatusCode == 404 {
 		if err = c.bucket(ctx); err != nil {
 			return nil, err
@@ -220,7 +201,20 @@ func (c *Client) GetChunk(ctx context.Context, h aether.Hash32) ([]byte, error) 
 	if resp.StatusCode != 200 {
 		return nil, protocol.StatusError(resp.StatusCode)
 	}
-	p, err := protocol.Body(resp.Body, 16+aether.MaxBlobBytes)
+	defer protocol.DrainClose(resp.Body)
+	limit := int64(16 + aether.MaxBlobBytes)
+	if budget != nil {
+		if resp.ContentLength > limit {
+			return nil, aether.ErrCorruptChunk
+		}
+		if resp.ContentLength > 0 {
+			limit = resp.ContentLength
+		}
+		if !budget.reserve(limit) {
+			return nil, nil
+		}
+	}
+	p, err := protocol.Body(resp.Body, limit)
 	if errors.Is(err, protocol.ErrTooLarge) {
 		return nil, aether.ErrCorruptChunk
 	}
@@ -230,6 +224,10 @@ func (c *Client) GetChunk(ctx context.Context, h aether.Hash32) ([]byte, error) 
 	if err = protocol.ValidateChunk(h, p); err != nil {
 		return nil, err
 	}
+	if budget != nil {
+		budget.release(limit - int64(len(p)))
+	}
+	c.putCache.add(h, p)
 	return p, nil
 }
 
@@ -242,15 +240,19 @@ func (c *Client) PutChunk(ctx context.Context, h aether.Hash32, p []byte) error 
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	protocol.DrainClose(resp.Body)
 	switch resp.StatusCode {
 	case 200, 201:
-		return nil
+		c.putCache.add(h, p)
 	case 409, 412:
-		_, err = c.GetChunk(ctx, h)
-		return err
+		if _, err := c.GetChunk(ctx, h); err != nil {
+			return err
+		}
+	default:
+		return protocol.StatusError(resp.StatusCode)
 	}
-	return protocol.StatusError(resp.StatusCode)
+	protocol.ConfirmPut(ctx, h, &c.store)
+	return nil
 }
 
 // GetRef retrieves a reference or its deletion marker.
@@ -264,7 +266,9 @@ func (c *Client) GetRef(ctx context.Context, branch string) (aether.RefState, er
 	if err != nil {
 		return zero, err
 	}
-	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		protocol.DrainClose(resp.Body)
+	}
 	if resp.StatusCode == 404 {
 		if err = c.bucket(ctx); err != nil {
 			return zero, err
@@ -274,19 +278,13 @@ func (c *Client) GetRef(ctx context.Context, branch string) (aether.RefState, er
 	if resp.StatusCode != 200 {
 		return zero, protocol.StatusError(resp.StatusCode)
 	}
+	defer protocol.DrainClose(resp.Body)
 	p, err := protocol.Body(resp.Body, 8192)
 	if err != nil {
 		return zero, err
 	}
 	return protocol.ReadRef(p, resp.Header.Get("ETag"))
 }
-
-type objectReader struct {
-	ctx context.Context
-	c   *Client
-}
-
-func (r objectReader) Borrow(h aether.Hash32) (chunk.View, error) { return r.c.GetChunk(r.ctx, h) }
 
 // CompareAndSwapRef publishes an object using the signed conditional header.
 func (c *Client) CompareAndSwapRef(ctx context.Context, branch string, u aether.RefUpdate) (aether.RefState, error) {
@@ -316,16 +314,13 @@ func (c *Client) CompareAndSwapRef(ctx context.Context, branch string, u aether.
 		return cur, &aether.RefConflictError{Current: cur}
 	}
 	if u.NextCommit != nil {
-		r := objectReader{ctx, c}
-		c.verifyMu.Lock()
-		err = c.verified.Verify(r, *u.NextCommit, nil)
-		c.verifyMu.Unlock()
-		if err == nil && cur.Commit != nil {
-			var ok bool
-			ok, err = graph.Ancestor(r, *cur.Commit, *u.NextCommit)
-			if err == nil && !ok {
-				err = aether.ErrCorruptChunk
-			}
+		if proof, ok := protocol.MatchVerifiedCAS(ctx, &c.store, c.id, branch, cur, u); ok {
+			err = protocol.Parallel(ctx, len(proof.VerifyOnly), c.cfg.HeadConcurrency, func(ctx context.Context, i int) error {
+				_, err := c.GetChunk(ctx, proof.VerifyOnly[i])
+				return err
+			})
+		} else {
+			err = c.verifyCandidate(ctx, cur.Commit, *u.NextCommit)
 		}
 		if err != nil {
 			if errors.Is(err, chunk.ErrCorrupt) {
@@ -344,7 +339,7 @@ func (c *Client) CompareAndSwapRef(ctx context.Context, branch string, u aether.
 	if err != nil {
 		return zero, err
 	}
-	defer resp.Body.Close()
+	protocol.DrainClose(resp.Body)
 	switch resp.StatusCode {
 	case 200, 201:
 		return protocol.ReadRef(p, resp.Header.Get("ETag"))

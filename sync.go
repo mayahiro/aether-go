@@ -1,6 +1,7 @@
 package aether
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/binary"
@@ -39,6 +40,11 @@ type SyncOptions struct {
 	Recreate bool
 	// MaxRetries bounds CAS retries. Zero selects five.
 	MaxRetries int
+	// Concurrency limits simultaneous chunk transfers. Zero selects 16, one is serial,
+	// and negative values are invalid.
+	Concurrency int
+	// PreserveHistoryBoundaries keeps local retention cuts during a full Pull or Sync.
+	PreserveHistoryBoundaries bool
 	// Resolver and RowResolver select independent merge policies.
 	Resolver    ConflictResolver
 	RowResolver RowResolver
@@ -222,7 +228,7 @@ func (db *DB) synchronize(ctx context.Context, r Remote, branch string, o SyncOp
 	if !chunk.ValidName([]byte(branch)) {
 		return result, ErrInvalidBranchName
 	}
-	if o.Mode > SyncPartial || o.MaxRetries < 0 {
+	if o.Mode > SyncPartial || o.MaxRetries < 0 || o.Concurrency < 0 {
 		return result, protocol.ErrProtocol
 	}
 	if o.MaxRetries == 0 {
@@ -278,6 +284,20 @@ func (db *DB) synchronize(ctx context.Context, r Remote, branch string, o SyncOp
 	return result, ErrRefConflict
 }
 
+func (s syncRun) needsFetch(flags uint64) bool {
+	if s.opts.Mode == SyncFull && s.opts.PreserveHistoryBoundaries {
+		return flags&1 != 0
+	}
+	return flags != 0
+}
+
+func (s syncRun) fullDepth() fetchDepth {
+	if s.opts.PreserveHistoryBoundaries {
+		return fetchGraph
+	}
+	return restoreGraph
+}
+
 func (s syncRun) step(ctx context.Context, g *generation, res SyncResult) (SyncResult, error) {
 	cur, local := res.Remote, res.LocalHead
 	remote := Hash32{}
@@ -304,14 +324,14 @@ func (s syncRun) step(ctx context.Context, g *generation, res SyncResult) (SyncR
 	if s.direction != push && partial && b.meta.Flags()&1 != 0 && b.meta.Remote != s.r.ID() {
 		return res, ErrRemoteMismatch
 	}
-	if local == remote && (s.direction == push || g.store.Flags == 0 && g.names[s.branch] == remote) {
+	if local == remote && (s.direction == push || !s.needsFetch(g.store.Flags) && g.names[s.branch] == remote) {
 		return res, nil
 	}
 	// A locally verified remote ancestor is sufficient to decide a push.
 	if local != (Hash32{}) && local != remote && s.direction != pull {
 		if ok, err := graph.Ancestor(g.store, remote, local); err == nil && ok {
-			if s.direction == exchange && !partial && g.store.Flags != 0 {
-				if err = b.download(ctx, s.r, remote, restoreGraph); err != nil {
+			if s.direction == exchange && !partial && s.needsFetch(g.store.Flags) {
+				if err = b.download(ctx, s.r, remote, s.fullDepth(), s.opts.Concurrency); err != nil {
 					return res, err
 				}
 				if len(b.chunks) > 0 || b.meta.Flags() != g.store.Flags {
@@ -328,9 +348,9 @@ func (s syncRun) step(ctx context.Context, g *generation, res SyncResult) (SyncR
 	if partial {
 		depth = fetchTip
 	} else if s.direction != push {
-		depth = restoreGraph
+		depth = s.fullDepth()
 	}
-	if err := b.download(ctx, s.r, remote, depth); err != nil {
+	if err := b.download(ctx, s.r, remote, depth, s.opts.Concurrency); err != nil {
 		return res, err
 	}
 	next := remote
@@ -343,7 +363,7 @@ func (s syncRun) step(ctx context.Context, g *generation, res SyncResult) (SyncR
 				return res, err
 			}
 			if !found {
-				if err = b.download(ctx, s.r, remote, fetchGraph); err != nil {
+				if err = b.download(ctx, s.r, remote, fetchGraph, s.opts.Concurrency); err != nil {
 					return res, err
 				}
 			}
@@ -362,6 +382,12 @@ func (s syncRun) step(ctx context.Context, g *generation, res SyncResult) (SyncR
 			}
 		}
 		base, err := s.mergeBase(ctx, b, local, remote)
+		if errors.Is(err, ErrHistoryBoundary) && depth == restoreGraph {
+			if err := b.download(ctx, s.r, local, restoreGraph, s.opts.Concurrency); err != nil {
+				return res, err
+			}
+			base, err = s.mergeBase(ctx, b, local, remote)
+		}
 		if err != nil {
 			if errors.Is(err, ErrNoCommonAncestor) {
 				if e := s.protect(ctx, g, b, res); e != nil {
@@ -474,34 +500,8 @@ func (s syncRun) mergeBase(ctx context.Context, b *received, a, other Hash32) (H
 	}
 }
 func (s syncRun) fillLocal(ctx context.Context, b *received, head Hash32) error {
-	seen := map[Hash32]bool{}
-	stack := []Hash32{head}
-	for len(stack) > 0 {
-		last := len(stack) - 1
-		h := stack[last]
-		stack = stack[:last]
-		if seen[h] {
-			continue
-		}
-		seen[h] = true
-		v, err := b.Borrow(h)
-		if errors.Is(err, ErrMissingLocalChunks) {
-			r, e := s.origin(b)
-			if e != nil {
-				return e
-			}
-			v, err = b.receive(ctx, r, h)
-		}
-		if err != nil {
-			return err
-		}
-		for edge, child := range v.Edges(h) {
-			if !b.meta.Cut(edge, child) {
-				stack = append(stack, child)
-			}
-		}
-	}
-	return b.verifyContext(ctx, head)
+	r, _ := s.origin(b)
+	return b.download(ctx, r, head, fillMissing, s.opts.Concurrency)
 }
 
 type remoteHistory struct {
@@ -582,7 +582,8 @@ func (s syncRun) protect(ctx context.Context, g *generation, b *received, res Sy
 }
 
 func (s syncRun) send(ctx context.Context, g *generation, res SyncResult) (SyncResult, error) {
-	if err := s.upload(ctx, g, res); err != nil {
+	proof, err := s.upload(ctx, g, res)
+	if err != nil {
 		return res, err
 	}
 	var nonce [16]byte
@@ -600,10 +601,10 @@ func (s syncRun) send(ctx context.Context, g *generation, res SyncResult) (SyncR
 	if err := s.install(ctx, g, b, res, res.LocalHead, true); err != nil {
 		return res, err
 	}
-	state, err := s.cas(ctx, string(val))
+	state, err := s.cas(ctx, string(val), proof)
 	if err == nil {
 		res.Remote = state
-		if s.direction == exchange && s.opts.Mode == SyncFull && g.store.Flags != 0 {
+		if s.direction == exchange && s.opts.Mode == SyncFull && s.needsFetch(g.store.Flags) {
 			return res, errChanged
 		}
 	}
@@ -630,9 +631,14 @@ func pendingUpdate(value string) RefUpdate {
 	h := Hash32([]byte(value))
 	return RefUpdate{ExpectedETag: value[50:], NextCommit: &h, Version: hex.EncodeToString([]byte(value[32:48]))}
 }
-func (s syncRun) cas(ctx context.Context, value string) (RefState, error) {
+func (s syncRun) cas(ctx context.Context, value string, proof *protocol.VerifiedCAS) (RefState, error) {
 	u := pendingUpdate(value)
-	state, err := s.r.CompareAndSwapRef(ctx, s.branch, u)
+	if proof != nil {
+		proof.Version = u.Version
+	}
+	casCtx, cancel := context.WithCancel(ctx)
+	state, err := s.r.CompareAndSwapRef(protocol.WithVerifiedCAS(casCtx, proof), s.branch, u)
+	cancel()
 	if err == nil {
 		if state.Version != u.Version || !protocol.Equal(state.Commit, u.NextCommit) || !protocol.ValidTag(state.ETag) {
 			return state, &SyncOutcomeUnknownError{u.Version, protocol.ErrProtocol}
@@ -650,6 +656,7 @@ func (s syncRun) cas(ctx context.Context, value string) (RefState, error) {
 	return s.reconcile(ctx, value)
 }
 func (s syncRun) reconcile(ctx context.Context, value string) (RefState, error) {
+	ctx = protocol.WithVerifiedCAS(ctx, nil)
 	u := pendingUpdate(value)
 	var state RefState
 	var err error
@@ -692,20 +699,28 @@ func (s syncRun) reconcile(ctx context.Context, value string) (RefState, error) 
 	}
 	return state, &SyncOutcomeUnknownError{u.Version, err}
 }
-func (s syncRun) upload(ctx context.Context, g *generation, res SyncResult) error {
+func (s syncRun) upload(ctx context.Context, g *generation, res SyncResult) (*protocol.VerifiedCAS, error) {
 	// An observed immutable remote closure proves all its shared subtrees are present.
+	var proof *protocol.VerifiedCAS
+	if g.store.Flags&1 == 0 {
+		proof = &protocol.VerifiedCAS{RemoteID: s.r.ID(), Branch: s.branch, ExpectedETag: res.Remote.ETag, NextCommit: res.LocalHead}
+	}
 	known := map[Hash32]bool{}
 	var roots [2]Hash32
 	if res.Remote.Commit != nil {
 		head := *res.Remote.Commit
 		known[head] = true
+		if proof != nil {
+			proof.HasExpectedCommit = true
+			proof.ExpectedCommit = head
+		}
 		v, err := g.store.Lookup(head)
 		if err != nil && err != ErrChunkNotFound {
-			return err
+			return nil, err
 		}
 		if err == nil {
 			if v.Kind() != chunk.Commit {
-				return ErrCorruptChunk
+				return nil, ErrCorruptChunk
 			}
 			roots = [2]Hash32{v.Root(), v.TableRoot()}
 			for _, child := range v.Edges(head) {
@@ -784,7 +799,11 @@ func (s syncRun) upload(ctx context.Context, g *generation, res SyncResult) erro
 			return nil
 		}
 		for e, child := range v.Edges(h) {
+			if e.Role == chunk.BlobRole && sharedBlob(g.store, roots, v.Key(int(e.Slot)), child) {
+				continue
+			}
 			if batch.meta.Cut(e, child) && !known[child] {
+				proof = nil
 				absent, err := s.r.MissingChunks(ctx, []Hash32{child})
 				if err != nil {
 					return err
@@ -804,35 +823,90 @@ func (s syncRun) upload(ctx context.Context, g *generation, res SyncResult) erro
 		return nil
 	}
 	if err := walk(res.LocalHead); err != nil {
-		return err
+		return nil, err
 	}
 	if len(batch.chunks) > 0 {
 		if err := batch.verifyContext(ctx, res.LocalHead); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	for ids := range slices.Chunk(order, 1000) {
 		missing, err := s.r.MissingChunks(ctx, ids)
 		if err != nil {
-			return err
+			return nil, err
 		}
+		if len(missing) > len(ids) {
+			return nil, protocol.ErrProtocol
+		}
+		items := make([]chunk.View, len(missing))
 		pos := 0
-		for _, h := range missing {
-			for pos < len(ids) && ids[pos] != h {
-				pos++
+		for i, h := range missing {
+			skip := slices.Index(ids[pos:], h)
+			if skip < 0 {
+				return nil, protocol.ErrProtocol
 			}
-			if pos == len(ids) {
-				return protocol.ErrProtocol
+			if proof != nil {
+				proof.VerifyOnly = append(proof.VerifyOnly, ids[pos:pos+skip]...)
 			}
-			pos++
-			v, err := batch.Borrow(h)
+			pos += skip + 1
+			items[i], err = batch.Borrow(h)
 			if err != nil {
-				return err
+				return nil, err
 			}
-			if err = s.r.PutChunk(ctx, h, v); err != nil {
-				return err
+		}
+		var receipts []protocol.PutReceipt
+		if proof != nil {
+			proof.VerifyOnly = append(proof.VerifyOnly, ids[pos:]...)
+			receipts = make([]protocol.PutReceipt, len(items))
+		}
+		err = protocol.Parallel(ctx, len(items), s.opts.Concurrency, func(ctx context.Context, i int) error {
+			if receipts != nil {
+				ctx = receipts[i].Context(ctx, missing[i])
+			}
+			return s.r.PutChunk(ctx, missing[i], items[i])
+		})
+		if err != nil {
+			return nil, err
+		}
+		for i := range receipts {
+			if !proof.Accept(&receipts[i]) {
+				proof = nil
+				break
 			}
 		}
 	}
-	return nil
+	if proof != nil {
+		if err := graph.NewCache().Verify(contextReader{ctx, batch}, res.LocalHead, nil); err != nil {
+			var base *storage.BaseError
+			if g.store.Flags&2 == 0 || errors.As(err, &base) || !errors.Is(err, ErrCorrupt) {
+				return nil, graphError(err)
+			}
+			proof = nil
+		}
+	}
+	return proof, nil
+}
+
+func sharedBlob(store *storage.Store, roots [2]Hash32, key []byte, blob Hash32) bool {
+	for _, h := range roots {
+		for h != (Hash32{}) {
+			v, err := store.Lookup(h)
+			if err != nil || v.Kind() != chunk.Internal && v.Kind() != chunk.Leaf {
+				break
+			}
+			i := v.LowerBound(key)
+			if i == v.Len() {
+				break
+			}
+			item := v.Item(i)
+			if v.Kind() == chunk.Leaf {
+				if bytes.Equal(item.Key, key) && item.Hash == blob {
+					return true
+				}
+				break
+			}
+			h = item.Hash
+		}
+	}
+	return false
 }

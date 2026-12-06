@@ -304,7 +304,7 @@ func Do(ctx context.Context, c *http.Client, retry bool, makeRequest func() (*ht
 			return resp, err
 		}
 		if resp != nil {
-			resp.Body.Close()
+			DrainClose(resp.Body)
 		}
 		select {
 		case <-ctx.Done():

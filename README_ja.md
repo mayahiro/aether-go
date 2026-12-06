@@ -30,6 +30,8 @@ Linux、macOS、FreeBSD、OpenBSD、NetBSD、DragonFly BSD の `Open` は DB 本
 
 既定で全履歴を取得します。`SyncOptions{Mode: SyncPartial}` で部分取得を選べます。再オープン時に `Options.Remote` を指定すれば遅延取得を続けられ、オフラインでは取得済みの範囲を読めます。`FlushCache` または正常な Close で取得済みの読み取り結果を永続化します。競合した先端は `Conflicts` で列挙し、`ResolveConflict` でマージできます。遠隔更新の成否が不明なときは同じ同期先とブランチで再試行します
 
+チャンク転送の既定並列度は 16 です。`SyncOptions.Concurrency` または `aetherctl sync push/pull --concurrency` で変更でき、1 を指定するとチャンク転送が直列になります。Go では S3 の存在確認と公開時の読み取りの並列度を `s3remote.Config.HeadConcurrency` で指定します。圧縮済みコピーから差分を取得するときは、完全 Pull または Sync に `PreserveHistoryBoundaries: true` を指定すると履歴境界を保持できます。CLI では `aetherctl sync pull --preserve-history-boundaries` を使います。マージに必要な祖先が境界を越える場合は `ErrHistoryBoundary` が返ります
+
 `Aggregate`、`ProjectColumnar`、`SearchFTS`、`SearchVector`、`HybridQuery` では `QueryTarget{Branch: "main"}` または `QueryTarget{Commit: hash}` で対象を選びます。テーブルで厳密なグループ集計、日本語 BM25、ローカルの AEMB モデルによる埋め込み、ベクトル検索を利用できます。再オープン時に `Options.SearchDefinitions` と `Options.Models` を渡すか、`RegisterSearchDefinition` または問い合わせ固有の定義を使います。結果には評価したコミットと所有された主キーが含まれます。再生成可能な索引は `<path>.derived` に保存します。独自 FS では `DerivedFS` で索引を永続化できます。[検索形式と固定ベクタ](spec/SEARCH.md)
 
 `aether-gen` で型付きの行アクセス、スキーマ移行、Snapshot クエリを生成できます。Go ファイル、スキーマロック、任意の IR の権限は `0644` です。`aether-gen --help` にスキーマ、互換性、CI の例があります。Go コンパイララッパー `aether-fuse` を有効にすると、クエリを最適化し、全件走査、索引列、トランザクションの使い方を検査します。同じブロックで無条件に再代入するクエリには、物理キー制約を順に追加できます。`aether-fuse --help` にビルド例と各診断の対処法があります。[スキーマ IR と生成方法](spec/SCHEMA.md)

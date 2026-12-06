@@ -18,6 +18,21 @@ import (
 
 type logMapping []byte
 
+func TestStageVerifyBorrowUsesEffectiveMetadata(t *testing.T) {
+	h := Hash{2}
+	meta := EditMeta(nil)
+	meta.Set(EdgeKey(chunk.Edge{Owner: Hash{1}, Role: chunk.BlobRole}), string(h[:]))
+	stage := &Stage{Base: &Store{Meta: &meta.Metadata}}
+	if _, err := stage.VerifyBorrow(h); !errors.Is(err, ErrMissingLocalChunks) {
+		t.Fatal("base missing edge", err)
+	}
+	stage.Meta = EditMeta(stage.Base.Meta)
+	stage.Meta.Resolve(h)
+	if _, err := stage.VerifyBorrow(h); !errors.Is(err, chunk.ErrCorrupt) || errors.Is(err, ErrMissingLocalChunks) {
+		t.Fatal("resolved missing edge", err)
+	}
+}
+
 func (m logMapping) Bytes() []byte { return m }
 func (m logMapping) Close() error  { return nil }
 func appendFrame(data []byte, raw chunk.View) []byte {

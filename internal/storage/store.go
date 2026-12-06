@@ -219,7 +219,11 @@ func (s *Stage) Lookup(h Hash) (chunk.View, error) {
 func (s *Stage) VerifyBorrow(h Hash) (chunk.View, error) {
 	raw, err := s.Lookup(h)
 	if err == ErrChunkNotFound {
-		if s.Meta != nil && s.Meta.Target(h) || s.Base.Meta.Target(h) {
+		meta := s.Base.Meta
+		if s.Meta != nil {
+			meta = &s.Meta.Metadata
+		}
+		if meta.Target(h) {
 			return nil, &MissingChunksError{[]Hash{h}}
 		}
 		return nil, chunk.ErrCorrupt

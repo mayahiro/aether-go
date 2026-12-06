@@ -60,6 +60,8 @@ func containsAll(t *testing.T, output string, words ...string) {
 }
 
 func TestCommandHelpProcess(t *testing.T) {
+	t.Setenv("AWS_ENDPOINT_URL", "https://private-endpoint.example")
+	t.Setenv("AWS_REGION", "private-signing-region")
 	ctl := buildCLI(t, "aetherctl")
 	top := ctl.help(t, "help")
 	if ctl.help(t, "-h") != top || ctl.help(t, "--help") != top {
@@ -78,6 +80,9 @@ func TestCommandHelpProcess(t *testing.T) {
 			title := strings.Join(path, " ")
 			containsAll(t, top, title)
 			body := ctl.help(t, append([]string{"help"}, path...)...)
+			if strings.Contains(body, "private-endpoint.example") || strings.Contains(body, "private-signing-region") {
+				t.Fatal("environment value in help for", title)
+			}
 			for _, h := range []string{"-h", "--help"} {
 				if ctl.help(t, append(slices.Clone(path), h)...) != body {
 					t.Fatal(title, h)
@@ -114,6 +119,11 @@ func TestCommandHelpProcess(t *testing.T) {
 	}{
 		{nil, ""}, {[]string{"help", "nope"}, ""}, {[]string{"help", "sync", "nope"}, " sync"},
 		{[]string{"verify", "--wrong", path}, " verify"}, {[]string{"sync", "pull", path}, " sync pull"},
+		{[]string{"sync", "pull", "--remote", "s3://bucket", "--concurrency=-1", path}, " sync pull"},
+		{[]string{"sync", "push", "--remote", "s3://bucket", "--concurrency=-1", path}, " sync push"},
+		{[]string{"sync", "status", "--concurrency=1", path}, " sync status"},
+		{[]string{"sync", "push", "--preserve-history-boundaries", path}, " sync push"},
+		{[]string{"sync", "status", "--preserve-history-boundaries", path}, " sync status"},
 		{[]string{"compact", "--keep-all", "--keep-last", "0", path}, " compact"},
 		{[]string{"compact", "--keep-all", "--keep-duration", "0s", path}, " compact"},
 	} {

@@ -282,6 +282,9 @@ func TestSyncCommands(t *testing.T) {
 				transport = func(w http.ResponseWriter, r *http.Request) {
 					mu.Lock()
 					defer mu.Unlock()
+					if r.URL.Host != "objects.test" {
+						t.Errorf("S3 endpoint host %q", r.URL.Host)
+					}
 					if !strings.Contains(r.Header.Get("Authorization"), "/auto/s3/aws4_request") {
 						t.Error("missing SigV4")
 					}
@@ -342,7 +345,7 @@ func TestSyncCommands(t *testing.T) {
 				t.Fatal(e)
 			}
 			source.Close()
-			call(0, "sync", "push", "--remote", remote, "--json", db)
+			call(0, "sync", "push", "--remote", remote, "--concurrency", "1", "--json", db)
 			call(0, "derived", "rebuild", "--table", "Order", "--definition", def, "--json", db)
 			before := image(t, db)
 			side := image(t, db+".derived")
@@ -351,7 +354,7 @@ func TestSyncCommands(t *testing.T) {
 			if !bytes.Equal(before, image(t, db)) || !bytes.Equal(side, image(t, db+".derived")) {
 				t.Fatal("status changed db or sidecar")
 			}
-			call(0, "sync", "pull", "--remote", remote, "--partial", "--json", other)
+			call(0, "sync", "pull", "--remote", remote, "--concurrency", "4", "--partial", "--json", other)
 			partial := image(t, other)
 			call(0, "verify", "--json", other)
 			call(3, "verify", "--strict", "--json", other)
@@ -368,6 +371,8 @@ func TestSyncCommands(t *testing.T) {
 			if !bytes.Equal(partial, image(t, other)) {
 				t.Fatal("strict modified partial DB")
 			}
+			call(0, "sync", "pull", "--remote", remote, "--preserve-history-boundaries", "--json", other)
+			call(0, "verify", "--strict", "--json", other)
 		})
 	}
 }

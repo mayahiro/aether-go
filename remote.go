@@ -9,6 +9,9 @@ import (
 )
 
 // Remote stores immutable chunks and conditionally updated branch references.
+// Sync operations may call GetChunk or PutChunk concurrently and wait for all
+// calls to return on cancellation. Implementations should honor the supplied
+// context. Set SyncOptions.Concurrency to one for serial chunk transfers.
 type Remote interface {
 	// ID identifies the content store independently of its credentials.
 	ID() Hash32

@@ -3,7 +3,6 @@ package aether
 import (
 	"bytes"
 	"context"
-
 	"sync"
 
 	"github.com/mayahiro/aether-go/internal/chunk"
@@ -361,45 +360,30 @@ const (
 	fetchTip fetchDepth = iota
 	fetchGraph
 	restoreGraph
+	fillMissing
 )
 
-func (b *received) download(ctx context.Context, r Remote, head Hash32, depth fetchDepth) error {
-	seen := map[Hash32]bool{}
-	stack := []Hash32{head}
-	for len(stack) > 0 {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		last := len(stack) - 1
-		h := stack[last]
-		stack = stack[:last]
-		if seen[h] {
-			continue
-		}
-		seen[h] = true
-		var v chunk.View
-		var err error
-		_, local, err := b.lookupLocal(ctx, h)
-		if err != nil {
-			return baseCause(err)
-		}
-		if depth != fetchTip && !local {
-			var raw []byte
-			raw, err = r.GetChunk(ctx, h)
-			if err == nil {
-				err = protocol.ValidateChunk(h, raw)
-			}
-			if err == nil {
-				v = bytes.Clone(raw)
-				b.chunks[h] = v
-				b.meta.Resolve(h)
-			}
-		} else {
-			v, err = b.receive(ctx, r, h)
-		}
+func fetchBatch(ctx context.Context, r Remote, hashes []Hash32, concurrency int) ([]chunk.View, error) {
+	out := make([]chunk.View, len(hashes))
+	err := protocol.Parallel(ctx, len(hashes), concurrency, func(ctx context.Context, i int) error {
+		h := hashes[i]
+		raw, err := r.GetChunk(ctx, h)
 		if err != nil {
 			return err
 		}
+		if err := protocol.ValidateChunk(h, raw); err != nil {
+			return err
+		}
+		out[i] = bytes.Clone(raw)
+		return nil
+	})
+	return out, err
+}
+
+func (b *received) download(ctx context.Context, r Remote, head Hash32, depth fetchDepth, concurrency int) error {
+	seen := map[Hash32]bool{head: true}
+	frontier := []Hash32{head}
+	expand := func(h Hash32, v chunk.View) {
 		for e, child := range v.Edges(h) {
 			if depth == fetchTip && (h != head || e.Role == chunk.ParentRole) {
 				continue
@@ -410,7 +394,51 @@ func (b *received) download(ctx context.Context, r Remote, head Hash32, depth fe
 				}
 				b.meta.Delete(storage.HistoryKey(h, e.Slot))
 			}
-			stack = append(stack, child)
+			if !seen[child] {
+				seen[child] = true
+				frontier = append(frontier, child)
+			}
+		}
+	}
+	for len(frontier) > 0 {
+		var missing []Hash32
+		for len(frontier) > 0 {
+			h := frontier[0]
+			frontier = frontier[1:]
+			v, local, err := b.lookupLocal(ctx, h)
+			if err != nil {
+				return baseCause(err)
+			}
+			if local {
+				expand(h, v)
+				continue
+			}
+			if depth == fillMissing && !b.meta.Target(h) {
+				return ErrCorrupt
+			}
+			missing = append(missing, h)
+		}
+		if len(missing) == 0 {
+			break
+		}
+		if r == nil {
+			return ErrRemoteUnavailable
+		}
+		fetched, err := fetchBatch(ctx, r, missing, concurrency)
+		if err != nil {
+			return err
+		}
+		for i, h := range missing {
+			v := fetched[i]
+			if depth == fetchTip || depth == fillMissing {
+				if err := b.addContext(ctx, h, v, r.ID()); err != nil {
+					return err
+				}
+			} else {
+				b.chunks[h] = v
+				b.meta.Resolve(h)
+			}
+			expand(h, v)
 		}
 	}
 	return b.verifyContext(ctx, head)

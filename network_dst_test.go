@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"math/rand"
+	"sync/atomic"
 	"testing"
 
 	"github.com/mayahiro/aether-go/internal/chunk"
@@ -14,7 +15,10 @@ import (
 	"github.com/mayahiro/aether-go/internal/protocol"
 )
 
-type scheduleCounts struct{ scenarios, rounds, writes, offline, throttled, unavailable, corrupt, lost, duplicates, delayed, casConflicts, reopenedPairs int }
+type scheduleCounts struct {
+	scenarios, rounds, writes, offline, throttled, unavailable, lost, duplicates, delayed, casConflicts, reopenedPairs int
+	corrupt                                                                                                            atomic.Int64
+}
 type scheduledRemote struct {
 	counts *scheduleCounts
 	*dst.Remote
@@ -40,7 +44,7 @@ func (r scheduledRemote) GetRef(ctx context.Context, n string) (RefState, error)
 func (r scheduledRemote) GetChunk(ctx context.Context, h Hash32) ([]byte, error) {
 	p, e := r.Remote.GetChunk(ctx, h)
 	if r.fault == 4 && e == nil {
-		r.counts.corrupt++
+		r.counts.corrupt.Add(1)
 		p[len(p)-1] ^= 1
 	}
 	return p, e
@@ -72,8 +76,8 @@ func TestNetworkSchedules(t *testing.T) {
 	for seed := range 1000 {
 		t.Run(fmt.Sprintf("%04d", seed), func(t *testing.T) { counts.scenarios++; networkScenario(t, seed, &counts) })
 	}
-	t.Logf("scheduled events %+v", counts)
-	if counts.scenarios == 1000 && (counts.rounds != 500000 || counts.reopenedPairs == 0 || counts.writes == 0 || counts.offline == 0 || counts.throttled == 0 || counts.unavailable == 0 || counts.corrupt == 0 || counts.lost == 0 || counts.duplicates == 0 || counts.delayed == 0 || counts.casConflicts == 0) {
+	t.Logf("scheduled events %+v", &counts)
+	if counts.scenarios == 1000 && (counts.rounds != 500000 || counts.reopenedPairs == 0 || counts.writes == 0 || counts.offline == 0 || counts.throttled == 0 || counts.unavailable == 0 || counts.corrupt.Load() == 0 || counts.lost == 0 || counts.duplicates == 0 || counts.delayed == 0 || counts.casConflicts == 0) {
 		t.Fatal("incomplete schedule coverage")
 	}
 }

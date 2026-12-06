@@ -34,6 +34,11 @@ func NewCache() *Cache {
 	return &Cache{make(map[treeKey]summary), make(map[Hash]Hash), make(map[Hash]*record.Schema)}
 }
 
+func (c *Cache) CommitVerified(h Hash) bool {
+	_, ok := c.commits[h]
+	return ok
+}
+
 type partialCommit struct {
 	schema                        Hash
 	historyComplete, dataComplete bool

@@ -85,20 +85,41 @@ func TestDefaultHEADConcurrency(t *testing.T) {
 		t.Fatal("concurrent HEAD", peak.Load(), e)
 	}
 }
-func TestConditionalObjectsAndRetries(t *testing.T) {
-	ctx := context.Background()
-	type object struct {
-		p    []byte
-		etag string
+
+func TestDefaultConnectionPool(t *testing.T) {
+	original := http.DefaultTransport
+	base := &http.Transport{MaxIdleConnsPerHost: 1, MaxIdleConns: 10}
+	http.DefaultTransport = base
+	defer func() { http.DefaultTransport = original }()
+	cfg := newTestBucket(t).config
+	cfg.HTTPClient = nil
+	cfg.HeadConcurrency = 48
+	c := bucketClient(t, cfg)
+	tr, ok := c.cfg.HTTPClient.Transport.(*http.Transport)
+	if !ok || tr == base || tr.MaxIdleConnsPerHost < 96 || tr.MaxIdleConns < 192 || base.MaxIdleConnsPerHost != 1 {
+		t.Fatal("S3 pool configuration")
 	}
-	objects := map[string]object{}
+}
+
+type testObject struct {
+	p    []byte
+	etag string
+}
+
+type testBucket struct {
+	config               Config
+	objects              map[string]testObject
+	forced, bucketStatus int
+	credentials          atomic.Int64
+}
+
+func newTestBucket(t *testing.T) *testBucket {
+	t.Helper()
+	b := &testBucket{objects: make(map[string]testObject), bucketStatus: 200}
 	var mu sync.Mutex
 	serial := 0
-	var forced int
-	bucketStatus := 200
-	var credentials atomic.Int64
 	config := Config{Endpoint: "https://r2.example", Region: "auto", Bucket: "test", Prefix: "a %//東京", PathStyle: true, CredentialsProvider: func(context.Context) (Credentials, error) {
-		credentials.Add(1)
+		b.credentials.Add(1)
 		return Credentials{"example", "testing", "temporary"}, nil
 	}}
 	response := func(code int, p []byte, tag string) *http.Response {
@@ -113,17 +134,17 @@ func TestConditionalObjectsAndRetries(t *testing.T) {
 		}
 		path := r.URL.EscapedPath()
 		if path == "/test" {
-			return response(bucketStatus, nil, ""), nil
+			return response(b.bucketStatus, nil, ""), nil
 		}
 		if !strings.HasPrefix(path, "/test/a%20%25//%E6%9D%B1%E4%BA%AC/") {
 			t.Fatalf("wrong object path %s", path)
 		}
-		if forced != 0 && r.Method != "GET" {
-			code := forced
-			forced = 0
+		if b.forced != 0 && r.Method != "GET" {
+			code := b.forced
+			b.forced = 0
 			return response(code, nil, ""), nil
 		}
-		o, ok := objects[path]
+		o, ok := b.objects[path]
 		if r.Method != "PUT" {
 			if !ok {
 				return response(404, nil, ""), nil
@@ -156,10 +177,18 @@ func TestConditionalObjectsAndRetries(t *testing.T) {
 			t.Fatal("wrong payload digest")
 		}
 		serial++
-		o = object{p, fmt.Sprintf("\"%d\"", serial)}
-		objects[path] = o
+		o = testObject{p, fmt.Sprintf("\"%d\"", serial)}
+		b.objects[path] = o
 		return response(200, nil, o.etag), nil
 	})}
+	b.config = config
+	return b
+}
+
+func TestConditionalObjectsAndRetries(t *testing.T) {
+	ctx := t.Context()
+	bucket := newTestBucket(t)
+	config := bucket.config
 	c, err := NewClient(config)
 	if err != nil {
 		t.Fatal(err)
@@ -167,7 +196,7 @@ func TestConditionalObjectsAndRetries(t *testing.T) {
 	raw := chunk.EncodeCommit(aether.Hash32{}, 1, nil)
 	h := aether.Hash32(blake3.Sum256(raw))
 	for _, status := range []int{403, 404, 429, 503} {
-		forced = status
+		bucket.forced = status
 		missing, err := c.MissingChunks(ctx, []aether.Hash32{h, h})
 		if status == 403 {
 			if err == nil {
@@ -177,11 +206,11 @@ func TestConditionalObjectsAndRetries(t *testing.T) {
 			t.Fatal(status, missing, err)
 		}
 	}
-	bucketStatus = 404
+	bucket.bucketStatus = 404
 	if _, err = c.MissingChunks(ctx, []aether.Hash32{h}); err == nil {
 		t.Fatal("absent bucket")
 	}
-	bucketStatus = 200
+	bucket.bucketStatus = 200
 	for range 2 {
 		if err = c.PutChunk(ctx, h, raw); err != nil {
 			t.Fatal(err)
@@ -202,7 +231,7 @@ func TestConditionalObjectsAndRetries(t *testing.T) {
 	wrong := u
 	wrong.Version = fmt.Sprintf("%032x", 2)
 	for _, code := range []int{409, 412, 404} {
-		forced = code
+		bucket.forced = code
 		wrong.ExpectedETag = cur.ETag
 		now, e := c.CompareAndSwapRef(ctx, name, wrong)
 		if !errors.Is(e, aether.ErrRefConflict) || code != 404 && now.ETag != cur.ETag || code == 404 && now.ETag != "" {
@@ -253,7 +282,7 @@ func TestConditionalObjectsAndRetries(t *testing.T) {
 	if (a == nil) == (b == nil) || !errors.Is(errors.Join(a, b), aether.ErrRefConflict) {
 		t.Fatal("creation race", a, b)
 	}
-	for k, o := range objects {
+	for k, o := range bucket.objects {
 		if strings.Contains(k, "/chunks/") {
 			o.p[0] ^= 1
 		}
@@ -261,7 +290,7 @@ func TestConditionalObjectsAndRetries(t *testing.T) {
 	if _, err = c.GetChunk(ctx, h); !errors.Is(err, aether.ErrCorruptChunk) {
 		t.Fatal("corrupt object", err)
 	}
-	if credentials.Load() < 10 {
+	if bucket.credentials.Load() < 10 {
 		t.Fatal("credential callback not refreshed")
 	}
 }
@@ -271,15 +300,18 @@ func measurePushReads(t *testing.T, config Config, mode string) {
 	ctx := t.Context()
 	config.Prefix += "/" + mode
 	var measuring atomic.Bool
-	var gets, getBytes, chunkPuts, refPuts atomic.Int64
+	var chunkGets, refGets, chunkPuts, refPuts atomic.Int64
 	base := config.HTTPClient.Transport
 	config.HTTPClient = &http.Client{Transport: transport(func(r *http.Request) (*http.Response, error) {
 		resp, err := base.RoundTrip(r)
 		if err == nil && measuring.Load() {
 			switch r.Method {
 			case "GET":
-				gets.Add(1)
-				getBytes.Add(resp.ContentLength)
+				if strings.Contains(r.URL.Path, "/chunks/") {
+					chunkGets.Add(1)
+				} else {
+					refGets.Add(1)
+				}
 			case "PUT":
 				if strings.Contains(r.URL.Path, "/chunks/") {
 					chunkPuts.Add(1)
@@ -310,9 +342,22 @@ func measurePushReads(t *testing.T, config Config, mode string) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	check := func(phase string) {
+		t.Helper()
+		t.Logf("%s: chunk GET %d, ref GET %d, chunk PUT %d, ref PUT %d", phase, chunkGets.Load(), refGets.Load(), chunkPuts.Load(), refPuts.Load())
+		if chunkGets.Load() != 0 || refGets.Load() != 2 || chunkPuts.Load() == 0 || refPuts.Load() != 1 {
+			t.Fatal("unexpected push requests")
+		}
+		chunkGets.Store(0)
+		refGets.Store(0)
+		chunkPuts.Store(0)
+		refPuts.Store(0)
+	}
+	measuring.Store(true)
 	if _, err = db.Push(ctx, client, "main", aether.SyncOptions{}); err != nil {
 		t.Fatal(err)
 	}
+	check("initial push")
 	tip, err := db.Update("main", func(tx aether.WriteTx) error {
 		return tx.Put([]byte("key0250"), bytes.Repeat([]byte("change"), 683))
 	})
@@ -325,10 +370,9 @@ func measurePushReads(t *testing.T, config Config, mode string) {
 			t.Fatal(err)
 		}
 	}
-	measuring.Store(true)
 	res, err := db.Push(ctx, client, "main", aether.SyncOptions{})
 	if err != nil || res.Remote.Commit == nil || *res.Remote.Commit != tip {
 		t.Fatal("one-key push", res, err)
 	}
-	t.Logf("GET %d, GET body %d B, chunk PUT %d, ref PUT %d", gets.Load(), getBytes.Load(), chunkPuts.Load(), refPuts.Load())
+	check("one-key push")
 }

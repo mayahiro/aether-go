@@ -174,17 +174,6 @@ func triageBatch(ctx context.Context, g *generation, order []Hash32, all map[Has
 				order = append(order, h)
 			}
 		}
-		if len(order) > 0 {
-			queued := make(map[Hash32]bool, len(order))
-			for _, h := range order {
-				queued[h] = true
-			}
-			for _, h := range deferred {
-				if !queued[h] {
-					order = append(order, h)
-				}
-			}
-		}
 		knownBad = false
 	}
 	clear(undecided)

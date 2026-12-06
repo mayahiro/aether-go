@@ -42,7 +42,7 @@ func NewClient(endpoint string, options ...Config) (*Client, error) {
 		c = options[0]
 	}
 	if c.HTTPClient == nil {
-		c.HTTPClient = http.DefaultClient
+		c.HTTPClient = protocol.DefaultHTTPClient(protocol.DefaultConcurrency)
 	}
 	return &Client{u.String(), protocol.ID(c.RemoteID, u.String()), c.HTTPClient}, nil
 }
@@ -72,7 +72,7 @@ func (c *Client) MissingChunks(ctx context.Context, hashes []aether.Hash32) ([]a
 			return nil, err
 		}
 		p, err := protocol.Body(resp.Body, 70000)
-		resp.Body.Close()
+		protocol.DrainClose(resp.Body)
 		if err != nil {
 			return nil, err
 		}
@@ -107,7 +107,7 @@ func (c *Client) GetChunk(ctx context.Context, h aether.Hash32) ([]byte, error) 
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer protocol.DrainClose(resp.Body)
 	if resp.StatusCode == 404 {
 		return nil, aether.ErrRemoteChunkMissing
 	}
@@ -136,7 +136,7 @@ func (c *Client) PutChunk(ctx context.Context, h aether.Hash32, p []byte) error 
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer protocol.DrainClose(resp.Body)
 	if resp.StatusCode != 200 && resp.StatusCode != 201 {
 		return protocol.StatusError(resp.StatusCode)
 	}
@@ -171,7 +171,7 @@ func (c *Client) ref(ctx context.Context, branch string, u *aether.RefUpdate) (a
 	if err != nil {
 		return zero, err
 	}
-	defer resp.Body.Close()
+	defer protocol.DrainClose(resp.Body)
 	switch resp.StatusCode {
 	case 404:
 		return zero, aether.ErrBranchNotFound
