@@ -28,7 +28,7 @@ func OpenReadOnlyContext(ctx context.Context, path string) (*ReadOnlyDB, error) 
 	if err != nil {
 		return nil, err
 	}
-	db := &DB{readOnly: true, physicalFile: &physicalFile{file: o.File}}
+	db := &DB{readOnly: true, snapshotFS: storage.OSFS{}, physicalFile: &physicalFile{file: o.File}}
 	db.current.Store(db.generation(o.Store, o.Names))
 	return &ReadOnlyDB{db}, nil
 }

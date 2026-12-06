@@ -263,7 +263,7 @@ func (fs OSFS) BeginCompact(f File) (_ CompactWork, err error) {
 	if err = next.Chmod(mode.Mode().Perm()); err != nil {
 		return nil, err
 	}
-	w := &workspace{dir: dir, target: o.path, old: o, next: &osFile{File: next, info: st, path: path, derived: o.derived}}
+	w := &workspace{dir: dir, target: o.path, old: o, next: &osFile{File: next, info: st, path: path, derived: o.derived, sourcePaths: o.sourcePaths}}
 	r := workRecord{Format: "aether-work-v1", ID: filepath.Base(dir), Target: filepath.Base(o.path)}
 	for _, item := range []struct {
 		path string

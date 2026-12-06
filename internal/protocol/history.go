@@ -42,8 +42,8 @@ func OfferHistory(ctx context.Context, id Hash, branch string, hint HistoryHint)
 
 type hintChunkKey struct{}
 
-func HintChunkContext(ctx context.Context) (context.Context, context.CancelFunc) {
-	return context.WithTimeout(context.WithValue(ctx, hintChunkKey{}, true), HintTimeout)
+func HintChunkContext(ctx context.Context) context.Context {
+	return context.WithValue(ctx, hintChunkKey{}, true)
 }
 
 func IsHintChunk(ctx context.Context) bool {

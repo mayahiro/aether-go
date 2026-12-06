@@ -55,6 +55,7 @@ type DB struct {
 	clock      Clock
 	current    atomic.Pointer[generation]
 	*physicalFile
+	snapshotFS   storage.SnapshotFS
 	compactFS    CompactFS
 	auto         AutoCompactOptions
 	baseline     uint64
@@ -181,6 +182,7 @@ func Open(path string, opts *Options) (*DB, error) {
 	}
 	life, stop := context.WithCancel(context.Background())
 	db := &DB{durability: durability, durableGen: s.Generation, physicalFile: &physicalFile{file: f}, clock: clock, compactFS: compactFS, auto: auto, baseline: s.Tail, life: life, stop: stop}
+	db.snapshotFS, _ = fs.(storage.SnapshotFS)
 	db.batches.size, db.batches.delay = maxBatchSize, maxBatchDelay
 	type checkpointer interface{ Checkpoint(string) }
 	if _, ok := f.(checkpointer); ok {

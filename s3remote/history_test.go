@@ -129,22 +129,37 @@ func TestHistoryHintPull(t *testing.T) {
 		return base.RoundTrip(r)
 	})}
 	writer := bucketClient(t, cfg)
-	source := historyDB(t)
-	history := appendHistory(t, source, nil, 10)
-	pushHistory(t, source, writer)
-	delta, cut := historyDB(t), historyDB(t)
-	for _, db := range []*aether.DB{delta, cut} {
-		if _, err := db.Pull(t.Context(), writer, "main", aether.SyncOptions{}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if _, err := cut.Compact(t.Context(), aether.RetentionPolicy{KeepLastCommits: 1}); err != nil {
+	dir := t.TempDir()
+	source, err := aether.Open(filepath.Join(dir, "writer"), nil)
+	if err != nil {
 		t.Fatal(err)
 	}
+	defer source.Close()
+	history := appendHistory(t, source, nil, 10)
+	pushHistory(t, source, writer)
+	delta := historyDB(t)
+	if _, err := delta.Pull(t.Context(), writer, "main", aether.SyncOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	release := filepath.Join(dir, "release")
+	if _, err := source.ExportSnapshot(t.Context(), release, aether.SnapshotExportOptions{Policy: aether.RetentionPolicy{KeepLastCommits: 1}}); err != nil {
+		t.Fatal(err)
+	}
+	cut, err := aether.Open(release, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cut.Close()
 	history = appendHistory(t, source, history, 15)
 	pushHistory(t, source, writer)
 	if writes != 2 {
 		t.Fatal("hint PUTs", writes)
+	}
+	ancestors, ok := writer.getHint(t.Context(), history[len(history)-1])
+	want := slices.Clone(history[:len(history)-1])
+	slices.Reverse(want)
+	if !ok || !slices.Equal(ancestors, want) {
+		t.Fatal("writer hint lost release history", len(ancestors), len(want))
 	}
 	pull := func(t *testing.T, db *aether.DB, first int, preserve, expectHint bool) {
 		t.Helper()
@@ -211,6 +226,12 @@ func TestHistoryHintPull(t *testing.T) {
 	t.Run("cold", func(t *testing.T) { pull(t, historyDB(t), 0, false, true) })
 	t.Run("delta", func(t *testing.T) { pull(t, delta, 10, false, true) })
 	t.Run("retained", func(t *testing.T) { pull(t, cut, 10, true, true) })
+	if snap, err := cut.SnapshotAt(history[8]); !errors.Is(err, aether.ErrCommitNotFound) {
+		if snap != nil {
+			snap.Close()
+		}
+		t.Fatal("release cut lost in delta pull", err)
+	}
 	for _, n := range []int{1, 2} {
 		first := len(history)
 		history = appendHistory(t, source, history, n)

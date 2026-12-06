@@ -54,7 +54,7 @@ func (fs *FS) BeginCompact(f storage.File) (storage.CompactWork, error) {
 	r := &workRecord{dir: dir, target: owner.name, old: owner.node, next: &inode{named: true, workDir: dir}, directory: &inode{named: true}}
 	n := &inode{named: true, record: r}
 	path := dir + "/candidate"
-	h := &file{fs: fs, node: r.next, name: path, candidate: true}
+	h := &file{fs: fs, node: r.next, name: path, candidate: true, openedAs: owner.openedAs}
 	r.next.owner = h
 	fs.files[path], fs.files[dir+".owner"], fs.files[dir] = r.next, n, r.directory
 	w := &work{fs: fs, epoch: fs.epoch, record: r, handle: h}

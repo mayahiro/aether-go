@@ -68,11 +68,14 @@ type file struct {
 	node      *inode
 	name      string
 	candidate bool
+	snapshot  bool
+	openedAs  string
 }
 
 func (f *FS) OpenOwned(name string) (storage.File, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	openedAs := name
 	n := f.files[name]
 	for hops := 0; n != nil && n.symlink != ""; hops++ {
 		if hops >= 40 {
@@ -88,7 +91,7 @@ func (f *FS) OpenOwned(name string) (storage.File, error) {
 	if n.owner != nil {
 		return nil, storage.ErrAlreadyOpen
 	}
-	h := &file{fs: f, node: n, name: name}
+	h := &file{fs: f, node: n, name: name, openedAs: openedAs}
 	n.owner = h
 	return h, nil
 }
@@ -98,7 +101,9 @@ func (f *file) fire(point string) error {
 		if strings.HasSuffix(f.name, ".derived") {
 			point = "derived-" + point
 		}
-		if f.candidate {
+		if f.snapshot {
+			point = "snapshot-file-" + point
+		} else if f.candidate {
 			point = "compact-file-" + point
 		}
 		err := h(point)

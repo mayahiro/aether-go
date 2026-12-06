@@ -29,28 +29,6 @@ import (
 	"github.com/mayahiro/aether-go/internal/protocol"
 )
 
-type pipeAddr struct{}
-
-func (pipeAddr) Network() string { return "pipe" }
-func (pipeAddr) String() string  { return "cas.test" }
-
-type pipes struct {
-	accept chan net.Conn
-	done   chan struct{}
-	once   sync.Once
-}
-
-func (p *pipes) Accept() (net.Conn, error) {
-	select {
-	case c := <-p.accept:
-		return c, nil
-	case <-p.done:
-		return nil, net.ErrClosed
-	}
-}
-func (p *pipes) Close() error   { p.once.Do(func() { close(p.done) }); return nil }
-func (p *pipes) Addr() net.Addr { return pipeAddr{} }
-
 type countedConn struct {
 	net.Conn
 	count *atomic.Int64
@@ -136,7 +114,7 @@ func measured(t *testing.T, r *dst.Remote) (*Client, *meter) {
 	}
 	pool := x509.NewCertPool()
 	pool.AddCert(ca)
-	listener := &pipes{accept: make(chan net.Conn), done: make(chan struct{})}
+	listener := dst.NewPipeListener()
 	end := make(chan struct{})
 	go func() {
 		defer close(end)
@@ -144,14 +122,7 @@ func measured(t *testing.T, r *dst.Remote) (*Client, *meter) {
 	}()
 	tr := &http.Transport{DisableCompression: true, TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS13}, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 		a, b := net.Pipe()
-		select {
-		case listener.accept <- countedConn{a, &m.wire}:
-			return countedConn{b, &m.wire}, nil
-		case <-ctx.Done():
-			a.Close()
-			b.Close()
-			return nil, ctx.Err()
-		}
+		return listener.Connect(ctx, countedConn{b, &m.wire}, countedConn{a, &m.wire})
 	}}
 	t.Cleanup(func() { tr.CloseIdleConnections(); _ = srv.Close(); <-end })
 	c, e := NewClient("https://cas.test", Config{HTTPClient: &http.Client{Transport: tr}, RemoteID: r.ID()})

@@ -50,7 +50,8 @@ var owners struct {
 }
 
 type osFile struct {
-	derived bool
+	derived     bool
+	sourcePaths [2]string
 	*os.File
 	info      os.FileInfo
 	directory string
@@ -90,10 +91,8 @@ func openOwned(path string, open func(string) (*os.File, error)) (File, error) {
 }
 
 func registerFile(path string, f *os.File) (File, error) {
-	canonical, err := filepath.EvalSymlinks(path)
-	if err == nil {
-		canonical, err = filepath.Abs(canonical)
-	}
+	paths, err := databasePaths(path)
+	canonical := paths[1]
 	if err != nil {
 		f.Close()
 		return nil, err
@@ -109,7 +108,7 @@ func registerFile(path string, f *os.File) (File, error) {
 			return nil, ErrAlreadyOpen
 		}
 	}
-	o := &osFile{File: f, info: st, directory: filepath.Dir(canonical), path: canonical}
+	o := &osFile{File: f, info: st, sourcePaths: paths, directory: filepath.Dir(canonical), path: canonical}
 	owners.files = append(owners.files, o)
 	return o, nil
 }

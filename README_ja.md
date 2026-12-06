@@ -14,6 +14,8 @@ AetherDB はバイト列のキーと値を単一ファイルに保存する組�
 
 `KeepLastCommits` で保護対象の先端を1件目とする世代数を、`KeepDuration` で親をたどる期間を指定できます。併用時は両方の保持範囲の和集合を残します。公開先端、遠隔更新の保留候補、未解決の競合を解消するための祖先は保護されます。自動コンパクションと `aetherctl compact --keep-last N --keep-duration D` にも同じ条件が適用されます
 
+`db.ExportSnapshot(ctx, path, SnapshotExportOptions{Policy: RetentionPolicy{KeepLastCommits: 1}})` で書き手の履歴を保持したまま独立した DB を配布できます。出力から保留 CAS を除外し、`Branches` で `main` を含むブランチを選べます。静止中の DB では `ReadOnlyDB.ExportSnapshot` と `aetherctl snapshot --out release.db --keep-last 1 data.db` が書き手ロックを取らずに動作します。書き出しは候補を検証した後、出力ファイルを権限 `0600` で原子的に置換します。リネーム後の親ディレクトリ同期に失敗すると `ErrCompactUnknown` を返します。この場合は出力のクラッシュ後の永続性が未確定で、元 DB での処理は続行できます
+
 半開区間のキーを降順に読むには `ReverseScan`、`ReverseScanSeq`、`Collection.ReverseScan` を使います。独自の読み手は `ReverseScanner` を実装すると降順で逐次読み取りできます。それ以外の読み手は指定範囲をコピーして逆順に返します。生成クエリでは `Desc()` で主キー降順を選べます
 
 Linux、macOS、FreeBSD、OpenBSD、NetBSD、DragonFly BSD の `Open` は DB 本体を排他ロックします。運用 CLI を含む2番目の書き手は `ErrAlreadyOpen` を受け取ります。現行ファイルを参照する Snapshot がある間はロックが続きます。`OpenReadOnly` と `OpenReadOnlyContext` は、既存ファイルをロックや修復を伴わずに開きます。ハンドルと全 Snapshot を閉じ、すべての差分反復を終えるまで、書き手の停止を維持するか整合コピーを使用してください
@@ -36,7 +38,7 @@ Linux、macOS、FreeBSD、OpenBSD、NetBSD、DragonFly BSD の `Open` は DB 本
 
 `aether-gen` で型付きの行アクセス、スキーマ移行、Snapshot クエリを生成できます。Go ファイル、スキーマロック、任意の IR の権限は `0644` です。`aether-gen --help` にスキーマ、互換性、CI の例があります。Go コンパイララッパー `aether-fuse` を有効にすると、クエリを最適化し、全件走査、索引列、トランザクションの使い方を検査します。同じブロックで無条件に再代入するクエリには、物理キー制約を順に追加できます。`aether-fuse --help` にビルド例と各診断の対処法があります。[スキーマ IR と生成方法](spec/SCHEMA.md)
 
-運用 CLI の形式は `aetherctl <command> [action] [flags] <db>` です。inspect、verify、branches、log、diff、export、compact、derived rebuild/clean、sync status/push/pull を使用できます。フラグはすべて `<db>` の前に置きます。`aetherctl help` と `aetherctl help <command> [action]` でフラグの制約、アクセス種別、出力項目と例を確認できます。診断には書き手を停止した DB または整合したコピーを指定します。読み取り系は未確定末尾を含む本体とサイドカーの内容を保持します。全体の `derived clean` は既存 DB のサイドカーが不在でも成功します。テーブル指定の削除は対象コミットのスキーマから全テーブルの列投影を識別し、そのコミットに未識別の索引があるときは `--definition` を求めます。HTTP トークンと S3 署名用資格情報は環境変数から取得します。`DB.DerivedEntries` は開いているサイドカーの索引キーと対応するコミットアドレスを返します
+運用 CLI の形式は `aetherctl <command> [action] [flags] <db>` です。inspect、verify、branches、log、diff、export、snapshot、compact、derived rebuild/clean、sync status/push/pull を使用できます。フラグはすべて `<db>` の前に置きます。`aetherctl help` と `aetherctl help <command> [action]` でフラグの制約、アクセス種別、出力項目と例を確認できます。診断には書き手を停止した DB または整合したコピーを指定します。読み取り系は未確定末尾を含む本体とサイドカーの内容を保持します。全体の `derived clean` は既存 DB のサイドカーが不在でも成功します。テーブル指定の削除は対象コミットのスキーマから全テーブルの列投影を識別し、そのコミットに未識別の索引があるときは `--definition` を求めます。HTTP トークンと S3 署名用資格情報は環境変数から取得します。`DB.DerivedEntries` は開いているサイドカーの索引キーと対応するコミットアドレスを返します
 
 `verify --strict` は保持範囲内の未取得チャンクがないこと（`missing_count == 0`）を要求し、履歴圧縮による切断を許容します。`verify --no-history-cut` は `history_cut_count == 0` を要求します。ローカル完全性と全履歴の両方を要求するには `aetherctl verify --strict --no-history-cut --json data.db` を使います。終了コードは成功が 0、実行失敗が 1、引数エラーが 2、指定の検証条件を満たさない場合が 3 です。`--json` は成否を stdout に出力し、stderr は空です。終了コード 3 の出力には `error.kind = "incomplete_closure"`、両方の件数と境界一覧が含まれます。終了コード 3 の人向け表示も stdout に出力します
 

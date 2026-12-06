@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"math"
+	"slices"
 	"time"
 
 	"github.com/mayahiro/aether-go/internal/chunk"
+	"github.com/mayahiro/aether-go/internal/prolly"
 )
 
 var (
@@ -69,11 +71,9 @@ type CopyPlan struct {
 	parentCapacity, treeDepth int
 	marks
 	order, refNodes, heads []Hash
-	source                 *Store
-	metaStage              *Stage
+	stage                  Stage
+	super                  Super
 	retention              *retainedHistory
-	metaRoot               Hash
-	flags                  uint64
 	ctx                    context.Context
 }
 
@@ -101,7 +101,7 @@ func (p *CopyPlan) visit(h Hash, refs bool) (chunk.View, error) {
 		return nil, nil
 	}
 	*set |= mask
-	return p.source.Borrow(h)
+	return p.stage.Borrow(h)
 }
 
 func (p *CopyPlan) tree(h Hash, refs bool) error {
@@ -116,7 +116,7 @@ func (p *CopyPlan) tree(h Hash, refs bool) error {
 	switch v.Kind() {
 	case chunk.Internal:
 		for i := range v.Len() {
-			if !refs && p.source.Meta.Skip(chunk.Edge{Owner: h, Role: chunk.ChildRole, Slot: uint16(i)}, v.Item(i).Hash) {
+			if !refs && p.stage.Base.Meta.Skip(chunk.Edge{Owner: h, Role: chunk.ChildRole, Slot: uint16(i)}, v.Item(i).Hash) {
 				continue
 			}
 			if err := p.tree(v.Item(i).Hash, refs); err != nil {
@@ -132,7 +132,7 @@ func (p *CopyPlan) tree(h Hash, refs bool) error {
 				}
 				p.heads = append(p.heads, Hash(val))
 			} else if blob {
-				if p.source.Meta.Skip(chunk.Edge{Owner: h, Role: chunk.BlobRole, Slot: uint16(i)}, Hash(val)) {
+				if p.stage.Base.Meta.Skip(chunk.Edge{Owner: h, Role: chunk.BlobRole, Slot: uint16(i)}, Hash(val)) {
 					continue
 				}
 				raw, err := p.visit(Hash(val), false)
@@ -162,13 +162,13 @@ func (p *CopyPlan) commit(h Hash, parents []Hash) ([]Hash, error) {
 		role byte
 		h    Hash
 	}{{chunk.RawRole, v.Root()}, {chunk.TableRole, v.TableRoot()}} {
-		if !p.source.Meta.Skip(chunk.Edge{Owner: h, Role: r.role}, r.h) {
+		if !p.stage.Base.Meta.Skip(chunk.Edge{Owner: h, Role: r.role}, r.h) {
 			if err = p.tree(r.h, false); err != nil {
 				return nil, err
 			}
 		}
 	}
-	if sh := v.SchemaHash(); sh != (Hash{}) && !p.source.Meta.Missing(chunk.Edge{Owner: h, Role: chunk.SchemaRole}, sh) {
+	if sh := v.SchemaHash(); sh != (Hash{}) && !p.stage.Base.Meta.Missing(chunk.Edge{Owner: h, Role: chunk.SchemaRole}, sh) {
 		if _, err = p.visit(sh, false); err != nil {
 			return nil, err
 		}
@@ -177,10 +177,10 @@ func (p *CopyPlan) commit(h Hash, parents []Hash) ([]Hash, error) {
 		parent := v.Parent(i)
 		edge := chunk.Edge{Owner: h, Role: chunk.ParentRole, Slot: uint16(i)}
 		if p.retention != nil && !p.retention.keep[parent] {
-			p.retention.cut(p.source.Meta, edge, parent)
+			p.retention.cut(p.stage.Base.Meta, edge, parent)
 			continue
 		}
-		if !p.source.Meta.Skip(edge, parent) {
+		if !p.stage.Base.Meta.Skip(edge, parent) {
 			parents = append(parents, parent)
 		}
 	}
@@ -197,16 +197,59 @@ func MarkWithRetention(ctx context.Context, s *Store, count int, age time.Durati
 	if s.Generation == math.MaxUint64 {
 		return nil, ErrGenerationOverflow
 	}
-	p := &CopyPlan{ctx: ctx, source: s, marks: newMarks(s.index), metaRoot: s.MetaRoot, flags: s.Flags}
-	if err := p.tree(s.Refs, true); err != nil {
+	return newCopyPlan(ctx, s).mark(count, age, now)
+}
+
+func newCopyPlan(ctx context.Context, s *Store) *CopyPlan {
+	return &CopyPlan{ctx: ctx, stage: Stage{Base: s, Meta: EditMeta(s.Meta)}, super: s.Super}
+}
+
+func MarkForExport(ctx context.Context, s *Store, names map[string]Hash, branches []string, count int, age time.Duration, now int64) (*CopyPlan, error) {
+	p := newCopyPlan(ctx, s)
+	p.super.Generation = 1
+	e := p.stage.Meta
+	for k := range e.Entries("\x05") {
+		e.Delete(k)
+	}
+	if len(branches) != 0 {
+		for k := range e.Entries("\x04") {
+			if _, keep := slices.BinarySearch(branches, k[35:len(k)-64]); !keep {
+				e.Delete(k)
+			}
+		}
+		if s.Refs != (Hash{}) && len(branches) < len(names) {
+			ms := make([]prolly.Mutation, 0, len(branches))
+			for _, name := range branches {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				h := names[name]
+				ms = append(ms, prolly.Mutation{Key: []byte(name), Val: h[:]})
+			}
+			root, err := prolly.Apply(&p.stage, Hash{}, ms)
+			if err != nil {
+				return nil, err
+			}
+			p.super.Refs = root
+		}
+	}
+	return p.mark(count, age, now)
+}
+
+func (p *CopyPlan) mark(count int, age time.Duration, now int64) (*CopyPlan, error) {
+	s := p.stage.Base
+	index := s.index
+	if p.stage.additions.used > 0 {
+		index = &Index{top: p.stage.additions, older: index}
+	}
+	p.marks = newMarks(index)
+	if err := p.tree(p.super.Refs, true); err != nil {
 		return nil, err
 	}
-	if s.MetaRoot != (Hash{}) {
-		p.heads = append(p.heads, s.Meta.Heads()...)
-	}
+	p.heads = append(p.heads, p.stage.Meta.Heads()...)
 	var err error
 	if count > 0 || age > 0 {
-		p.retention, err = planHistory(ctx, s, p.heads, count, age, now)
+		p.retention, err = planHistory(p.ctx, s, p.stage.Meta, p.heads, count, age, now)
 		if err != nil {
 			return nil, err
 		}
@@ -225,7 +268,7 @@ func MarkWithRetention(ctx context.Context, s *Store, count int, age time.Durati
 			return nil, err
 		}
 	}
-	if s.MetaRoot != (Hash{}) || p.retention != nil {
+	if s.MetaRoot != (Hash{}) || p.retention != nil || p.stage.additions.used > 0 {
 		if err := p.markMetadata(); err != nil {
 			return nil, err
 		}
@@ -235,12 +278,7 @@ func MarkWithRetention(ctx context.Context, s *Store, count int, age time.Durati
 }
 
 func (p *CopyPlan) markMetadata() error {
-	var e *MetaEdit
-	if p.retention != nil {
-		e = p.retention.edits
-	} else {
-		e = EditMeta(p.source.Meta)
-	}
+	e := p.stage.Meta
 	for _, kind := range []byte{2, 3} {
 		for key := range e.Entries(string([]byte{kind})) {
 			owner := Hash([]byte(key[1:33]))
@@ -250,17 +288,16 @@ func (p *CopyPlan) markMetadata() error {
 			}
 		}
 	}
-	if !e.Changed() {
-		return p.tree(p.metaRoot, false)
+	if !e.Changed() && p.stage.additions.used == 0 {
+		return p.tree(p.super.MetaRoot, false)
 	}
 	retained := e.Metadata
-	stage := &Stage{Base: p.source, Meta: e}
+	stage := &p.stage
 	if err := stage.FinalizeMetadataContext(p.ctx); err != nil {
 		return err
 	}
-	p.metaStage = stage
-	p.metaRoot = stage.metaRoot
-	p.flags = e.Flags()
+	p.super.MetaRoot = stage.metaRoot
+	p.super.Flags = e.Flags()
 	seen := map[Hash]bool{}
 	var walk func(Hash) error
 	walk = func(h Hash) error {
@@ -292,7 +329,7 @@ func (p *CopyPlan) markMetadata() error {
 			}
 		}
 	}
-	return walk(p.metaRoot)
+	return walk(p.super.MetaRoot)
 }
 
 // Copier keeps the physical order and index of the last verified candidate.
@@ -304,13 +341,7 @@ type Copier struct {
 }
 
 func (c *Copier) append(p *CopyPlan, h Hash) (slot, error) {
-	var v chunk.View
-	var err error
-	if p.metaStage != nil {
-		v, err = p.metaStage.Borrow(h)
-	} else {
-		v, err = p.source.Borrow(h)
-	}
+	v, err := p.stage.Borrow(h)
 	if err != nil {
 		return slot{}, err
 	}
@@ -391,10 +422,8 @@ func (c *Copier) Prepare(p *CopyPlan) (*Store, map[string]Hash, uint64, error) {
 	if err := c.File.Truncate(int64(c.tail)); err != nil {
 		return nil, nil, 0, err
 	}
-	super := p.source.Super
+	super := p.super
 	super.Tail = c.tail
-	super.MetaRoot = p.metaRoot
-	super.Flags = p.flags
 	return finishCandidate(p.ctx, c.File, super, p.live)
 }
 

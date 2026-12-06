@@ -18,12 +18,15 @@ type fetchJob struct {
 	hash        Hash32
 	chain, page int
 	speculative bool
+	hintGet     bool
 }
 
 type fetchResult struct {
-	job  fetchJob
-	view chunk.View
-	err  error
+	job       fetchJob
+	view      chunk.View
+	err       error
+	ancestors []Hash32
+	hintOK    bool
 }
 
 type fetchQueue struct {
@@ -52,7 +55,10 @@ type parallelFetch struct {
 	outstanding     int
 	hint            protocol.HistoryHint
 	calls           int
-	tail            Hash32
+	pendingHint     Hash32
+	hintInFlight    bool
+	tail            map[Hash32]int
+	candidateFirst  int
 	candidates      []Hash32
 	remoteCommits   map[Hash32]bool
 	speculating     map[Hash32]fetchJob
@@ -60,16 +66,39 @@ type parallelFetch struct {
 	prefetchedBytes int
 }
 
-func (f *parallelFetch) discover(j fetchJob) error {
-	f.calls++
-	key := f.head
-	if f.calls > 1 {
-		key = j.hash
+func (f *parallelFetch) requestHint(key Hash32) {
+	if f.calls == 0 {
+		key = f.head
 	}
-	ctx, cancel := context.WithTimeout(f.ctx, protocol.HintTimeout)
-	ancestors, ok := f.hint.Get(ctx, key)
-	cancel()
-	f.tail = Hash32{}
+	f.calls++
+	f.pendingHint = key
+	f.hintInFlight = true
+	clear(f.tail)
+}
+
+func (f *parallelFetch) resumePage(h Hash32, chain int) {
+	if f.hintInFlight {
+		return
+	}
+	if !f.remoteCommits[h] {
+		f.tail[h] = max(f.tail[h], chain)
+		return
+	}
+	if chain == hintTriggerDepth {
+		f.requestHint(h)
+		return
+	}
+	v := f.chunks[h]
+	for slot := range v.Len() {
+		parent := v.Parent(slot)
+		if !f.meta.Cut(chunk.Edge{Owner: h, Role: chunk.ParentRole, Slot: uint16(slot)}, parent) {
+			f.resumePage(parent, chain+1)
+		}
+	}
+}
+
+func (f *parallelFetch) acceptHint(ancestors []Hash32, ok bool) error {
+	f.hintInFlight = false
 	if !ok || len(ancestors) == 0 || len(ancestors) > protocol.MaxHintAncestors {
 		return f.ctx.Err()
 	}
@@ -91,30 +120,29 @@ func (f *parallelFetch) discover(j fetchJob) error {
 			f.candidates = append(f.candidates, h)
 		}
 	}
-	if len(ancestors) == protocol.MaxHintAncestors {
-		f.tail = ancestors[len(ancestors)-1]
+	if len(ancestors) == protocol.MaxHintAncestors && f.calls < maxHintCalls {
+		f.resumePage(ancestors[len(ancestors)-1], 0)
 	}
 	return nil
 }
 
 func (f *parallelFetch) visit(j fetchJob, v chunk.View, remote bool) error {
+	if chain, ok := f.tail[j.hash]; ok {
+		j.chain, j.page = chain, f.calls
+		delete(f.tail, j.hash)
+	}
 	if remote {
 		if err := f.store(j.hash, v); err != nil {
 			return err
 		}
 		if f.hint.Get != nil && v.Kind() == chunk.Commit {
 			f.remoteCommits[j.hash] = true
-			if j.chain >= hintTriggerDepth && j.page == f.calls && f.calls < maxHintCalls {
-				if err := f.discover(j); err != nil {
-					return err
-				}
+			if j.chain >= hintTriggerDepth && j.page == f.calls && f.calls < maxHintCalls && !f.hintInFlight {
+				f.requestHint(j.hash)
 			}
 		}
 	} else {
 		j.chain = 0
-	}
-	if j.hash == f.tail {
-		j.chain, j.page = 0, f.calls
 	}
 	f.outstanding--
 	f.expand(j.hash, v, func(h Hash32, parent bool) {
@@ -129,12 +157,25 @@ func (f *parallelFetch) visit(j fetchJob, v chunk.View, remote bool) error {
 }
 
 func (f *parallelFetch) next(limit int) (fetchJob, bool) {
+	if f.pendingHint != (Hash32{}) && len(f.speculating) < limit-1 {
+		key := f.pendingHint
+		f.pendingHint = Hash32{}
+		return fetchJob{hash: key, hintGet: true}, true
+	}
 	if j, ok := f.commits.pop(); ok {
 		return j, true
 	}
-	for len(f.candidates) > 0 && len(f.speculating) < limit-1 && f.prefetchedBytes+(len(f.speculating)+1)*chunk.MaxCommitBytes <= maxHintPrefetchBytes {
-		h := f.candidates[0]
-		f.candidates = f.candidates[1:]
+	speculativeLimit := limit - 1
+	if f.hintInFlight {
+		speculativeLimit--
+	}
+	for len(f.candidates) > 0 && len(f.speculating) < speculativeLimit && f.prefetchedBytes+(len(f.speculating)+1)*chunk.MaxCommitBytes <= maxHintPrefetchBytes {
+		h := f.candidates[f.candidateFirst]
+		f.candidateFirst++
+		if f.candidateFirst == len(f.candidates) {
+			f.candidates = f.candidates[:0]
+			f.candidateFirst = 0
+		}
 		if _, pending := f.speculating[h]; !pending && !f.seen[h] && f.prefetched[h] == nil {
 			f.speculating[h] = fetchJob{}
 			return fetchJob{hash: h, speculative: true}, true
@@ -144,7 +185,7 @@ func (f *parallelFetch) next(limit int) (fetchJob, bool) {
 }
 
 func (f *parallelFetch) prepare(j fetchJob) (bool, error) {
-	if j.speculative {
+	if j.speculative || j.hintGet {
 		return true, nil
 	}
 	v, err := f.local(j.hash)
@@ -168,6 +209,9 @@ func (f *parallelFetch) prepare(j fetchJob) (bool, error) {
 
 func (f *parallelFetch) finish(result fetchResult) error {
 	j, v := result.job, result.view
+	if j.hintGet {
+		return f.acceptHint(result.ancestors, result.hintOK)
+	}
 	if !j.speculative {
 		if result.err != nil {
 			return result.err
@@ -188,10 +232,26 @@ func (f *parallelFetch) finish(result fetchResult) error {
 	return nil
 }
 
+func (f *parallelFetch) read(ctx context.Context, j fetchJob) fetchResult {
+	r := fetchResult{job: j}
+	if j.hintGet {
+		hintCtx, cancel := context.WithTimeout(ctx, protocol.HintTimeout)
+		defer cancel()
+		r.ancestors, r.hintOK = f.hint.Get(hintCtx, j.hash)
+	} else {
+		if j.speculative {
+			ctx = protocol.HintChunkContext(ctx)
+		}
+		r.view, r.err = readRemoteChunk(ctx, f.remote, j.hash)
+	}
+	return r
+}
+
 func (f *graphFetch) fetchParallel(limit int, hint protocol.HistoryHint) error {
 	p := parallelFetch{graphFetch: f, outstanding: 1}
 	if hint.Get != nil && (f.depth == fetchGraph || f.depth == restoreGraph) {
 		p.hint = hint
+		p.tail = make(map[Hash32]int)
 		p.remoteCommits = make(map[Hash32]bool)
 		p.speculating = make(map[Hash32]fetchJob)
 		p.prefetched = make(map[Hash32]chunk.View)
@@ -208,17 +268,9 @@ func (f *graphFetch) fetchParallel(limit int, hint protocol.HistoryHint) error {
 	}()
 	worker := func() {
 		for j := range jobs {
-			readCtx := ctx
-			var stop context.CancelFunc
-			if j.speculative {
-				readCtx, stop = protocol.HintChunkContext(ctx)
-			}
-			v, err := readRemoteChunk(readCtx, f.remote, j.hash)
-			if stop != nil {
-				stop()
-			}
+			result := p.read(ctx, j)
 			select {
-			case results <- fetchResult{j, v, err}:
+			case results <- result:
 			case <-ctx.Done():
 				return
 			}

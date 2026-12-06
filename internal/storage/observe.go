@@ -21,7 +21,12 @@ func OpenObservationFile(path string) (File, error) {
 		}
 		return nil, os.ErrInvalid
 	}
-	return &osFile{File: f, info: st, path: path}, nil
+	paths, err := databasePaths(path)
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	return &osFile{File: f, info: st, path: path, sourcePaths: paths}, nil
 }
 
 type Observation struct {

@@ -16,10 +16,10 @@ type retainedHistory struct {
 	edits              *MetaEdit
 }
 
-func planHistory(ctx context.Context, s *Store, roots []Hash, count int, age time.Duration, now int64) (*retainedHistory, error) {
-	r := &retainedHistory{keep: make(map[Hash]bool), edits: EditMeta(s.Meta)}
+func planHistory(ctx context.Context, s *Store, edits *MetaEdit, roots []Hash, count int, age time.Duration, now int64) (*retainedHistory, error) {
+	r := &retainedHistory{keep: make(map[Hash]bool), edits: edits}
 	var protected []Hash
-	for key := range s.Meta.Entries("\x04") {
+	for key := range edits.Entries("\x04") {
 		end := len(key) - 64
 		protected = append(protected, Hash([]byte(key[end:])), Hash([]byte(key[end+32:])))
 		head, ok, err := prolly.Get(s, s.Refs, []byte(key[35:end]))

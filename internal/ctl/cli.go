@@ -29,6 +29,7 @@ type usage string
 func (e usage) Error() string { return string(e) }
 
 type options struct {
+	branches                                                                                             []string
 	spec                                                                                                 *commandSpec
 	cmd, action, db, table, at, branch, from, to, out, kind, definition, model, remote, endpoint, region string
 	limit, keep, concurrency                                                                             int
@@ -227,6 +228,9 @@ func execute(ctx context.Context, x options) (value any, err error) {
 	if spec == nil {
 		return nil, usage("unknown command or action")
 	}
+	if x.cmd == "snapshot" {
+		return snapshot(ctx, x)
+	}
 	if spec.access == readOnly {
 		o, e := storage.Observe(ctx, x.db)
 		if e != nil {
@@ -262,7 +266,7 @@ func execute(ctx context.Context, x options) (value any, err error) {
 	defer func() { err = errors.Join(err, db.Close()) }()
 	switch x.cmd {
 	case "compact":
-		return db.Compact(ctx, a.RetentionPolicy{KeepAllHistory: x.all, KeepLastCommits: x.keep, KeepDuration: x.duration})
+		return db.Compact(ctx, x.retention())
 	case "derived":
 		return runDerived(ctx, db, x)
 	case "sync":
@@ -285,6 +289,34 @@ func execute(ctx context.Context, x options) (value any, err error) {
 	}
 	return nil, usage("unknown command")
 }
+func (x options) retention() a.RetentionPolicy {
+	return a.RetentionPolicy{KeepAllHistory: x.all, KeepLastCommits: x.keep, KeepDuration: x.duration}
+}
+
+func snapshot(ctx context.Context, x options) (_ any, err error) {
+	db, err := a.OpenReadOnlyContext(ctx, x.db)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { err = errors.Join(err, db.Close()) }()
+	branches := slices.Clone(x.branches)
+	if len(branches) == 0 {
+		branches, err = db.Branches()
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		slices.Sort(branches)
+		branches = slices.Compact(branches)
+	}
+	stats, err := db.ExportSnapshot(ctx, x.out, a.SnapshotExportOptions{Policy: x.retention(), Branches: x.branches})
+	if err != nil {
+		return nil, err
+	}
+	return obj{"out": x.out, "branches": branches, "before_bytes": stats.BeforeBytes, "after_bytes": stats.AfterBytes,
+		"reclaimed_bytes": stats.ReclaimedBytes, "live_chunks": stats.LiveChunks, "duration_ns": stats.Duration.Nanoseconds()}, nil
+}
+
 func runDerived(ctx context.Context, db *a.DB, x options) (any, error) {
 	if x.table == "" {
 		return obj{"table": x.table}, db.CleanDerived(nil)

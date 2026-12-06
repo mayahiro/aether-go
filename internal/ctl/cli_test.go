@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -339,9 +340,8 @@ func TestSyncCommands(t *testing.T) {
 				}
 			}
 			if backend == "s3" {
-				server := httptest.NewServer(http.HandlerFunc(transport))
-				defer server.Close()
-				t.Setenv("AWS_ENDPOINT_URL", server.URL)
+				http.DefaultTransport = dst.PipeTransport(t, http.HandlerFunc(transport))
+				t.Setenv("AWS_ENDPOINT_URL", "http://127.0.0.1")
 			} else {
 				http.DefaultTransport = transport
 			}
@@ -826,4 +826,73 @@ func TestScopedDerivedUsesOwnedDatabaseAfterRename(t *testing.T) {
 			t.Fatal(action, "changed replacement sidecar")
 		}
 	}
+}
+
+func TestSnapshotCommand(t *testing.T) {
+	path, definition := seed(t)
+	out := path + ".snapshot"
+	cli := buildCLI(t, "aetherctl")
+	cli.run(t, 0, "derived", "rebuild", "--table", "Order", "--definition", definition, path)
+	db, err := a.Open(path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.Branch("a,b", "main"); err != nil {
+		t.Fatal(err)
+	}
+	src, side := image(t, path), image(t, path+".derived")
+	result, stderr := cli.run(t, 0, "snapshot", "--out", out, "--keep-last", "1", "--branch", "main", "--branch", "a,b", "--branch", "main", "--json", path)
+	var envelope struct {
+		OK     bool
+		Result map[string]json.RawMessage
+	}
+	if err := json.Unmarshal([]byte(result), &envelope); err != nil || !envelope.OK || stderr != "" {
+		t.Fatal(result, stderr, err)
+	}
+	keys := slices.Sorted(maps.Keys(envelope.Result))
+	if !slices.Equal(keys, []string{"after_bytes", "before_bytes", "branches", "duration_ns", "live_chunks", "out", "reclaimed_bytes"}) {
+		t.Fatal(keys)
+	}
+	var dest string
+	if json.Unmarshal(envelope.Result["out"], &dest) != nil || dest != out || string(envelope.Result["branches"]) != `["a,b","main"]` {
+		t.Fatal(result)
+	}
+	verified, _ := cli.run(t, 0, "verify", "--strict", "--json", out)
+	containsAll(t, verified, `"missing_count":0`, `"history_cut_count":1`)
+	ro, err := a.OpenReadOnly(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	names, err := ro.Branches()
+	sourceRows := path + ".source.jsonl"
+	copyRows := path + ".copy.jsonl"
+	for dbPath, rows := range map[string]string{path: sourceRows, out: copyRows} {
+		cli.run(t, 0, "export", "--table", "Order", "--out", rows, dbPath)
+	}
+	if !bytes.Equal(image(t, sourceRows), image(t, copyRows)) {
+		t.Fatal("typed rows differ")
+	}
+	ro.Close()
+	if err != nil || !slices.Equal(names, []string{"a,b", "main"}) {
+		t.Fatal(names, err)
+	}
+	for _, flags := range [][]string{{"--keep-all"}, {"--keep-duration", "24h"}, {"--keep-last", "2", "--keep-duration", "1h"}} {
+		args := append([]string{"snapshot", "--out", out}, flags...)
+		result, _ := cli.run(t, 0, append(args, path)...)
+		containsAll(t, result, "before_bytes", "branches")
+	}
+	for _, args := range [][]string{{}, {"--out", out, "--keep-all", "--keep-last", "0"}, {"--out", out, "--keep-all", "--keep-duration", "1s"}, {"--out", out, "--keep-duration=-1s"}, {"--out", out, "--keep-last=-1"}} {
+		cli.run(t, 2, append(append([]string{"snapshot"}, args...), path)...)
+	}
+	cli.run(t, 1, "snapshot", "--out", path, path)
+	cli.run(t, 1, "snapshot", "--out", path+".derived", path)
+	if !bytes.Equal(src, image(t, path)) || !bytes.Equal(side, image(t, path+".derived")) {
+		t.Fatal("snapshot command modified source")
+	}
+	help := cli.help(t, "help", "snapshot")
+	if help != cli.help(t, "snapshot", "--help") {
+		t.Fatal("inconsistent snapshot help")
+	}
+	containsAll(t, help, "[read-only, no lock]", "--out", "--keep-all", "--keep-last", "--keep-duration", "--branch", "--json", "Exit codes", "Examples")
 }

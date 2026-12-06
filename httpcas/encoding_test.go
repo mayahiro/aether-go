@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -12,6 +11,7 @@ import (
 	aether "github.com/mayahiro/aether-go"
 	"github.com/mayahiro/aether-go/internal/blake3"
 	"github.com/mayahiro/aether-go/internal/chunk"
+	"github.com/mayahiro/aether-go/internal/dst"
 	"github.com/mayahiro/aether-go/internal/protocol"
 )
 
@@ -25,7 +25,14 @@ func TestIdentityAndWeakTag(t *testing.T) {
 		t.Fatal("accepted weak tag", err)
 	}
 	var calls atomic.Int64
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	tr := dst.PipeTransport(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/probe" {
+			if got := r.Header.Get("Accept-Encoding"); got != "gzip" {
+				t.Errorf("transport sent %q on plain GET", got)
+			}
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
 		calls.Add(1)
 		if r.Header.Get("Accept-Encoding") != "identity" {
 			t.Error(r.Method, r.URL.Path, r.Header)
@@ -37,9 +44,18 @@ func TestIdentityAndWeakTag(t *testing.T) {
 		w.Header().Set("ETag", weak)
 		w.Write(body)
 	}))
-	defer srv.Close()
-	for _, hc := range []*http.Client{nil, srv.Client()} {
-		c, err := NewClient(srv.URL, Config{HTTPClient: hc})
+	const endpoint = "http://127.0.0.1"
+	client := &http.Client{Transport: tr}
+	probe, err := client.Get(endpoint + "/probe")
+	if err != nil {
+		t.Fatal(err)
+	}
+	probe.Body.Close()
+	prior := http.DefaultTransport
+	http.DefaultTransport = tr
+	defer func() { http.DefaultTransport = prior }()
+	for _, hc := range []*http.Client{nil, client} {
+		c, err := NewClient(endpoint, Config{HTTPClient: hc})
 		if err != nil {
 			t.Fatal(err)
 		}

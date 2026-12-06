@@ -42,6 +42,12 @@ func branchFlag(f *flag.FlagSet, x *options) {
 	f.StringVar(&x.branch, "branch", "main", "Local branch name")
 }
 
+func retentionFlags(f *flag.FlagSet, x *options) {
+	f.BoolVar(&x.all, "keep-all", false, "Keep all history (also the default policy). Exclusive with --keep-last and --keep-duration")
+	f.IntVar(&x.keep, "keep-last", 0, "Retain the most recent N commits (>= 0)")
+	f.DurationVar(&x.duration, "keep-duration", 0, "Retain history within this Go duration (>= 0, e.g. 24h)")
+}
+
 func remoteFlags(f *flag.FlagSet, x *options) {
 	branchFlag(f, x)
 	f.StringVar(&x.remote, "remote", "", "CAS URL (https://host/path or s3://bucket/prefix). Supply credentials through the environment")
@@ -85,12 +91,17 @@ var commands = []commandSpec{
 			f.StringVar(&x.out, "out", "", "JSONL path, distinct from the DB and .derived, including aliases, symlinks and hard links")
 		}, required: []string{"table", "out"}, result: "rows, commit. JSONL key and bytes use Base64, int64/uint64/timestamp_ns use decimal strings, hash32 uses lowercase hex, nonfinite float64 uses \"NaN\"/\"+Inf\"/\"-Inf\", NULL is null",
 		example: "--table Order --out rows.jsonl"},
-	{name: "compact", summary: "Compact storage with the requested retention policy", access: writes,
+	{name: "snapshot", summary: "Write a standalone database with selected branches and history", access: readOnly,
 		flags: func(f *flag.FlagSet, x *options) {
-			f.BoolVar(&x.all, "keep-all", false, "Keep all history (also the default policy). Exclusive with --keep-last and --keep-duration")
-			f.IntVar(&x.keep, "keep-last", 0, "Retain the most recent N commits (>= 0)")
-			f.DurationVar(&x.duration, "keep-duration", 0, "Retain history within this Go duration (>= 0, e.g. 24h)")
-		}, result: "BeforeBytes, AfterBytes, ReclaimedBytes, LiveChunks, Duration", example: "--keep-last 10"},
+			retentionFlags(f, x)
+			f.StringVar(&x.out, "out", "", "Output snapshot DB path (0600), distinct from the DB, .derived and .lock")
+			f.Func("branch", "Branch `name` to include (repeatable, defaults to all branches, must include main)", func(name string) error {
+				x.branches = append(x.branches, name)
+				return nil
+			})
+		}, required: []string{"out"}, result: "out, branches, before_bytes, after_bytes, reclaimed_bytes, live_chunks, duration_ns", example: "--out release.db --keep-last 1 --branch main"},
+	{name: "compact", summary: "Compact storage with the requested retention policy", access: writes,
+		flags: retentionFlags, result: "BeforeBytes, AfterBytes, ReclaimedBytes, LiveChunks, Duration", example: "--keep-last 10"},
 	{name: "derived", summary: "Manage the local derived index sidecar", actions: []commandSpec{
 		{name: "rebuild", summary: "Build derived indexes at a snapshot", access: writes,
 			flags: func(f *flag.FlagSet, x *options) {
@@ -187,7 +198,7 @@ func helpText(x options) string {
 		fmt.Fprintln(&b, "Usage: aetherctl <command> [action] [flags] <db>")
 		fmt.Fprintln(&b, placement+"\n\nCommands")
 		writeCommands(&b, "", commands)
-		fmt.Fprintln(&b, "Read-only commands require a quiescent DB or consistent copy and preserve the DB and .derived. Writers take the exclusive DB lock. Only sync pull can create a DB.")
+		fmt.Fprintln(&b, "Read-only commands require a quiescent DB or consistent copy and preserve the DB and .derived. Writers take the exclusive DB lock. Only sync pull can create the input DB.")
 		fmt.Fprintln(&b, "\nCommon flags: --json, -h, --help. Use aetherctl help <command> [action] for details.")
 		fmt.Fprintln(&b, "\n"+outputContract+"\n\n"+refSyntax+"\n"+remoteEnv+"\n\nExamples")
 		for i := range commands {
