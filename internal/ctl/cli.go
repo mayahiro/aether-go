@@ -266,7 +266,8 @@ func execute(ctx context.Context, x options) (value any, err error) {
 	defer func() { err = errors.Join(err, db.Close()) }()
 	switch x.cmd {
 	case "compact":
-		return db.Compact(ctx, x.retention())
+		stats, err := db.Compact(ctx, x.retention())
+		return compactResult(stats), err
 	case "derived":
 		return runDerived(ctx, db, x)
 	case "sync":
@@ -293,6 +294,16 @@ func (x options) retention() a.RetentionPolicy {
 	return a.RetentionPolicy{KeepAllHistory: x.all, KeepLastCommits: x.keep, KeepDuration: x.duration}
 }
 
+func compactResult(stats a.CompactStats) obj {
+	return obj{
+		"before_bytes":    stats.BeforeBytes,
+		"after_bytes":     stats.AfterBytes,
+		"reclaimed_bytes": stats.ReclaimedBytes,
+		"live_chunks":     stats.LiveChunks,
+		"duration_ns":     stats.Duration.Nanoseconds(),
+	}
+}
+
 func snapshot(ctx context.Context, x options) (_ any, err error) {
 	db, err := a.OpenReadOnlyContext(ctx, x.db)
 	if err != nil {
@@ -313,8 +324,10 @@ func snapshot(ctx context.Context, x options) (_ any, err error) {
 	if err != nil {
 		return nil, err
 	}
-	return obj{"out": x.out, "branches": branches, "before_bytes": stats.BeforeBytes, "after_bytes": stats.AfterBytes,
-		"reclaimed_bytes": stats.ReclaimedBytes, "live_chunks": stats.LiveChunks, "duration_ns": stats.Duration.Nanoseconds()}, nil
+	result := compactResult(stats)
+	result["out"] = x.out
+	result["branches"] = branches
+	return result, nil
 }
 
 func runDerived(ctx context.Context, db *a.DB, x options) (any, error) {

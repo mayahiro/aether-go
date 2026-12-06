@@ -60,6 +60,8 @@ func transferFlags(f *flag.FlagSet, x *options) {
 	f.IntVar(&x.concurrency, "concurrency", 0, "Max concurrent chunk transfers (0 uses default 16, >= 0)")
 }
 
+const compactResultFields = "before_bytes, after_bytes, reclaimed_bytes, live_chunks, duration_ns"
+
 var commands = []commandSpec{
 	{name: "inspect", summary: "Inspect the committed generation, physical storage and derived indexes", access: readOnly,
 		flags:  func(f *flag.FlagSet, x *options) { tableFlag(f, x); atFlag(f, x); definitionFlag(f, x) },
@@ -99,9 +101,9 @@ var commands = []commandSpec{
 				x.branches = append(x.branches, name)
 				return nil
 			})
-		}, required: []string{"out"}, result: "out, branches, before_bytes, after_bytes, reclaimed_bytes, live_chunks, duration_ns", example: "--out release.db --keep-last 1 --branch main"},
+		}, required: []string{"out"}, result: "out, branches, " + compactResultFields, example: "--out release.db --keep-last 1 --branch main"},
 	{name: "compact", summary: "Compact storage with the requested retention policy", access: writes,
-		flags: retentionFlags, result: "BeforeBytes, AfterBytes, ReclaimedBytes, LiveChunks, Duration", example: "--keep-last 10"},
+		flags: retentionFlags, result: compactResultFields, example: "--keep-last 10"},
 	{name: "derived", summary: "Manage the local derived index sidecar", actions: []commandSpec{
 		{name: "rebuild", summary: "Build derived indexes at a snapshot", access: writes,
 			flags: func(f *flag.FlagSet, x *options) {

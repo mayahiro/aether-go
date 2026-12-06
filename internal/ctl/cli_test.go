@@ -187,7 +187,19 @@ func TestCommandProcess(t *testing.T) {
 	if err = owned.Close(); err != nil {
 		t.Fatal(err)
 	}
-	invoke(0, "compact", "--keep-last", "1", "--json", db)
+	var compact struct{ Result map[string]int64 }
+	if err := json.Unmarshal(invoke(0, "compact", "--keep-last", "1", "--json", db), &compact); err != nil {
+		t.Fatal(err)
+	}
+	compactKeys := []string{"after_bytes", "before_bytes", "duration_ns", "live_chunks", "reclaimed_bytes"}
+	if keys := slices.Sorted(maps.Keys(compact.Result)); !slices.Equal(keys, compactKeys) {
+		t.Errorf("compact result keys = %v, want %v", keys, compactKeys)
+	}
+	stats := compact.Result
+	if stats["after_bytes"] != int64(len(image(t, db))) || stats["reclaimed_bytes"] != max(0, stats["before_bytes"]-stats["after_bytes"]) ||
+		stats["before_bytes"] <= 0 || stats["live_chunks"] <= 0 || stats["duration_ns"] <= 0 {
+		t.Errorf("unexpected compact statistics: %v", stats)
+	}
 	invoke(0, "compact", "--keep-duration", "1s", "--json", db)
 	invoke(0, "verify", "--json", db)
 	invoke(0, "verify", "--strict", "--json", db)
@@ -213,7 +225,8 @@ func TestCommandProcess(t *testing.T) {
 		}
 	}
 	invoke(0, "compact", "--keep-all", "--json", db)
-	invoke(0, "compact", "--keep-all", db)
+	containsAll(t, string(invoke(0, "help", "compact")), "\nResult: before_bytes, after_bytes, reclaimed_bytes, live_chunks, duration_ns\n")
+	containsAll(t, string(invoke(0, "compact", "--keep-all", db)), compactKeys...)
 	invoke(2, "sync", "push", "--partial", "--json", db)
 	invoke(2, "sync", "status", "--secret-access-key", "x", "--json", db)
 	for _, b := range [][]byte{nil, []byte("damaged")} {

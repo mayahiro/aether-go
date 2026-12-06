@@ -111,6 +111,9 @@ func (w *snapshotWork) checkProtected(parent, out os.FileInfo, path string, fold
 		dir, name := filepath.Split(path)
 		if name == w.target || (folded && strings.EqualFold(name, w.target)) {
 			st, err := os.Stat(dir)
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
 			if err != nil {
 				return err
 			}
@@ -178,10 +181,13 @@ func (OSFS) BeginSnapshot(source File, path string) (_ SnapshotWork, err error) 
 	if err == nil {
 		err = f.Chmod(0600)
 	}
+	if err == nil {
+		w.candidate = &osFile{File: f, info: st}
+		err = w.checkTarget()
+	}
 	if err != nil {
 		return nil, errors.Join(err, f.Close(), root.Remove(w.temp))
 	}
-	w.candidate = &osFile{File: f, info: st}
 	return w, nil
 }
 

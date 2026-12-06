@@ -332,6 +332,67 @@ func TestExportSnapshotPathAliases(t *testing.T) {
 	}
 }
 
+func TestExportSnapshotDanglingSidecar(t *testing.T) {
+	for _, suffix := range []string{".derived", ".lock"} {
+		t.Run(suffix, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "source.db")
+			db := openNamed(t, nil, path)
+			head := mustPut(t, db, "main", "row", nil)
+			target := filepath.Join("missing", "release.db")
+			requireOK(t, os.Symlink(target, path+suffix))
+
+			out := filepath.Join(t.TempDir(), "release.db")
+			_, err := db.ExportSnapshot(t.Context(), out, SnapshotExportOptions{})
+			requireOK(t, err)
+			copyDB, err := OpenReadOnly(out)
+			requireOK(t, err)
+			defer copyDB.Close()
+			got, err := copyDB.Head("main")
+			requireOK(t, err)
+			if got != head {
+				t.Fatalf("exported head = %v, want %v", got, head)
+			}
+
+			requireOK(t, os.Mkdir(filepath.Join(dir, "missing"), 0700))
+			_, err = db.ExportSnapshot(t.Context(), filepath.Join(dir, target), SnapshotExportOptions{})
+			wantErr(t, err, os.ErrInvalid)
+		})
+	}
+}
+
+func TestExportSnapshotCaseInsensitiveSidecars(t *testing.T) {
+	dir := t.TempDir()
+	db := openNamed(t, nil, filepath.Join(dir, "source.db"))
+	_, err := os.Stat(filepath.Join(dir, "SOURCE.DB"))
+	if errors.Is(err, os.ErrNotExist) {
+		t.Skip("requires a case-insensitive filesystem")
+	}
+	requireOK(t, err)
+	fs := storage.OSFS{}
+	for _, name := range []string{"SOURCE.DB.DERIVED", "SOURCE.DB.LOCK"} {
+		t.Run(name, func(t *testing.T) {
+			out := filepath.Join(dir, name)
+			work, err := fs.BeginSnapshot(db.current.Load().owner.file, out)
+			if work != nil {
+				defer work.Cleanup()
+				defer work.Candidate().Close()
+				t.Fatal("BeginSnapshot returned a candidate for a protected name")
+			}
+			wantErr(t, err, os.ErrInvalid)
+			_, err = db.ExportSnapshot(t.Context(), out, SnapshotExportOptions{})
+			wantErr(t, err, os.ErrInvalid)
+			_, err = os.Lstat(out)
+			wantErr(t, err, os.ErrNotExist)
+			temps, err := filepath.Glob(filepath.Join(dir, ".aether-snapshot-*"))
+			requireOK(t, err)
+			if len(temps) != 0 {
+				t.Fatalf("snapshot candidates left behind: %v", temps)
+			}
+		})
+	}
+}
+
 func TestExportSnapshotFailureAtomicity(t *testing.T) {
 	for _, point := range []string{"snapshot-file-mid-log", "snapshot-file-before-sync", "snapshot-file-before-map", "snapshot-before-rename", "snapshot-before-directory-sync"} {
 		for _, cancelled := range []bool{false, true} {
