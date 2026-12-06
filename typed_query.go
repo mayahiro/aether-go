@@ -264,29 +264,41 @@ func (q *TypedQuery[V]) walk(visit func(string, RecordView, V) bool) error {
 		if ctx.Err() != nil {
 			return false
 		}
-		if q.first.Op != "" && !q.first.matches(row) {
-			return true
-		}
-		for i := range q.tests {
-			if !q.tests[i].matches(row) {
-				return true
-			}
-		}
 		key := borrowedKey(k)
-		v := q.view(key, row)
-		if q.hasWhere() && !q.predicate.matches(row, v) {
+		if !q.matchesFields(row) {
 			return true
 		}
-		for i := range q.where {
-			if !q.where[i].matches(row, v) {
-				return true
-			}
+		v := q.view(key, row)
+		if !q.matchesWhere(row, v) {
+			return true
 		}
 		stopped = !visit(key, row, v)
 		return !stopped
 	})
 }
 
+func (q *TypedQuery[V]) matchesFields(row RecordView) bool {
+	if q.first.Op != "" && !q.first.matches(row) {
+		return false
+	}
+	for i := range q.tests {
+		if !q.tests[i].matches(row) {
+			return false
+		}
+	}
+	return true
+}
+func (q *TypedQuery[V]) matchesWhere(row RecordView, v V) bool {
+	if q.hasWhere() && !q.predicate.matches(row, v) {
+		return false
+	}
+	for i := range q.where {
+		if !q.where[i].matches(row, v) {
+			return false
+		}
+	}
+	return true
+}
 func (q *TypedQuery[V]) int64Ranges() (filters, predicates int64Range, ok bool) {
 	if q.snap == nil || q.search.FTS != nil || q.search.Vector != nil || q.bounds == (keyRange{}) || q.bounds.point != "" || q.first.field.Nullable || q.predicate.fn != nil {
 		return

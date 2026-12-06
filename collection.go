@@ -137,17 +137,8 @@ func (t *transaction) SetSchema(s Schema) error {
 		return err
 	}
 	if t.rows != nil {
-		for _, row := range t.rows.changes {
-			if row.Delete {
-				continue
-			}
-			table := s.Table(binary.BigEndian.Uint32(row.Key[1:]))
-			if table == nil {
-				return ErrIncompatibleSchema
-			}
-			if _, err := record.Parse(table, row.Val); err != nil {
-				return ErrIncompatibleSchema
-			}
+		if err := t.checkStagedSchema(&s); err != nil {
+			return err
 		}
 	}
 	copy := s.Clone()
@@ -358,7 +349,17 @@ func (c WriteCollection) Put(key []byte, b RecordBuilder) error {
 		return err
 	}
 	var buf [MaxKeyBytes]byte
-	return c.tx.rows.putOwned(primary(buf[:0], c.table.TableID, key), raw)
+	k := primary(buf[:0], c.table.TableID, key)
+	defs, err := c.tx.indexesFor(c.table.TableID)
+	if err != nil {
+		return err
+	}
+	if len(defs) > 0 {
+		if err := c.maintain(defs, k, raw); err != nil {
+			return err
+		}
+	}
+	return c.tx.rows.putOwned(k, raw)
 }
 
 // Delete removes the row if present.
@@ -373,5 +374,15 @@ func (c WriteCollection) Delete(key []byte) error {
 		return ErrInvalidRecord
 	}
 	var buf [MaxKeyBytes]byte
-	return c.tx.rows.Delete(primary(buf[:0], c.table.TableID, key))
+	k := primary(buf[:0], c.table.TableID, key)
+	defs, err := c.tx.indexesFor(c.table.TableID)
+	if err != nil {
+		return err
+	}
+	if len(defs) > 0 {
+		if err := c.maintain(defs, k, nil); err != nil {
+			return err
+		}
+	}
+	return c.tx.rows.Delete(k)
 }

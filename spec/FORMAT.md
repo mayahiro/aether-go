@@ -1,6 +1,6 @@
 # AetherDB Core Format v1
 
-Integers use little-endian encoding except for the table ID in table-tree keys. Keys compare lexicographically as unsigned bytes, with a shorter prefix first. A chunk address is the first 32 bytes of unkeyed BLAKE3 over the complete header and body. The zero address denotes an empty tree or an unset field. Stored chunks must have nonzero addresses. Log padding is outside the digest. The hash algorithm is specified by the [BLAKE3 project](https://github.com/BLAKE3-team/BLAKE3-specs).
+Integers use little-endian encoding except for table and index IDs in table-tree keys and the order-preserving numeric components of secondary-index keys, which use big-endian order. Keys compare lexicographically as unsigned bytes, with a shorter prefix first. A chunk address is the first 32 bytes of unkeyed BLAKE3 over the complete header and body. The zero address denotes an empty tree or an unset field. Stored chunks must have nonzero addresses. Log padding is outside the digest. The hash algorithm is specified by the [BLAKE3 project](https://github.com/BLAKE3-team/BLAKE3-specs).
 
 ## Chunk header
 
@@ -96,11 +96,34 @@ Both modes use the other valid header when a header fails validation. When the n
 
 ## Schemas and typed records
 
-The independent table tree uses keys consisting of byte 1, a big-endian nonzero uint32 table ID and 1 through 2043 primary-key bytes. The upper bound of the last table is the single byte 2.
+Rows in the independent table tree use keys consisting of byte 1, a big-endian nonzero uint32 table ID and 1 through 2043 primary-key bytes. The upper bound of the last table is the single byte 2.
 
 A schema (kind 5) starts with its uint32 application version, uint16 table count and two zero bytes. The count matches the chunk entry count. Each table stores uint32 ID, uint16 name length, uint16 positive field count, name bytes and fields. Each field stores uint16 zero-based consecutive ID, uint8 type, uint8 flags, uint16 name length and name bytes. Table IDs increase strictly. Names are unique nonempty UTF-8 byte strings within their namespace. Scalar types 1 through 8 are bool, int64, uint64, float64, timestamp in nanoseconds, bytes, UTF-8 string and 32-byte application hash. Flag bits 0 and 1 mean nullable and deprecated. All schema and row integers use little-endian order. Schema version starts at one. A direct evolution increments it, preserves existing identities and can add tables, append nullable fields or deprecate fields. A branch that introduces version one and evolves through several versions can merge with a branch that still has the common ancestor's schema. If both branches evolve to different schemas, the merge returns `ErrIncompatibleSchema`.
 
 A row begins with uint16 version 1, uint16 field count and four zero bytes. Its NULL bitmap (least significant bit first) occupies the next multiple of eight bytes. Unused bits and padding bytes are zero. Each field has an eight-byte slot. NULL slots are zero. Booleans encode 0 or 1. Signed zero encodes as zero and every floating-point NaN encodes as `7ff8000000000000` in numeric hexadecimal notation. Variable-size values and application hashes use uint32 offset from the row start and uint32 length. Nonempty payloads follow the slots contiguously in field order. Empty strings and bytes have a zero slot. The NULL bit distinguishes an empty value from NULL. Rows can omit nullable fields added in later schema versions.
+
+## Secondary indexes in the table tree
+
+Index entries and definitions share the table tree with rows. Both use a seven-byte prefix consisting of a tag, a nonzero big-endian uint32 table ID and a nonzero big-endian uint16 index ID. Tag 02 holds entries. Tag 03 holds one definition at the exact prefix. Values for both tags must be inline. Other table tags are invalid. The upper bound of the final entry range is the single byte 03 and the upper bound of all definitions is 04.
+
+A definition consists of version 1, flags (bit 0 means unique), a one-byte column count from 1 through 16, and three bytes per column. Each column contains a little-endian uint16 field ID and one flag byte (bit 0 means descending). All unused flag bits are zero. Field IDs must exist in the table and be distinct. The schema supplies the type and nullability.
+
+| Field | Ascending encoding |
+| --- | --- |
+| bool | One byte, 00 or 01 |
+| uint64 | Eight big-endian bytes |
+| int64, timestamp_ns | Flip the sign bit, then store eight big-endian bytes |
+| float64 | Normalize signed zero and NaN as in Record v1. Complement negative bit patterns and flip the sign bit on other patterns. Store eight big-endian bytes |
+| hash32 | The original 32 bytes |
+| string, bytes | Replace each 00 with 00 FF, then append 00 00. Strings must be valid UTF-8 |
+
+For a nullable field, encode NULL as 00 and prefix each present scalar with 01. Omitted nullable fields in older rows encode as NULL. Complement every byte of a descending column, including its nullable tag, escape sequences and terminator. Concatenate the column encodings after the 02 prefix. For a unique tuple with all columns present, the inline value holds the primary key. Otherwise append the raw primary key to the tuple and use an empty value. Primary keys have 1 through 2043 bytes, including in unique values. The complete key has at most 2048 bytes. Equal tuples are ordered by ascending primary key in forward scans.
+
+For a column tuple prefix `P`, an equality scan starts at `P || encoded(value)` and ends at its byte-prefix successor. Form a successor by incrementing the last byte below FF and dropping following bytes. For a string or bytes prefix, omit the terminator and include the non-NULL tag when applicable before complementing a descending column. Intersect ordinary comparisons with the present-value range and, for floats, the inclusive range from negative to positive infinity. A NaN comparison argument produces an empty result. Physical forward scans place NULL first on ascending columns and last on descending columns. The canonical NaN participates in uniqueness.
+
+A cursor carries the entire entry key after its seven-byte prefix. Validate its full tuple and primary-key suffix. A forward page starts at the greater of its lower bound and the complete cursor key and skips an exact match. A reverse page ends at the lesser of its exclusive upper bound and the complete cursor key. This preserves prefix-related primary keys and the maximum legal key length.
+
+Readers validate tuple boundaries, flags, canonical floats, UTF-8, escapes, primary keys and value placement against the definition. An entry without its definition is corrupt once the definition range is available. A complete content audit also checks the expected entries against the rows. The portable fixture includes scalar encodings in both directions, definitions, entries and a mixed table-root digest. [Secondary index fixture](vectors/secondary_index_v1.json)
 
 ## Local metadata and retention
 

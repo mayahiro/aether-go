@@ -3,7 +3,6 @@ package graph
 
 import (
 	"bytes"
-	"encoding/binary"
 	"errors"
 
 	"github.com/mayahiro/aether-go/internal/chunk"
@@ -15,8 +14,8 @@ import (
 type Hash = chunk.Hash32
 type Skip func(chunk.Edge, Hash) bool
 type treeKey struct {
-	h, schema Hash
-	table     bool
+	h, schema, indexDefsHash, pendingRoot Hash
+	table                                 bool
 }
 type summary struct {
 	min, max []byte
@@ -45,6 +44,7 @@ type partialCommit struct {
 }
 
 type verifier struct {
+	defs              indexDefinitions
 	r                 prolly.Reader
 	c                 *Cache
 	skip              Skip
@@ -149,10 +149,16 @@ func (v verifier) verifyCommit(h Hash, raw chunk.View) error {
 			continue
 		}
 		key := treeKey{h: t.root, table: t.role == chunk.TableRole}
+		var sub summary
 		if key.table {
+			if sh == (Hash{}) {
+				return chunk.ErrCorrupt
+			}
 			key.schema = sh
+			sub, err = v.tableTree(key, schema)
+		} else {
+			sub, err = v.tree(key, schema, -1)
 		}
-		sub, err := v.tree(key, schema, -1)
 		if err != nil {
 			return err
 		}
@@ -259,7 +265,7 @@ func (v verifier) tree(k treeKey, s *record.Schema, level int) (summary, error) 
 	if (level >= 0 && int(raw.Level()) != level) || raw.Kind() != chunk.Leaf && raw.Kind() != chunk.Internal {
 		return sub, chunk.ErrCorrupt
 	}
-	sub = summary{min: raw.Key(0), max: raw.Key(raw.Len() - 1), count: raw.Count(), level: raw.Level(), complete: !k.table || s != nil}
+	sub = summary{min: raw.Key(0), max: raw.Key(raw.Len() - 1), count: raw.Count(), level: raw.Level(), complete: !k.table || s != nil && !v.defs.pending}
 	for i := range raw.Len() {
 		e := raw.Item(i)
 		if raw.Kind() == chunk.Internal {
@@ -284,12 +290,9 @@ func (v verifier) tree(k treeKey, s *record.Schema, level int) (summary, error) 
 		}
 		var table *record.TableSchema
 		if k.table {
-			if len(e.Key) < 6 || e.Key[0] != 1 {
-				return sub, chunk.ErrCorrupt
-			}
-			table = s.Table(binary.BigEndian.Uint32(e.Key[1:]))
-			if s != nil && table == nil {
-				return sub, chunk.ErrCorrupt
+			table, err = v.defs.leaf(s, e)
+			if err != nil {
+				return sub, err
 			}
 		}
 		value := e.Val

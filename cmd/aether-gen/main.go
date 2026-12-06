@@ -55,10 +55,13 @@ Schema input
   Set go_plural on a table to override its generated query name. Physical field
   types: bool, int64, uint64, float64, timestamp_ns, bytes, string, hash32.
   Optional search entries specify version, table_id, indexed_fts and/or vector.
+  Tables can declare indexes with id, name and ordered fields. Set unique for
+  uniqueness, and desc on a field for descending order.
 
 Generated API
   MigrateSchema, RegisterSchema, Put<T>, Delete<T>, Get<T>, Get<T>Tx,
   <T>View.Copy(), <Plural>(snap), <Plural>Tx(tx), Diff<Plural>, Diff<Plural>Branches
+  Indexed schemas also expose <Plural>By<Index>, unique lookups and PruneIndexes.
 
 Files and compatibility
   Use distinct paths for input, Go output, lock, IR and the adjacent .guard,

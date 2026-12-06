@@ -909,3 +909,49 @@ func TestSnapshotCommand(t *testing.T) {
 	}
 	containsAll(t, help, "[read-only, no lock]", "--out", "--keep-all", "--keep-last", "--keep-duration", "--branch", "--json", "Exit codes", "Examples")
 }
+
+func TestVerifySecondaryIndexOutput(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "db")
+	db, e := a.Open(path, nil)
+	if e != nil {
+		t.Fatal(e)
+	}
+	_, e = db.Update("main", func(tx a.WriteTx) error {
+		schema := a.Schema{Version: 1, Tables: []a.TableSchema{{TableID: 1, Name: "T", Fields: []a.FieldSchema{{Name: "f", Type: a.FieldString}}}}}
+		if err := a.RegisterSchemaWithIndexes(tx, schema, []a.IndexDefinition{{TableID: 1, IndexID: 1, Columns: []a.IndexColumn{{FieldID: 0}}}}); err != nil {
+			return err
+		}
+		c, err := tx.Table(1)
+		if err != nil {
+			return err
+		}
+		return c.Put([]byte("k"), a.RecordBuilder{Values: []any{"value"}})
+	})
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e = db.Branch("shared", "main"); e != nil {
+		t.Fatal(e)
+	}
+	if e = db.Close(); e != nil {
+		t.Fatal(e)
+	}
+	for _, enabled := range []bool{false, true} {
+		args := []string{"verify", "--json"}
+		if enabled {
+			args = append(args, "--verify-indexes")
+		}
+		var out, stderr bytes.Buffer
+		if exit := Run(t.Context(), append(args, path), &out, &stderr); exit != 0 {
+			t.Fatal(exit, stderr.String())
+		}
+		var data struct{ Result map[string]any }
+		if err := json.Unmarshal(out.Bytes(), &data); err != nil {
+			t.Fatal(err)
+		}
+		value, ok := data.Result["indexes_verified"]
+		if ok != enabled || enabled && value != true {
+			t.Fatal(out.String())
+		}
+	}
+}

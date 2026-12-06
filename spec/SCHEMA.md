@@ -24,3 +24,24 @@ To compile a consumer with fusion, put `aether-fuse` on PATH and pass `-toolexec
 ## Reproducing the portable fixture
 
 From the module root, run `python3 spec/generate_schema_ir.py` to regenerate `spec/vectors/schema_ir_v1.json`. The script assembles the expected IR separately and takes the original and evolved schema bytes and BLAKE3 digests from the existing physical schema fixture. The conformance test decodes the input, compares the IR, encodes each physical schema with the core encoder and checks its chunk and address. [Schema IR fixture](vectors/schema_ir_v1.json) and [physical schema fixture](vectors/schema_v1.json)
+
+## Declarative secondary indexes
+
+A table can declare an ordered tuple of field IDs. Each index requires an ID in 1 through 65535, a nonempty unique name and one through sixteen distinct fields. Each field requires its zero-based ID. The optional flags `unique` and `desc` default to false. The optional `go_name` overrides the exported index name.
+
+```json
+"indexes": [
+  {"id": 1, "name": "slug", "unique": true, "fields": [{"id": 0}]},
+  {"id": 2, "name": "maker_date", "fields": [{"id": 1}, {"id": 2, "desc": true}]}
+]
+```
+
+The lock records active and retired physical definitions. Removing an index permanently retires its ID within its table, even for an identical replacement. Introduce a new ID to change columns, order or uniqueness. New indexes may reference active fields. Deprecating an already indexed field preserves maintenance. Index-only changes keep the physical schema version. Schemas with no index history omit index metadata from the lock and IR.
+
+Generated registration and the final migration step backfill all new indexes atomically. A duplicate non-NULL unique tuple aborts the change. Multiple NULL tuples are distinct. All NaNs share one unique value. Writers on the same physical schema maintain every built definition, including indexes absent from their generated code. After all writers that can reintroduce retired definitions stop, call the generated `PruneIndexes` to remove the explicit retired set. Upgrade every reader, writer, CLI and remote validator before adding the first index. Opening an indexed database or retained indexed history with an earlier runtime can lose a generation during recovery. Rollback to that runtime is unsupported.
+
+For a table named Video the example generates `GetVideoBySlug(s, slug)` and `VideosByMakerDate(s).EQ(maker).Between(start, end)`, with corresponding transaction readers. EQ and nullable IsNull advance one column. Range comparisons and string/bytes Prefix finish the tuple constraints. Comparisons exclude NULL and NaN on the constrained column. NaN arguments yield no matches. Prefix accepts embedded zero bytes. Desc reverses the entire scan. After copies the cursor from Keys or IterWithCursor and resumes strictly beyond that entry in the traversal direction. Use the same snapshot for successive pages.
+
+Keys reads index entries alone. Iter, IterWithCursor and unique lookups cross-check the fetched row. Filter and Where return a row-only plan. Limit counts matches after predicates and Count honors the same bounds, cursor and limit. Two key streams can be intersected in constant memory when their residual sort orders agree. A merge between incompatible definitions fails with ErrIncompatibleIndex. A uniqueness collision across branches fails with ErrUniqueConflict and synchronization retains the conflicting heads.
+
+Run `aetherctl verify --verify-indexes --json <db>` for a full row-to-index comparison at each distinct branch head. A successful report adds `indexes_verified: true`. Run `python3 spec/generate_secondary_index.py` from the module root to regenerate the language-independent fixture. [Physical encodings](FORMAT.md#secondary-indexes-in-the-table-tree)

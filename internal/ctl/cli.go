@@ -34,7 +34,7 @@ type options struct {
 	cmd, action, db, table, at, branch, from, to, out, kind, definition, model, remote, endpoint, region string
 	limit, keep, concurrency                                                                             int
 	duration                                                                                             time.Duration
-	strict, noHistoryCut, json, all, partial, help, preserveHistory                                      bool
+	strict, noHistoryCut, verifyIndexes, json, all, partial, help, preserveHistory                       bool
 }
 
 func (x options) commandPath() string {
@@ -241,7 +241,7 @@ func execute(ctx context.Context, x options) (value any, err error) {
 		case "inspect":
 			return inspect(o, x)
 		case "verify":
-			return verify(o, x)
+			return verify(ctx, o, x)
 		case "branches":
 			return branches(o)
 		case "log":

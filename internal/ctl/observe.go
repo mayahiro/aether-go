@@ -20,6 +20,7 @@ import (
 	"github.com/mayahiro/aether-go/internal/chunk"
 	"github.com/mayahiro/aether-go/internal/columnar"
 	"github.com/mayahiro/aether-go/internal/derived"
+	"github.com/mayahiro/aether-go/internal/index"
 	"github.com/mayahiro/aether-go/internal/prolly"
 	"github.com/mayahiro/aether-go/internal/record"
 	"github.com/mayahiro/aether-go/internal/storage"
@@ -197,7 +198,7 @@ func inspect(o *observation, x options) (any, error) {
 	state["unidentified"] = unknown
 	return obj{"format": storage.FormatVersion, "flags": o.Flags, "generation": o.Generation, "slots": slots, "branch_count": len(o.Names), "committed_bytes": o.Tail, "uncommitted_tail": uint64(o.Size) - o.Tail, "chunk_kinds": stats, "dead_ratio": ratio, "local_only": o.Flags&1 != 0, "derived": state}, nil
 }
-func verify(o *observation, x options) (any, error) {
+func verify(ctx context.Context, o *observation, x options) (any, error) {
 	b := boundaries(o)
 	missing := 0
 	for _, edge := range b {
@@ -209,6 +210,28 @@ func verify(o *observation, x options) (any, error) {
 	result := obj{"generation": o.Generation, "boundaries": b, "missing_count": missing, "history_cut_count": cut}
 	if x.strict && missing != 0 || x.noHistoryCut && cut != 0 {
 		return result, fmt.Errorf("%w (missing=%d, history_cut=%d)", strictBoundary, missing, cut)
+	}
+	if x.verifyIndexes {
+		checked := map[a.Hash32]bool{}
+		for _, branch := range slices.Sorted(maps.Keys(o.Names)) {
+			h := o.Names[branch]
+			if h == (a.Hash32{}) || checked[h] {
+				continue
+			}
+			schema, _, err := schemaAt(o, h)
+			if err != nil {
+				return nil, err
+			}
+			commit, err := o.Borrow(h)
+			if err != nil {
+				return nil, err
+			}
+			if err = index.Verify(ctx, o, commit.TableRoot(), schema); err != nil {
+				return nil, err
+			}
+			checked[h] = true
+		}
+		result["indexes_verified"] = true
 	}
 	return result, nil
 }

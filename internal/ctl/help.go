@@ -68,9 +68,10 @@ var commands = []commandSpec{
 		result: "format, flags, generation, slots, branch_count, committed_bytes, uncommitted_tail, chunk_kinds, dead_ratio, local_only, derived"},
 	{name: "verify", summary: "Verify the selected generation and report every declared boundary", access: readOnly,
 		flags: func(f *flag.FlagSet, x *options) {
+			f.BoolVar(&x.verifyIndexes, "verify-indexes", false, "Cross-check secondary indexes at every branch head")
 			f.BoolVar(&x.strict, "strict", false, "Require missing == 0. Retention history_cut boundaries are allowed")
 			f.BoolVar(&x.noHistoryCut, "no-history-cut", false, "Require history_cut == 0. Combine with --strict for local closure and full history")
-		}, result: "generation, boundaries (owner, target, role, slot, reason), missing_count, history_cut_count. Exit 3 includes both counts",
+		}, result: "optional indexes_verified when requested, generation, boundaries (owner, target, role, slot, reason), missing_count, history_cut_count. Exit 3 includes both counts",
 		example: "--strict"},
 	{name: "branches", summary: "List local branch heads in name order", access: readOnly,
 		result: "array of name, commit, timestamp_ns"},

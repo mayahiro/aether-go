@@ -453,7 +453,7 @@ func (s syncRun) step(ctx context.Context, g *generation, res SyncResult) (SyncR
 		next, err = s.db.mergeCommit(stage, local, remote, base, mergeOptions{resolver: s.opts.Resolver, row: s.opts.RowResolver})
 		if err != nil {
 			var conflicts *MergeConflictError
-			if errors.As(err, &conflicts) || errors.Is(err, ErrIncompatibleSchema) {
+			if errors.As(err, &conflicts) || errors.Is(err, ErrIncompatibleSchema) || errors.Is(err, ErrUniqueConflict) || errors.Is(err, ErrIncompatibleIndex) {
 				if e := s.saveConflict(ctx, g, b, res); e != nil {
 					return res, e
 				}

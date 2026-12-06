@@ -176,10 +176,10 @@ type goField struct {
 	Dimension                              int
 }
 type goTable struct {
-	Name, Plural, Def string
-	Index             int
-	ID                uint32
-	Fields            []goField
+	Name, Plural, Def, IndexSlice string
+	Index                         int
+	ID                            uint32
+	Fields                        []goField
 }
 
 func render(ir IR, l Lock) ([]byte, error) {
@@ -223,12 +223,27 @@ func render(ir IR, l Lock) ([]byte, error) {
 		fmt.Fprintf(&buf, "0x%02x,", b)
 	}
 	fmt.Fprintln(&buf, "}")
-	fmt.Fprint(&buf, `
+	indexed := len(l.Indexes)+len(l.RetiredIndexes) > 0
+	if indexed {
+		renderIndexList(&buf, "declaredIndexes", l.Indexes)
+		renderIndexList(&buf, "retiredIndexes", l.RetiredIndexes)
+		fmt.Fprint(&buf, `
+// RegisterSchema stages the generated schema and its indexes atomically.
+func RegisterSchema(tx aether.WriteTx)error{return aether.RegisterSchemaWithIndexes(tx,*latest,declaredIndexes)}
+// MigrateSchema advances the branch and backfills the declared indexes.
+func MigrateSchema(ctx context.Context,db *aether.DB,branch string)(aether.Hash32,error){return aether.MigrateSchemaWithIndexes(ctx,db,branch,schemaHistory,declaredIndexes)}
+// PruneIndexes removes explicitly retired definitions after old writers have stopped.
+func PruneIndexes(ctx context.Context,db *aether.DB,branch string)(aether.Hash32,error){return aether.PruneIndexes(ctx,db,branch,retiredIndexes)}
+`)
+	} else {
+		fmt.Fprint(&buf, `
 // RegisterSchema stages the generated version in one transaction.
 func RegisterSchema(tx aether.WriteTx)error{return tx.SetSchema(*latest)}
 // MigrateSchema advances a branch through all missing physical versions.
 func MigrateSchema(ctx context.Context, db *aether.DB, branch string)(aether.Hash32,error){return aether.MigrateSchema(ctx,db,branch,schemaHistory)}
 `)
+	}
+	offset := 0
 	for i, t := range ir.Physical.Tables {
 		names := ir.GoNames[i]
 		gt := goTable{Name: names.Table, Plural: names.Plural, Index: i, ID: t.ID, Def: "nil"}
@@ -255,8 +270,16 @@ func MigrateSchema(ctx context.Context, db *aether.DB, branch string)(aether.Has
 			}
 			gt.Fields = append(gt.Fields, g)
 		}
+		start := offset
+		if indexed {
+			offset += len(names.Indexes)
+			gt.IndexSlice = fmt.Sprintf("declaredIndexes[%d:%d]", start, offset)
+		}
 		if e := tableTemplate.Execute(&buf, gt); e != nil {
 			return nil, e
+		}
+		for j, name := range names.Indexes {
+			renderIndexAPI(&buf, gt, name, l.Indexes[start+j], start+j)
 		}
 	}
 	src, e := format.Source(buf.Bytes())
@@ -312,7 +335,7 @@ func(v {{$.Name}}View){{.Name}}() {{if .Nullable}}({{.GoType}},bool){x,ok,_:=v.r
 func view{{.Name}}(k string,r aether.RecordView){{.Name}}View{return {{.Name}}View{ {{.Name}}Key(k),r}}
 // Put{{.Name}} stores the complete row using its physical key.
 func Put{{.Name}}(tx aether.WriteTx,v {{.Name}})error{
- c,e:=aether.BindWriteTable(tx,table{{.Name}},digest);if e!=nil{return e}
+ c,e:=aether.BindWriteTable{{if .IndexSlice}}WithIndexes{{end}}(tx,table{{.Name}},digest{{if .IndexSlice}},{{.IndexSlice}}{{end}});if e!=nil{return e}
  vals:=[{{len .Fields}}]any{ {{range .Fields}}{{if .Nullable}}nil{{else}}v.{{.Name}}{{end}},{{end}} }
  {{range .Fields}}{{if .Nullable}}if v.{{.Name}}!=nil{vals[{{.ID}}]=*v.{{.Name}}}
  {{end}}{{end}}return c.Put([]byte(v.Key),aether.RecordBuilder{Values:vals[:]})
@@ -329,7 +352,7 @@ func Get{{.Name}}Tx(tx aether.WriteTx,k {{.Name}}Key)({{.Name}}View,bool,error){
 }
 // Delete{{.Name}} deletes a physical key in the supplied transaction.
 func Delete{{.Name}}(tx aether.WriteTx,k {{.Name}}Key)error{
- c,e:=aether.BindWriteTable(tx,table{{.Name}},digest);if e!=nil{return e};return c.Delete([]byte(k))
+ c,e:=aether.BindWriteTable{{if .IndexSlice}}WithIndexes{{end}}(tx,table{{.Name}},digest{{if .IndexSlice}},{{.IndexSlice}}{{end}});if e!=nil{return e};return c.Delete([]byte(k))
 }
 // {{.Plural}} borrows a snapshot for typed iteration, aggregates and search.
 func {{.Plural}}(s aether.Snapshot,opts ...aether.QueryOption)aether.TypedQuery[{{.Name}}View]{return aether.TypedRows(s,table{{.Name}},view{{.Name}},search{{.Name}},opts...)}

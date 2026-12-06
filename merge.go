@@ -271,7 +271,11 @@ func (db *DB) mergeCommit(stage *storage.Stage, a, b, base Hash32, o mergeOption
 			return res, err
 		})
 	}
-	table, err = mergeTrees(stage, ancestorCommit.TableRoot(), oursCommit.TableRoot(), table, rr)
+	finalSchema := schemas[2]
+	if sh == hashes[1] {
+		finalSchema = schemas[1]
+	}
+	table, err = mergeTableIndexes(stage, [3]Hash32{ancestorCommit.TableRoot(), oursCommit.TableRoot(), table}, schemas, finalSchema, rr)
 	if err != nil {
 		return Hash32{}, err
 	}
@@ -282,21 +286,45 @@ func incoming(e DiffEntry) prolly.Mutation {
 	return prolly.Mutation{Key: e.Key, Val: e.NewVal, Blob: e.NewIsBlob, Delete: e.Op == DiffDelete}
 }
 
+func mergeValue(r prolly.Reader, raw []byte, blob bool) ([]byte, error) {
+	if !blob {
+		return raw, nil
+	}
+	if len(raw) != len(Hash32{}) {
+		return nil, ErrCorrupt
+	}
+	v, err := r.Borrow(Hash32(raw))
+	if err != nil {
+		return nil, err
+	}
+	if v.Kind() != chunk.Blob {
+		return nil, ErrCorrupt
+	}
+	return v.Payload(), nil
+}
+
 func mergeTrees(s *storage.Stage, base, ours, theirs Hash32, resolver ConflictResolver) (Hash32, error) {
-	next, stop := iter.Pull2(prolly.Diff(s, base, ours))
+	changes, err := mergeTreeRange(s, base, ours, theirs, nil, nil, resolver)
+	if err != nil {
+		return Hash32{}, err
+	}
+	return prolly.Apply(s, ours, changes)
+}
+func mergeTreeRange(s *storage.Stage, base, ours, theirs Hash32, lo, hi []byte, resolver ConflictResolver) ([]prolly.Mutation, error) {
+	next, stop := iter.Pull2(prolly.DiffRange(s, s, base, ours, lo, hi))
 	defer stop()
 	left, err, ok := next()
 	var changes []prolly.Mutation
 	var conflicts []Conflict
-	for right, rerr := range prolly.Diff(s, base, theirs) {
+	for right, rerr := range prolly.DiffRange(s, s, base, theirs, lo, hi) {
 		if rerr != nil {
-			return Hash32{}, rerr
+			return nil, rerr
 		}
 		for ok && err == nil && bytes.Compare(left.Key, right.Key) < 0 {
 			left, err, ok = next()
 		}
 		if err != nil {
-			return Hash32{}, err
+			return nil, err
 		}
 		m := incoming(right)
 		if !ok || !bytes.Equal(left.Key, right.Key) {
@@ -314,15 +342,10 @@ func mergeTrees(s *storage.Stage, base, ours, theirs Hash32, resolver ConflictRe
 			c := Conflict{Key: right.Key, BaseExists: right.Op != DiffAdd, OursExists: left.Op != DiffDelete, TheirsExists: right.Op != DiffDelete}
 			values := [3][]byte{right.OldVal, left.NewVal, right.NewVal}
 			for i, blob := range [...]bool{right.OldIsBlob, left.NewIsBlob, right.NewIsBlob} {
-				if blob {
-					v, err := s.Borrow(Hash32(values[i]))
-					if err != nil {
-						return Hash32{}, err
-					}
-					if v.Kind() != chunk.Blob {
-						return Hash32{}, ErrCorrupt
-					}
-					values[i] = v.Payload()
+				var err error
+				values[i], err = mergeValue(s, values[i], blob)
+				if err != nil {
+					return nil, err
 				}
 			}
 			c.BaseVal, c.OursVal, c.TheirsVal = values[0], values[1], values[2]
@@ -332,13 +355,13 @@ func mergeTrees(s *storage.Stage, base, ours, theirs Hash32, resolver ConflictRe
 			}
 			result, err := resolver.Resolve(c)
 			if err != nil {
-				return Hash32{}, err
+				return nil, err
 			}
 			if result.Delete && len(result.Value) > 0 {
-				return Hash32{}, ErrInvalidResolution
+				return nil, ErrInvalidResolution
 			}
 			if len(result.Value) > MaxBlobBytes {
-				return Hash32{}, ErrValueTooLarge
+				return nil, ErrValueTooLarge
 			}
 			m = prolly.Mutation{Key: right.Key, Val: bytes.Clone(result.Value), Delete: result.Delete}
 		}
@@ -348,12 +371,12 @@ func mergeTrees(s *storage.Stage, base, ours, theirs Hash32, resolver ConflictRe
 		_, err, ok = next()
 	}
 	if err != nil {
-		return Hash32{}, err
+		return nil, err
 	}
 	if len(conflicts) > 0 {
-		return Hash32{}, &MergeConflictError{conflicts}
+		return nil, &MergeConflictError{conflicts}
 	}
-	return prolly.Apply(s, ours, changes)
+	return changes, nil
 }
 
 // DeleteBranch removes a branch reference. Existing snapshots keep their data.

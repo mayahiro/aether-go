@@ -43,16 +43,19 @@ type Version struct {
 	Hash    string  `json:"hash"`
 }
 type Lock struct {
-	LockVersion uint32               `json:"lock_version"`
-	Schemas     []Version            `json:"schemas"`
-	PrimaryKeys []Primary            `json:"primary_keys"`
-	Search      []a.SearchDefinition `json:"search"`
+	LockVersion    uint32               `json:"lock_version"`
+	Schemas        []Version            `json:"schemas"`
+	PrimaryKeys    []Primary            `json:"primary_keys"`
+	Search         []a.SearchDefinition `json:"search"`
+	Indexes        []Index              `json:"indexes,omitempty"`
+	RetiredIndexes []Index              `json:"retired_indexes,omitempty"`
 }
 type Names struct {
 	TableID uint32   `json:"table_id"`
 	Table   string   `json:"table"`
 	Plural  string   `json:"plural"`
 	Fields  []string `json:"fields"`
+	Indexes []string `json:"indexes,omitempty"`
 }
 type IR struct {
 	Physical    Version              `json:"physical"`
@@ -60,6 +63,7 @@ type IR struct {
 	Search      []a.SearchDefinition `json:"search"`
 	GoPackage   string               `json:"go_package"`
 	GoNames     []Names              `json:"go_names"`
+	Indexes     []Index              `json:"indexes,omitempty"`
 }
 type inputField struct {
 	Field
@@ -72,6 +76,7 @@ type inputTable struct {
 	GoPlural   string       `json:"go_plural,omitempty"`
 	PrimaryKey Key          `json:"primary_key"`
 	Fields     []inputField `json:"fields"`
+	Indexes    []inputIndex `json:"indexes,omitempty"`
 }
 type input struct {
 	SpecVersion   uint32               `json:"spec_version"`
@@ -176,7 +181,7 @@ func pluralName(name, override string) (string, error) {
 	return name + "s", nil
 }
 
-func checkNames(t Names, seen map[string]bool) error {
+func checkNames(t Names, seen map[string]bool, extra ...string) error {
 	n, p := t.Table, t.Plural
 	ids := []string{n, n + "TableID", n + "Key", n + "View", n + "PrimaryKey", n + "QueryName", "Put" + n, "Get" + n, "Get" + n + "Tx", "Delete" + n, p, p + "Tx", "Diff" + p, "Diff" + p + "Branches"}
 	for _, f := range t.Fields {
@@ -187,7 +192,7 @@ func checkNames(t Names, seen map[string]bool) error {
 			ids = append(ids, n+"Field"+f+suffix)
 		}
 	}
-	for _, id := range ids {
+	for _, id := range append(ids, extra...) {
 		if seen[id] {
 			return fmt.Errorf("duplicate generated name %s", id)
 		}
@@ -224,7 +229,7 @@ func Parse(data []byte) (IR, error) {
 		return ir, e
 	}
 	var shape struct {
-		Tables *[]struct{ Fields []map[string]json.RawMessage }
+		Tables *[]struct{ Fields, Indexes []map[string]json.RawMessage }
 	}
 	if e := json.Unmarshal(data, &shape); e != nil {
 		return ir, e
@@ -233,6 +238,11 @@ func Parse(data []byte) (IR, error) {
 		return ir, fmt.Errorf("missing tables")
 	}
 	for _, t := range *shape.Tables {
+		for _, d := range t.Indexes {
+			if err := indexShape(d, "id", "name", "fields"); err != nil {
+				return ir, err
+			}
+		}
 		for _, f := range t.Fields {
 			for _, name := range []string{"id", "name", "type", "nullable"} {
 				if f[name] == nil {
@@ -247,6 +257,11 @@ func Parse(data []byte) (IR, error) {
 	ir = IR{Physical: Version{Version: src.SchemaVersion, Tables: []Table{}}, GoPackage: src.Package, GoNames: []Names{}, PrimaryKeys: []Primary{}, Search: append([]a.SearchDefinition{}, src.Search...)}
 	slices.SortFunc(src.Tables, func(x, y inputTable) int { return cmpID(x.ID, y.ID) })
 	seen := map[string]bool{"AetherDSLVersion": true, "SchemaHash": true, "RegisterSchema": true, "MigrateSchema": true}
+	for _, t := range src.Tables {
+		if len(t.Indexes) > 0 {
+			seen["PruneIndexes"] = true
+		}
+	}
 	for _, t := range src.Tables {
 		n, e := exported(t.Name, t.GoName)
 		if e != nil {
@@ -267,7 +282,10 @@ func Parse(data []byte) (IR, error) {
 			names.Fields = append(names.Fields, n)
 			tab.Fields = append(tab.Fields, f.Field)
 		}
-		if err := checkNames(names, seen); err != nil {
+		if err := parseIndexes(&ir, t, &names); err != nil {
+			return ir, err
+		}
+		if err := checkNames(names, seen, indexedNames(names, ir.Indexes)...); err != nil {
 			return ir, err
 		}
 		ir.Physical.Tables = append(ir.Physical.Tables, tab)
@@ -357,6 +375,20 @@ func reconcile(old []byte, ir IR, allow bool) (Lock, error) {
 		if e := decode(old, &l); e != nil {
 			return l, e
 		}
+		if len(l.Indexes)+len(l.RetiredIndexes) > 0 {
+			var shape struct {
+				Indexes []map[string]json.RawMessage
+				Retired []map[string]json.RawMessage `json:"retired_indexes"`
+			}
+			if err := json.Unmarshal(old, &shape); err != nil {
+				return l, err
+			}
+			for _, d := range append(shape.Indexes, shape.Retired...) {
+				if err := indexShape(d, "table_id", "index_id", "fields", "unique"); err != nil {
+					return l, err
+				}
+			}
+		}
 		if l.LockVersion != 1 || len(l.Schemas) == 0 || l.PrimaryKeys == nil || l.Search == nil {
 			return l, a.ErrInvalidSchema
 		}
@@ -397,6 +429,9 @@ func reconcile(old []byte, ir IR, allow bool) (Lock, error) {
 			return l, e
 		}
 		l.Schemas = append(l.Schemas, v)
+	}
+	if err := reconcileIndexes(&l, ir, prev, &s); err != nil {
+		return l, err
 	}
 	l.PrimaryKeys = ir.PrimaryKeys
 	l.Search = ir.Search

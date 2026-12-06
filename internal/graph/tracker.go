@@ -18,6 +18,7 @@ type Boundaries interface {
 	Entries(string) iter.Seq2[string, string]
 }
 type treeWait struct {
+	root       Hash
 	schema     Hash
 	table      bool
 	level      int
@@ -118,7 +119,11 @@ func (t *Tracker) indexCommits(ctx context.Context, r prolly.Reader, m Boundarie
 					key.schema = raw.SchemaHash()
 				}
 				if missing {
-					remember(t.treeChecks, target, treeWait{table: key.table, schema: key.schema, level: -1})
+					w := treeWait{table: key.table, schema: key.schema, level: -1}
+					if key.table {
+						w.root = target
+					}
+					remember(t.treeChecks, target, w)
 				} else if !trees[key] {
 					trees[key] = true
 					key.h = Hash{}
@@ -168,6 +173,9 @@ func (t *Tracker) indexCommits(ctx context.Context, r prolly.Reader, m Boundarie
 }
 func (t *Tracker) locate(ctx context.Context, r prolly.Reader, m Boundaries, k treeKey, owner Hash, raw chunk.View, key []byte) (bool, error) {
 	w := treeWait{table: k.table, schema: k.schema, level: -1}
+	if k.table {
+		w.root = k.h
+	}
 	h := k.h
 	for h != owner {
 		if err := ctx.Err(); err != nil {
@@ -242,7 +250,7 @@ func (t *Tracker) checkRow(b blobWait, value []byte) error {
 	}
 	return nil
 }
-func (t *Tracker) checkTree(ctx context.Context, r prolly.Reader, m Boundaries, h Hash, node chunk.View, w treeWait) error {
+func (t *Tracker) checkTree(ctx context.Context, r prolly.Reader, m Boundaries, h Hash, node chunk.View, w treeWait, defs indexDefinitions) error {
 	if node.Kind() != chunk.Leaf && node.Kind() != chunk.Internal {
 		return chunk.ErrCorrupt
 	}
@@ -267,10 +275,21 @@ func (t *Tracker) checkTree(ctx context.Context, r prolly.Reader, m Boundaries, 
 			if err != nil {
 				return err
 			}
-			if err = t.checkTree(ctx, r, m, e.Hash, v, child); err != nil {
+			if err = t.checkTree(ctx, r, m, e.Hash, v, child, defs); err != nil {
 				return err
 			}
 			continue
+		}
+		if w.table {
+			if w.schema == (Hash{}) {
+				return chunk.ErrCorrupt
+			}
+			if _, err := defs.leaf(t.cache.schemas[w.schema], e); err != nil {
+				return err
+			}
+			if e.Key[0] != 1 {
+				continue
+			}
 		}
 		b, err := w.blob(e.Key)
 		if err != nil {
@@ -325,7 +344,22 @@ func (t *Tracker) VerifyAdded(ctx context.Context, r prolly.Reader, m Boundaries
 		delete(t.blobChecks, h)
 	case chunk.Internal, chunk.Leaf:
 		for w := range t.treeChecks[h] {
-			if err := t.checkTree(ctx, r, m, h, v, w); err != nil {
+			var defs indexDefinitions
+			if w.table {
+				check := verifier{c: t.cache, r: r, skip: m.Skip}
+				schema := t.cache.schemas[w.schema]
+				var err error
+				defs, _, err = check.definitions(w.root, schema)
+				if err != nil {
+					return err
+				}
+				if w.level >= 0 && bytes.Compare(v.Key(v.Len()-1), []byte{3}) >= 0 && (!w.bounded || w.lower < "\x04") {
+					if _, err = check.taggedRange(w.root, 2, func(e chunk.Item) error { _, err := defs.leaf(schema, e); return err }); err != nil {
+						return err
+					}
+				}
+			}
+			if err := t.checkTree(ctx, r, m, h, v, w, defs); err != nil {
 				return err
 			}
 		}

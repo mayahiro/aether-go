@@ -59,6 +59,8 @@ func (s *snapshot) ReverseScan(start, end []byte, yield func(Entry) bool) error 
 }
 
 type transaction struct {
+	indexes               map[uint32][]IndexDefinition
+	noIndexes             bool
 	base                  *storage.Store
 	schema                *Schema
 	schemaHash, tableRoot Hash32

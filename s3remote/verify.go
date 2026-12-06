@@ -12,6 +12,7 @@ import (
 	aether "github.com/mayahiro/aether-go"
 	"github.com/mayahiro/aether-go/internal/chunk"
 	"github.com/mayahiro/aether-go/internal/graph"
+	"github.com/mayahiro/aether-go/internal/index"
 	"github.com/mayahiro/aether-go/internal/protocol"
 )
 
@@ -196,6 +197,7 @@ func (r objectReader) prefetch(head aether.Hash32, limit int64) error {
 	budget := &prefetchBudget{remaining: limit}
 	frontier := []aether.Hash32{head}
 	seen := map[aether.Hash32]bool{head: true}
+	tableNodes := map[aether.Hash32]bool{}
 	for len(frontier) > 0 {
 		var next []aether.Hash32
 		for batch := range slices.Chunk(frontier, r.c.cfg.HeadConcurrency) {
@@ -224,6 +226,14 @@ func (r objectReader) prefetch(head aether.Hash32, limit int64) error {
 				h := batch[i]
 				r.prefetched[h] = p
 				for e, child := range p.Edges(h) {
+					if e.Role == chunk.TableRole || e.Role == chunk.ChildRole && tableNodes[h] {
+						tableNodes[child] = true
+					}
+					if e.Role == chunk.BlobRole && tableNodes[h] {
+						if err := index.CheckStorage(p.Key(int(e.Slot)), true); err != nil {
+							return err
+						}
+					}
 					if seen[child] {
 						continue
 					}
