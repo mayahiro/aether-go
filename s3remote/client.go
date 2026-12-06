@@ -120,6 +120,9 @@ func (c *Client) request(ctx context.Context, method, key string, p []byte, head
 				req.Header.Add(k, v)
 			}
 		}
+		if method == "GET" || method == "PUT" && strings.HasPrefix(key, "refs/") {
+			req.Header.Set("Accept-Encoding", "identity")
+		}
 		sign(req, c.cfg.Region, cred, time.Now(), p)
 		return req, nil
 	})
@@ -185,6 +188,12 @@ func (c *Client) getChunk(ctx context.Context, h aether.Hash32, budget *prefetch
 	if h == (aether.Hash32{}) {
 		return nil, aether.ErrCorruptChunk
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if budget != nil && budget.exhausted() {
+		return nil, nil
+	}
 	resp, err := c.request(ctx, "GET", chunkKey(h), nil, nil, true)
 	if err != nil {
 		return nil, err
@@ -203,32 +212,14 @@ func (c *Client) getChunk(ctx context.Context, h aether.Hash32, budget *prefetch
 	}
 	defer protocol.DrainClose(resp.Body)
 	limit := int64(16 + aether.MaxBlobBytes)
-	if budget != nil {
-		if resp.ContentLength > limit {
-			return nil, aether.ErrCorruptChunk
-		}
-		if resp.ContentLength > 0 {
-			limit = resp.ContentLength
-		}
-		if !budget.reserve(limit) {
-			return nil, nil
-		}
+	if protocol.IsHintChunk(ctx) {
+		limit = chunk.MaxCommitBytes
 	}
-	p, err := protocol.Body(resp.Body, limit)
-	if errors.Is(err, protocol.ErrTooLarge) {
-		return nil, aether.ErrCorruptChunk
+	p, err := readChunk(ctx, resp, h, limit, budget)
+	if err == nil && p != nil && !protocol.IsHintChunk(ctx) {
+		c.putCache.add(h, p)
 	}
-	if err != nil {
-		return nil, err
-	}
-	if err = protocol.ValidateChunk(h, p); err != nil {
-		return nil, err
-	}
-	if budget != nil {
-		budget.release(limit - int64(len(p)))
-	}
-	c.putCache.add(h, p)
-	return p, nil
+	return p, err
 }
 
 // PutChunk conditionally creates an object and verifies any existing object.
@@ -262,6 +253,7 @@ func (c *Client) GetRef(ctx context.Context, branch string) (aether.RefState, er
 	if err != nil {
 		return zero, aether.ErrInvalidBranchName
 	}
+	protocol.OfferHistory(ctx, c.id, branch, protocol.HistoryHint{Get: c.getHint})
 	resp, err := c.request(ctx, "GET", "refs/"+name+".json", nil, nil, true)
 	if err != nil {
 		return zero, err
@@ -287,7 +279,12 @@ func (c *Client) GetRef(ctx context.Context, branch string) (aether.RefState, er
 }
 
 // CompareAndSwapRef publishes an object using the signed conditional header.
-func (c *Client) CompareAndSwapRef(ctx context.Context, branch string, u aether.RefUpdate) (aether.RefState, error) {
+func (c *Client) CompareAndSwapRef(ctx context.Context, branch string, u aether.RefUpdate) (state aether.RefState, err error) {
+	defer func() {
+		if err == nil {
+			protocol.OfferHistory(ctx, c.id, branch, protocol.HistoryHint{Put: c.putHint})
+		}
+	}()
 	var zero aether.RefState
 	name, err := protocol.Name(branch)
 	if err != nil {

@@ -133,6 +133,11 @@ func newTestBucket(t *testing.T) *testBucket {
 			t.Fatal("unsigned token")
 		}
 		path := r.URL.EscapedPath()
+		if r.Method == "GET" || r.Method == "PUT" && strings.Contains(path, "/refs/") {
+			if r.Header.Get("Accept-Encoding") != "identity" || !strings.Contains(auth, "accept-encoding") {
+				t.Errorf("unsigned identity on %s %s", r.Method, path)
+			}
+		}
 		if path == "/test" {
 			return response(b.bucketStatus, nil, ""), nil
 		}

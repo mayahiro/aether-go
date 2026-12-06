@@ -363,85 +363,123 @@ const (
 	fillMissing
 )
 
-func fetchBatch(ctx context.Context, r Remote, hashes []Hash32, concurrency int) ([]chunk.View, error) {
-	out := make([]chunk.View, len(hashes))
-	err := protocol.Parallel(ctx, len(hashes), concurrency, func(ctx context.Context, i int) error {
-		h := hashes[i]
-		raw, err := r.GetChunk(ctx, h)
-		if err != nil {
-			return err
-		}
-		if err := protocol.ValidateChunk(h, raw); err != nil {
-			return err
-		}
-		out[i] = bytes.Clone(raw)
-		return nil
-	})
-	return out, err
+func readRemoteChunk(ctx context.Context, r Remote, h Hash32) (chunk.View, error) {
+	raw, err := r.GetChunk(ctx, h)
+	if err != nil {
+		return nil, err
+	}
+	if protocol.IsHintChunk(ctx) && len(raw) > chunk.MaxCommitBytes {
+		return nil, ErrCorruptChunk
+	}
+	if err := protocol.ValidateChunk(h, raw); err != nil {
+		return nil, err
+	}
+	return bytes.Clone(raw), nil
 }
 
-func (b *received) download(ctx context.Context, r Remote, head Hash32, depth fetchDepth, concurrency int) error {
-	seen := map[Hash32]bool{head: true}
-	frontier := []Hash32{head}
-	expand := func(h Hash32, v chunk.View) {
-		for e, child := range v.Edges(h) {
-			if depth == fetchTip && (h != head || e.Role == chunk.ParentRole) {
+type graphFetch struct {
+	*received
+	ctx    context.Context
+	remote Remote
+	head   Hash32
+	depth  fetchDepth
+	seen   map[Hash32]bool
+}
+
+func (f *graphFetch) expand(h Hash32, v chunk.View, enqueue func(Hash32, bool)) {
+	for e, child := range v.Edges(h) {
+		parent := e.Role == chunk.ParentRole
+		if f.depth == fetchTip && (h != f.head || parent) {
+			continue
+		}
+		if f.meta.Cut(e, child) {
+			if f.depth != restoreGraph {
 				continue
 			}
-			if b.meta.Cut(e, child) {
-				if depth != restoreGraph {
-					continue
-				}
-				b.meta.Delete(storage.HistoryKey(h, e.Slot))
-			}
-			if !seen[child] {
-				seen[child] = true
-				frontier = append(frontier, child)
-			}
+			f.meta.Delete(storage.HistoryKey(h, e.Slot))
+		}
+		if !f.seen[child] {
+			f.seen[child] = true
+			enqueue(child, parent)
 		}
 	}
+}
+
+func (f *graphFetch) store(h Hash32, v chunk.View) error {
+	if f.depth == fetchTip || f.depth == fillMissing {
+		return f.addContext(f.ctx, h, v, f.remote.ID())
+	}
+	f.chunks[h] = v
+	f.meta.Resolve(h)
+	return nil
+}
+
+func (f *graphFetch) local(h Hash32) (chunk.View, error) {
+	v, local, err := f.lookupLocal(f.ctx, h)
+	if err != nil || local {
+		return v, baseCause(err)
+	}
+	if f.depth == fillMissing && !f.meta.Target(h) {
+		return nil, ErrCorrupt
+	}
+	if f.remote == nil {
+		return nil, ErrRemoteUnavailable
+	}
+	return nil, nil
+}
+
+func (b *received) download(ctx context.Context, r Remote, head Hash32, depth fetchDepth, concurrency int, hint protocol.HistoryHint) error {
+	f := graphFetch{b, ctx, r, head, depth, map[Hash32]bool{head: true}}
+	if concurrency == 0 {
+		concurrency = protocol.DefaultConcurrency
+	}
+	var err error
+	if depth == fetchTip || concurrency == 1 {
+		err = f.fetchBatches(concurrency)
+	} else {
+		err = f.fetchParallel(concurrency, hint)
+	}
+	if err != nil {
+		return err
+	}
+	return b.verifyContext(ctx, head)
+}
+
+func (f *graphFetch) fetchBatches(concurrency int) error {
+	frontier := []Hash32{f.head}
+	enqueue := func(h Hash32, _ bool) { frontier = append(frontier, h) }
 	for len(frontier) > 0 {
 		var missing []Hash32
-		for len(frontier) > 0 {
-			h := frontier[0]
-			frontier = frontier[1:]
-			v, local, err := b.lookupLocal(ctx, h)
+		for i := 0; i < len(frontier); i++ {
+			h := frontier[i]
+			v, err := f.local(h)
 			if err != nil {
-				return baseCause(err)
+				return err
 			}
-			if local {
-				expand(h, v)
-				continue
+			if v == nil {
+				missing = append(missing, h)
+			} else {
+				f.expand(h, v, enqueue)
 			}
-			if depth == fillMissing && !b.meta.Target(h) {
-				return ErrCorrupt
-			}
-			missing = append(missing, h)
 		}
-		if len(missing) == 0 {
-			break
-		}
-		if r == nil {
-			return ErrRemoteUnavailable
-		}
-		fetched, err := fetchBatch(ctx, r, missing, concurrency)
+		frontier = frontier[:0]
+		out := make([]chunk.View, len(missing))
+		err := protocol.Parallel(f.ctx, len(missing), concurrency, func(ctx context.Context, i int) error {
+			v, err := readRemoteChunk(ctx, f.remote, missing[i])
+			out[i] = v
+			return err
+		})
 		if err != nil {
 			return err
 		}
 		for i, h := range missing {
-			v := fetched[i]
-			if depth == fetchTip || depth == fillMissing {
-				if err := b.addContext(ctx, h, v, r.ID()); err != nil {
-					return err
-				}
-			} else {
-				b.chunks[h] = v
-				b.meta.Resolve(h)
+			if err := f.store(h, out[i]); err != nil {
+				return err
 			}
-			expand(h, v)
+			f.expand(h, out[i], enqueue)
 		}
 	}
-	return b.verifyContext(ctx, head)
+	return nil
 }
 
 type localReader struct{ l *lazy }

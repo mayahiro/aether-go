@@ -356,29 +356,92 @@ func (r *confirmingRemote) PutChunk(ctx context.Context, h Hash32, p []byte) err
 }
 
 func TestCutPushReturnsLocalReadError(t *testing.T) {
-	ctx := t.Context()
-	db := openNamed(t, dst.New(1), "db")
-	r := &confirmingRemote{Remote: dst.NewRemote()}
-	old := mustPut(t, db, "main", "old", nil)
-	previous := mustPut(t, db, "main", "previous", nil)
+	for _, cut := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cut=%t", cut), func(t *testing.T) {
+			ctx := t.Context()
+			db := openNamed(t, dst.New(1), "db")
+			r := &confirmingRemote{Remote: dst.NewRemote()}
+			mustPut(t, db, "main", "old", nil)
+			previous := mustPut(t, db, "main", "previous", nil)
+			_, err := db.Push(ctx, r, "main", SyncOptions{})
+			requireOK(t, err)
+			if cut {
+				_, err = db.Compact(ctx, RetentionPolicy{KeepLastCommits: 1})
+				requireOK(t, err)
+			}
+			next := mustPut(t, db, "main", "next", nil)
+			store := db.current.Load().store
+			commit, err := store.Lookup(next)
+			requireOK(t, err)
+			store.OnBorrow = func(h Hash32) error {
+				if h == commit.Root() {
+					return ErrCorrupt
+				}
+				return nil
+			}
+			defer func() { store.OnBorrow = nil }()
+			_, err = db.Push(ctx, r, "main", SyncOptions{})
+			wantErr(t, err, ErrCorrupt)
+			ref, err := r.GetRef(ctx, "main")
+			requireOK(t, err)
+			if ref.Commit == nil || *ref.Commit != previous {
+				t.Fatal(ref)
+			}
+		})
+	}
+}
+
+type gatedReadRemote struct {
+	Remote
+	wait func(context.Context, Hash32) error
+}
+
+func (r gatedReadRemote) GetChunk(ctx context.Context, h Hash32) ([]byte, error) {
+	raw, err := r.Remote.GetChunk(ctx, h)
+	if err == nil {
+		err = r.wait(ctx, h)
+	}
+	return raw, err
+}
+
+func TestDownloadCommitsWhileBlobIsBlocked(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	db := openNamed(t, dst.New(1), "writer")
+	var commits []Hash32
+	for i := range 8 {
+		commits = append(commits, mustPut(t, db, "main", "key", []byte{byte(i)}))
+	}
+	tip := mustPut(t, db, "main", "blob", bytes.Repeat([]byte{1}, 3000))
+	r := dst.NewRemote()
 	_, err := db.Push(ctx, r, "main", SyncOptions{})
 	requireOK(t, err)
-	_, err = db.Compact(ctx, RetentionPolicy{KeepLastCommits: 1})
-	requireOK(t, err)
-	mustPut(t, db, "main", "next", nil)
-	store := db.current.Load().store
-	store.OnBorrow = func(h Hash32) error {
-		if h == old {
-			return ErrCorrupt
+	started, oldest := make(chan struct{}), make(chan struct{})
+	remote := gatedReadRemote{r, func(ctx context.Context, h Hash32) error {
+		var wait <-chan struct{}
+		switch {
+		case chunk.View(r.Chunks[h]).Kind() == chunk.Blob:
+			close(started)
+			wait = oldest
+		case h == commits[4]:
+			wait = started
+		case h == commits[0]:
+			close(oldest)
+			return nil
+		default:
+			return nil
 		}
-		return nil
-	}
-	defer func() { store.OnBorrow = nil }()
-	_, err = db.Push(ctx, r, "main", SyncOptions{})
-	wantErr(t, err, ErrCorrupt)
-	ref, err := r.GetRef(ctx, "main")
+		select {
+		case <-wait:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}}
+	reader := openNamed(t, dst.New(2), "reader")
+	res, err := reader.Pull(ctx, remote, "main", SyncOptions{Concurrency: 4})
 	requireOK(t, err)
-	if ref.Commit == nil || *ref.Commit != previous {
-		t.Fatal(ref)
+	if res.LocalHead != tip {
+		t.Fatal(res)
 	}
 }

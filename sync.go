@@ -205,10 +205,13 @@ type syncRun struct {
 	opts      SyncOptions
 	direction direction
 	key       string
+	hint      protocol.HistoryHint
 }
 
-func (s syncRun) ref(ctx context.Context) (RefState, error) {
-	cur, err := s.r.GetRef(ctx, s.branch)
+func (s *syncRun) ref(ctx context.Context) (RefState, error) {
+	refCtx, offered := protocol.DiscoverHistory(ctx, s.r.ID(), s.branch)
+	cur, err := s.r.GetRef(refCtx, s.branch)
+	s.hint = offered()
 	if errors.Is(err, ErrBranchNotFound) {
 		return RefState{}, nil
 	}
@@ -235,7 +238,7 @@ func (db *DB) synchronize(ctx context.Context, r Remote, branch string, o SyncOp
 		o.MaxRetries = 5
 	}
 	key := storage.BranchKey(5, r.ID(), branch)
-	s := syncRun{db, r, branch, o, d, key}
+	s := syncRun{db: db, r: r, branch: branch, opts: o, direction: d, key: key}
 	unlock, err := db.lockSync(ctx, key)
 	if err != nil {
 		return result, err
@@ -331,7 +334,7 @@ func (s syncRun) step(ctx context.Context, g *generation, res SyncResult) (SyncR
 	if local != (Hash32{}) && local != remote && s.direction != pull {
 		if ok, err := graph.Ancestor(g.store, remote, local); err == nil && ok {
 			if s.direction == exchange && !partial && s.needsFetch(g.store.Flags) {
-				if err = b.download(ctx, s.r, remote, s.fullDepth(), s.opts.Concurrency); err != nil {
+				if err = b.download(ctx, s.r, remote, s.fullDepth(), s.opts.Concurrency, s.hint); err != nil {
 					return res, err
 				}
 				if len(b.chunks) > 0 || b.meta.Flags() != g.store.Flags {
@@ -350,7 +353,7 @@ func (s syncRun) step(ctx context.Context, g *generation, res SyncResult) (SyncR
 	} else if s.direction != push {
 		depth = s.fullDepth()
 	}
-	if err := b.download(ctx, s.r, remote, depth, s.opts.Concurrency); err != nil {
+	if err := b.download(ctx, s.r, remote, depth, s.opts.Concurrency, s.hint); err != nil {
 		return res, err
 	}
 	next := remote
@@ -363,7 +366,7 @@ func (s syncRun) step(ctx context.Context, g *generation, res SyncResult) (SyncR
 				return res, err
 			}
 			if !found {
-				if err = b.download(ctx, s.r, remote, fetchGraph, s.opts.Concurrency); err != nil {
+				if err = b.download(ctx, s.r, remote, fetchGraph, s.opts.Concurrency, s.hint); err != nil {
 					return res, err
 				}
 			}
@@ -383,7 +386,7 @@ func (s syncRun) step(ctx context.Context, g *generation, res SyncResult) (SyncR
 		}
 		base, err := s.mergeBase(ctx, b, local, remote)
 		if errors.Is(err, ErrHistoryBoundary) && depth == restoreGraph {
-			if err := b.download(ctx, s.r, local, restoreGraph, s.opts.Concurrency); err != nil {
+			if err := b.download(ctx, s.r, local, restoreGraph, s.opts.Concurrency, s.hint); err != nil {
 				return res, err
 			}
 			base, err = s.mergeBase(ctx, b, local, remote)
@@ -501,7 +504,7 @@ func (s syncRun) mergeBase(ctx context.Context, b *received, a, other Hash32) (H
 }
 func (s syncRun) fillLocal(ctx context.Context, b *received, head Hash32) error {
 	r, _ := s.origin(b)
-	return b.download(ctx, r, head, fillMissing, s.opts.Concurrency)
+	return b.download(ctx, r, head, fillMissing, s.opts.Concurrency, protocol.HistoryHint{})
 }
 
 type remoteHistory struct {
@@ -601,9 +604,13 @@ func (s syncRun) send(ctx context.Context, g *generation, res SyncResult) (SyncR
 	if err := s.install(ctx, g, b, res, res.LocalHead, true); err != nil {
 		return res, err
 	}
-	state, err := s.cas(ctx, string(val), proof)
+	casCtx, offered := protocol.DiscoverHistory(ctx, s.r.ID(), s.branch)
+	state, err := s.cas(casCtx, string(val), proof)
 	if err == nil {
 		res.Remote = state
+		if put := offered().Put; put != nil && state.Commit != nil && *state.Commit == res.LocalHead {
+			writeHistoryHint(ctx, g.store, res.LocalHead, put)
+		}
 		if s.direction == exchange && s.opts.Mode == SyncFull && s.needsFetch(g.store.Flags) {
 			return res, errChanged
 		}
@@ -802,8 +809,11 @@ func (s syncRun) upload(ctx context.Context, g *generation, res SyncResult) (*pr
 			if e.Role == chunk.BlobRole && sharedBlob(g.store, roots, v.Key(int(e.Slot)), child) {
 				continue
 			}
-			if batch.meta.Cut(e, child) && !known[child] {
+			if batch.meta.Cut(e, child) {
 				proof = nil
+				if known[child] {
+					continue
+				}
 				absent, err := s.r.MissingChunks(ctx, []Hash32{child})
 				if err != nil {
 					return err
@@ -815,6 +825,19 @@ func (s syncRun) upload(ctx context.Context, g *generation, res SyncResult) (*pr
 			}
 			if err = walk(child); err != nil {
 				return err
+			}
+		}
+		if proof != nil && g.store.Flags&2 != 0 && v.Kind() == chunk.Commit && v.Len() == 2 {
+			p0, err := batch.Borrow(v.Parent(0))
+			if err != nil {
+				return err
+			}
+			p1, err := batch.Borrow(v.Parent(1))
+			if err != nil {
+				return err
+			}
+			if p0.SchemaHash() != p1.SchemaHash() {
+				proof = nil
 			}
 		}
 		if !alreadyStored {
@@ -873,15 +896,6 @@ func (s syncRun) upload(ctx context.Context, g *generation, res SyncResult) (*pr
 				proof = nil
 				break
 			}
-		}
-	}
-	if proof != nil {
-		if err := graph.NewCache().Verify(contextReader{ctx, batch}, res.LocalHead, nil); err != nil {
-			var base *storage.BaseError
-			if g.store.Flags&2 == 0 || errors.As(err, &base) || !errors.Is(err, ErrCorrupt) {
-				return nil, graphError(err)
-			}
-			proof = nil
 		}
 	}
 	return proof, nil

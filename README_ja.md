@@ -26,7 +26,7 @@ Linux、macOS、FreeBSD、OpenBSD、NetBSD、DragonFly BSD の `Open` は DB 本
 
 `Update` 内で `tx.SetSchema` と `tx.Table(id)` を使うと、行と生キーの変更をまとめて公開できます。`RecordBuilder` にフィールド順で値を渡します。`snapshot.Table(id)` で取得した行は借用値で、各型のアクセサは値の有無も返します。既存テーブルには末尾に NULL 許可の列を追加できます。生キーの差分は `DiffCommits` と `DiffBranches` で取得します。`DiffTableCommits` と `DiffTableBranches` は対象テーブルを比較し、Blob に格納した行も解決します。生成コードでも型付き差分、トランザクション内の点引き、行の所有コピーを利用できます。行の競合には `WithRowResolver` を使います
 
-`Push`、`Pull`、`Sync` は `Remote` とブランチ履歴を同期します。`httpcas` はクライアントと永続ストア用の HTTP Handler を提供します。`s3remote` は静的認証情報または認証情報を更新するコールバックで S3 と Cloudflare R2 のリクエストに署名します。バケットを一覧取得でき、対象のプレフィックスのオブジェクトを読み書きできる権限が必要です。参照されるチャンクは履歴を保持する期間中、同じ内容で保存してください。R2 の署名リージョンは `auto` です
+`Push`、`Pull`、`Sync` は `Remote` とブランチ履歴を同期します。`httpcas` はクライアントと永続ストア用の HTTP Handler を提供します。`s3remote` は静的認証情報または認証情報を更新するコールバックで S3 と Cloudflare R2 のリクエストに署名します。バケットを一覧取得でき、対象プレフィックスの `chunks/` と `refs/` のオブジェクトを読み書きできる権限が必要です。参照されるチャンクは履歴を保持する期間中、同じ内容で保存してください。R2 の署名リージョンは `auto` です。同じプレフィックスの `hints/` に対する読み取りと条件付き作成を許可すると、長い履歴の Pull で親コミットを先読みできます。ヒントへのアクセスを許可していないバケットでも同期できます
 
 既定で全履歴を取得します。`SyncOptions{Mode: SyncPartial}` で部分取得を選べます。再オープン時に `Options.Remote` を指定すれば遅延取得を続けられ、オフラインでは取得済みの範囲を読めます。`FlushCache` または正常な Close で取得済みの読み取り結果を永続化します。競合した先端は `Conflicts` で列挙し、`ResolveConflict` でマージできます。遠隔更新の成否が不明なときは同じ同期先とブランチで再試行します
 

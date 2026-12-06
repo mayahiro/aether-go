@@ -45,6 +45,7 @@ const (
 	MaxKeyBytes         = 2048
 	MaxInlineValueBytes = 2048
 	MaxBlobBytes        = 1 << 24
+	MaxCommitBytes      = 120 + 2*32
 )
 
 var (

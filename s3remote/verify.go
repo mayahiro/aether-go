@@ -3,6 +3,9 @@ package s3remote
 import (
 	"bytes"
 	"context"
+	"errors"
+	"io"
+	"net/http"
 	"slices"
 	"sync"
 
@@ -73,6 +76,90 @@ func (b *prefetchBudget) release(n int64) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.remaining += n
+}
+
+func (b *prefetchBudget) exhausted() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.remaining <= 0
+}
+
+func (b *prefetchBudget) takeStep() int64 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	n := min(int64(64<<10), b.remaining)
+	b.remaining -= n
+	return n
+}
+
+var errPrefetchFull = errors.New("prefetch budget exhausted")
+
+type budgetReader struct {
+	body                  io.Reader
+	budget                *prefetchBudget
+	limit, reserved, used int64
+}
+
+func (r *budgetReader) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if r.used == r.reserved {
+		r.reserved += r.budget.takeStep()
+		if r.used == r.reserved {
+			var probe [1]byte
+			n, err := r.body.Read(probe[:])
+			if n == 0 {
+				return 0, err
+			}
+			if r.used == r.limit {
+				return 0, protocol.ErrTooLarge
+			}
+			return 0, errPrefetchFull
+		}
+	}
+	n, err := r.body.Read(p[:min(int64(len(p)), r.reserved-r.used)])
+	r.used += int64(n)
+	return n, err
+}
+
+func readChunk(ctx context.Context, resp *http.Response, h protocol.Hash, limit int64, budget *prefetchBudget) ([]byte, error) {
+	if resp.ContentLength > limit {
+		return nil, aether.ErrCorruptChunk
+	}
+	r := budgetReader{body: resp.Body, budget: budget, limit: limit}
+	var body io.Reader = resp.Body
+	var retained int64
+	if budget != nil {
+		defer func() { budget.release(r.reserved - retained) }()
+		if resp.ContentLength > 0 {
+			limit = resp.ContentLength
+			if !budget.reserve(limit) {
+				return nil, nil
+			}
+			r.reserved = limit
+		} else {
+			body = &r
+		}
+	}
+	p, err := protocol.Body(body, limit)
+	if errors.Is(err, errPrefetchFull) {
+		return nil, nil
+	}
+	if errors.Is(err, protocol.ErrTooLarge) {
+		return nil, aether.ErrCorruptChunk
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := protocol.ValidateChunk(h, p); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	retained = int64(len(p))
+	return p, nil
 }
 
 type objectReader struct {

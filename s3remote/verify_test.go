@@ -30,6 +30,11 @@ func bucketClient(t *testing.T, cfg Config) *Client {
 
 func sampleDB(t *testing.T) (*aether.DB, aether.Hash32) {
 	t.Helper()
+	return sampleDBWithBlobs(t, 8)
+}
+
+func sampleDBWithBlobs(t *testing.T, blobs int) (*aether.DB, aether.Hash32) {
+	t.Helper()
 	db, err := aether.Open("db", &aether.Options{FS: dst.New(1)})
 	if err != nil {
 		t.Fatal(err)
@@ -44,7 +49,7 @@ func sampleDB(t *testing.T) (*aether.DB, aether.Hash32) {
 		t.Fatal(err)
 	}
 	tip, err := db.Update("main", func(tx aether.WriteTx) error {
-		for i := range 8 {
+		for i := range blobs {
 			if err := tx.Put([]byte{byte(i)}, bytes.Repeat([]byte{byte(i)}, 3000)); err != nil {
 				return err
 			}
@@ -242,6 +247,12 @@ func TestVerifiedCASMismatch(t *testing.T) {
 }
 
 func TestDirectCASReads(t *testing.T) {
+	for _, chunked := range []bool{false, true} {
+		t.Run(fmt.Sprintf("chunked=%t", chunked), func(t *testing.T) { checkDirectCASReads(t, chunked) })
+	}
+}
+
+func checkDirectCASReads(t *testing.T, chunked bool) {
 	b := newTestBucket(t)
 	cfg := b.config
 	base := cfg.HTTPClient.Transport
@@ -269,12 +280,21 @@ func TestDirectCASReads(t *testing.T) {
 				}
 			}
 		}
-		return base.RoundTrip(r)
+		resp, err := base.RoundTrip(r)
+		if chunked && err == nil && r.Method == "GET" && strings.Contains(r.URL.Path, "/chunks/") {
+			resp.ContentLength = -1
+			resp.TransferEncoding = []string{"chunked"}
+		}
+		return resp, err
 	})}
 	c := bucketClient(t, cfg)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	db, tip := sampleDB(t)
+	count := 8
+	if chunked {
+		count = 36
+	}
+	db, tip := sampleDBWithBlobs(t, count)
 	objects := dst.NewRemote()
 	if _, err := db.Push(ctx, objects, "main", aether.SyncOptions{}); err != nil {
 		t.Fatal(err)
@@ -296,6 +316,7 @@ func TestDirectCASReads(t *testing.T) {
 	if _, err := cold.CompareAndSwapRef(ctx, "cold", u); err != nil || peak.Load() != 4 || gets.Load() != int64(len(objects.Chunks)) {
 		t.Fatal("cold direct CAS", gets.Load(), peak.Load(), err)
 	}
+	t.Logf("direct CAS: %d chunks, %d GET, peak %d", len(objects.Chunks), gets.Load(), peak.Load())
 	invalid := chunk.EncodeCommit(tip, 3, nil)
 	h := aether.Hash32(blake3.Sum256(invalid))
 	if err := c.PutChunk(ctx, h, invalid); err != nil {
@@ -325,12 +346,31 @@ func TestPutCacheBudgetAndOwnership(t *testing.T) {
 }
 
 func TestPrefetchBudgetFallsBackToFullVerification(t *testing.T) {
+	for _, chunked := range []bool{false, true} {
+		t.Run(fmt.Sprintf("chunked=%t", chunked), func(t *testing.T) { checkPrefetchBudgetFallback(t, chunked) })
+	}
+}
+
+func checkPrefetchBudgetFallback(t *testing.T, chunked bool) {
 	b := newTestBucket(t)
 	db, head := sampleDB(t)
 	if _, err := db.Push(t.Context(), bucketClient(t, b.config), "main", aether.SyncOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	r := objectReader{t.Context(), bucketClient(t, b.config), make(map[aether.Hash32]chunk.View)}
+	cfg := b.config
+	base := cfg.HTTPClient.Transport
+	var ordinary atomic.Int64
+	cfg.HTTPClient = &http.Client{Transport: transport(func(req *http.Request) (*http.Response, error) {
+		resp, err := base.RoundTrip(req)
+		if err == nil && req.Method == "GET" {
+			ordinary.Add(1)
+			if chunked {
+				resp.ContentLength = -1
+			}
+		}
+		return resp, err
+	})}
+	r := objectReader{t.Context(), bucketClient(t, cfg), make(map[aether.Hash32]chunk.View)}
 	const limit = 4096
 	if err := r.prefetch(head, limit); err != nil {
 		t.Fatal(err)
@@ -342,8 +382,12 @@ func TestPrefetchBudgetFallsBackToFullVerification(t *testing.T) {
 	if held == 0 || held > limit {
 		t.Fatal("prefetched bytes", held)
 	}
+	ordinary.Store(0)
 	if err := r.c.verified.Verify(r, head, nil); err != nil {
 		t.Fatal(err)
+	}
+	if ordinary.Load() == 0 {
+		t.Fatal("graph verification did not read beyond the budget")
 	}
 }
 
@@ -368,4 +412,84 @@ func TestCASChecksUploadDestination(t *testing.T) {
 		t.Fatal(err)
 	}
 	requireAbsent(t, dest, "main")
+}
+
+func TestColdPushAcrossRetentionCut(t *testing.T) {
+	for _, mode := range []string{"delta", "known-cut-parent", "different-parent-schemas"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			b := newTestBucket(t)
+			db := historyDB(t)
+			write := func(branch, key string) {
+				t.Helper()
+				if _, err := db.Update(branch, func(tx aether.WriteTx) error { return tx.Put([]byte(key), nil) }); err != nil {
+					t.Fatal(err)
+				}
+			}
+			must := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			write("main", "base")
+			if mode == "known-cut-parent" {
+				must(db.Branch("side", "main"))
+			}
+			write("main", "published")
+			writer := bucketClient(t, b.config)
+			pushHistory(t, db, writer)
+			before, err := writer.GetRef(ctx, "main")
+			must(err)
+
+			switch mode {
+			case "known-cut-parent":
+				write("side", "right")
+				_, err = db.Merge("main", "side")
+				must(err)
+				must(db.DeleteBranch("side"))
+				_, err = db.Compact(ctx, aether.RetentionPolicy{KeepLastCommits: 2})
+				must(err)
+			default:
+				_, err = db.Compact(ctx, aether.RetentionPolicy{KeepLastCommits: 1})
+				must(err)
+				if mode == "different-parent-schemas" {
+					must(db.Branch("side", "main"))
+					_, err = db.Update("side", func(tx aether.WriteTx) error {
+						return tx.SetSchema(aether.Schema{Version: 1})
+					})
+					must(err)
+				}
+				write("main", "new")
+				if mode == "different-parent-schemas" {
+					_, err = db.Merge("main", "side")
+					must(err)
+				}
+			}
+
+			cfg := b.config
+			base := cfg.HTTPClient.Transport
+			var gets atomic.Int64
+			cfg.HTTPClient = &http.Client{Transport: transport(func(r *http.Request) (*http.Response, error) {
+				if r.Method == "GET" && strings.Contains(r.URL.Path, "/chunks/") {
+					gets.Add(1)
+				}
+				return base.RoundTrip(r)
+			})}
+			cold := bucketClient(t, cfg)
+			calls := 0
+			r := observedCAS{Remote: cold, cas: func(ctx context.Context, branch string, u aether.RefUpdate) (aether.RefState, error) {
+				calls++
+				if _, ok := protocol.MatchVerifiedCAS(ctx, &cold.store, cold.ID(), branch, before, u); ok != (mode == "delta") {
+					t.Fatalf("unexpected proof: %t", ok)
+				}
+				return cold.CompareAndSwapRef(ctx, branch, u)
+			}}
+			pushHistory(t, db, r)
+			t.Logf("cold chunk GET=%d", gets.Load())
+			if calls != 1 || (gets.Load() == 0) != (mode == "delta") {
+				t.Fatal("cold verification", calls, gets.Load())
+			}
+		})
+	}
 }

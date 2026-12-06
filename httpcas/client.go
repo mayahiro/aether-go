@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net/http"
 	"slices"
+	"strings"
 
 	aether "github.com/mayahiro/aether-go"
 	"github.com/mayahiro/aether-go/internal/protocol"
@@ -52,10 +53,16 @@ func (c *Client) ID() aether.Hash32 { return c.id }
 func (c *Client) request(ctx context.Context, method, path string, body []byte, content string, retry bool) (*http.Response, error) {
 	return protocol.Do(ctx, c.http, retry, func() (*http.Request, error) {
 		r, err := http.NewRequestWithContext(ctx, method, c.base+"/v1/"+path, bytes.NewReader(body))
-		if err == nil && content != "" {
+		if err != nil {
+			return nil, err
+		}
+		if method == "GET" || strings.HasPrefix(path, "refs/") {
+			r.Header.Set("Accept-Encoding", "identity")
+		}
+		if content != "" {
 			r.Header.Set("Content-Type", content)
 		}
-		return r, err
+		return r, nil
 	})
 }
 

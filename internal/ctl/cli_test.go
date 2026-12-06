@@ -2,6 +2,7 @@ package ctl
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -271,7 +272,6 @@ func TestSyncCommands(t *testing.T) {
 				remote = "s3://bucket/data"
 				t.Setenv("AWS_ACCESS_KEY_ID", "test-only")
 				t.Setenv("AWS_SECRET_ACCESS_KEY", "fixture")
-				t.Setenv("AWS_ENDPOINT_URL", "https://objects.test")
 				t.Setenv("AWS_REGION", "auto")
 				type object struct {
 					data []byte
@@ -282,19 +282,28 @@ func TestSyncCommands(t *testing.T) {
 				transport = func(w http.ResponseWriter, r *http.Request) {
 					mu.Lock()
 					defer mu.Unlock()
-					if r.URL.Host != "objects.test" {
-						t.Errorf("S3 endpoint host %q", r.URL.Host)
+					if "http://"+r.Host != os.Getenv("AWS_ENDPOINT_URL") {
+						t.Errorf("S3 endpoint host %q", r.Host)
 					}
 					if !strings.Contains(r.Header.Get("Authorization"), "/auto/s3/aws4_request") {
 						t.Error("missing SigV4")
 					}
 					key := r.URL.Path
+					ref := strings.Contains(key, "/refs/")
+					if r.Method == "GET" || ref && r.Method == "PUT" {
+						if r.Header.Get("Accept-Encoding") != "identity" || !strings.Contains(r.Header.Get("Authorization"), "accept-encoding") {
+							t.Errorf("unsigned or missing identity for %s %s", r.Method, key)
+						}
+					}
 					if key == "/bucket" {
 						w.WriteHeader(200)
 						return
 					}
 					o, ok := objects[key]
 					if r.Method == "PUT" {
+						if r.Header.Get("If-Match") == "" && r.Header.Get("If-None-Match") != "*" {
+							t.Error("unconditional PUT")
+						}
 						if match := r.Header.Get("If-Match"); match != "" && match != o.tag || r.Header.Get("If-None-Match") == "*" && ok {
 							w.WriteHeader(412)
 							return
@@ -312,6 +321,16 @@ func TestSyncCommands(t *testing.T) {
 						return
 					}
 					w.Header().Set("ETag", o.tag)
+					if ref && strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+						w.Header().Set("ETag", "W/"+o.tag)
+						if r.Method == "GET" {
+							w.Header().Set("Content-Encoding", "gzip")
+							z := gzip.NewWriter(w)
+							_, _ = z.Write(o.data)
+							_ = z.Close()
+							return
+						}
+					}
 					if r.Method == "GET" {
 						w.Write(o.data)
 					} else {
@@ -319,7 +338,13 @@ func TestSyncCommands(t *testing.T) {
 					}
 				}
 			}
-			http.DefaultTransport = transport
+			if backend == "s3" {
+				server := httptest.NewServer(http.HandlerFunc(transport))
+				defer server.Close()
+				t.Setenv("AWS_ENDPOINT_URL", server.URL)
+			} else {
+				http.DefaultTransport = transport
+			}
 			call := func(want int, args ...string) {
 				t.Helper()
 				var out, stderr bytes.Buffer
@@ -346,6 +371,17 @@ func TestSyncCommands(t *testing.T) {
 			}
 			source.Close()
 			call(0, "sync", "push", "--remote", remote, "--concurrency", "1", "--json", db)
+			if backend == "s3" {
+				source, e = a.Open(db, nil)
+				if e != nil {
+					t.Fatal(e)
+				}
+				_, e = source.Update("main", func(tx a.WriteTx) error { return tx.Put([]byte("second"), nil) })
+				if closeErr := source.Close(); e != nil || closeErr != nil {
+					t.Fatal(e, closeErr)
+				}
+				call(0, "sync", "push", "--remote", remote, "--json", db)
+			}
 			call(0, "derived", "rebuild", "--table", "Order", "--definition", def, "--json", db)
 			before := image(t, db)
 			side := image(t, db+".derived")
