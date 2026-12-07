@@ -239,7 +239,7 @@ func execute(ctx context.Context, x options) (value any, err error) {
 		defer o.Close()
 		switch x.cmd {
 		case "inspect":
-			return inspect(o, x)
+			return inspect(ctx, o, x)
 		case "verify":
 			return verify(ctx, o, x)
 		case "branches":

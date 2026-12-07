@@ -107,7 +107,8 @@ func TestCommandHelpProcess(t *testing.T) {
 		}
 	}
 	check(commands, nil)
-	containsAll(t, top, "inspect ", "verify ", "branches ", "log ", "diff ", "export ", "snapshot ", "compact ", "derived rebuild", "derived clean", "sync status", "sync push", "sync pull")
+	containsAll(t, top, "inspect ", "verify ", "branches ", "log ", "diff ", "export ", "snapshot ", "compact ", "derived rebuild", "derived clean", "sync status", "sync push", "sync pull", "index build", "index clean")
+	containsAll(t, ctl.help(t, "help", "inspect"), "chunk_index")
 	path := filepath.Join(t.TempDir(), "absent")
 	if ctl.help(t, "verify", "--strict", path, "--help") != ctl.help(t, "help", "verify") ||
 		ctl.help(t, "sync", "pull", path, "-h") != ctl.help(t, "help", "sync", "pull") {

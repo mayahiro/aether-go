@@ -165,6 +165,10 @@ func Open(path string, opts *Options) (*DB, error) {
 			return nil, ErrCompactUnsupported
 		}
 	}
+	indexFS, _ := fs.(storage.ChunkIndexFS)
+	if persist && indexFS == nil {
+		return nil, ErrChunkIndexUnsupported
+	}
 	f, err := fs.OpenOwned(path)
 	if err != nil {
 		return nil, err
@@ -183,7 +187,6 @@ func Open(path string, opts *Options) (*DB, error) {
 			}
 		}
 	}
-	indexFS, _ := fs.(storage.ChunkIndexFS)
 	var readIndex storage.ChunkIndexFS
 	if persist || mode == VerifyLazy {
 		readIndex = indexFS

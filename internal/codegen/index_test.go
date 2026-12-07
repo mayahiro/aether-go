@@ -165,7 +165,39 @@ func Counts(s a.Snapshot) (uint64, uint64, error) {
 }
 `)
 	write("client_test.go", `package indexed_test
-import("testing"; "path/filepath"; client "example.org/indexed"; m "example.org/indexed/model"; a "github.com/mayahiro/aether-go")
+import("testing"; "errors"; "path/filepath"; plain "github.com/mayahiro/aether-go/examples/orders"; client "example.org/indexed"; m "example.org/indexed/model"; a "github.com/mayahiro/aether-go")
+func TestGeneratedUniqueViolation(t *testing.T) {
+	db, err := a.Open(filepath.Join(t.TempDir(), "db"), nil)
+	if err != nil { t.Fatal(err) }
+	defer db.Close()
+	check := func(err error) {
+		t.Helper()
+		var v *a.UniqueViolationError
+		if !errors.Is(err, a.ErrUniqueViolation) || !errors.As(err, &v) || v.TableID != 1 || v.IndexID != 2 || string(v.Key) != "two" || string(v.ExistingKey) != "one" {
+			t.Fatalf("unexpected violation %#v (%v)", v, err)
+		}
+	}
+	_, err = db.Update("main", func(tx a.WriteTx) error {
+		if err := plain.RegisterSchema(tx); err != nil { return err }
+		for _, k := range []string{"one", "two"} {
+			if err := plain.PutOrder(tx, plain.Order{Key:plain.OrderKey(k), ID:"duplicate"}); err != nil { return err }
+		}
+		return nil
+	})
+	if err != nil { t.Fatal(err) }
+	_, err = db.Update("main", m.RegisterSchema)
+	check(err)
+	_, err = m.MigrateSchema(t.Context(), db, "main")
+	check(err)
+	_, err = db.Update("main", func(tx a.WriteTx) error {
+		c, err := tx.Table(1)
+		if err != nil { return err }
+		if err := c.Delete([]byte("two")); err != nil { return err }
+		if err := m.RegisterSchema(tx); err != nil { return err }
+		return m.PutOrder(tx, m.Order{Key:"two", ID:"duplicate"})
+	})
+	check(err)
+}
 func TestMixed(t *testing.T){
  db,e:=a.Open(filepath.Join(t.TempDir(),"db"),nil);if e!=nil{t.Fatal(e)};defer db.Close()
  h,e:=db.Update("main",func(tx a.WriteTx)error{if e:=m.RegisterSchema(tx);e!=nil{return e};if e:=m.PutOrder(tx,m.Order{Key:"one",ID:"one",Amount:1});e!=nil{return e};v,ok,e:=m.GetOrderByTokenTx(tx,"one");if !ok||e!=nil||v.Key()!="one"{t.Fatal(v,ok,e)};return nil});if e!=nil{t.Fatal(e)}

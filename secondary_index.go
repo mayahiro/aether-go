@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"slices"
 
 	"github.com/mayahiro/aether-go/internal/index"
@@ -33,6 +34,28 @@ var (
 	// ErrUniqueConflict indicates a uniqueness collision in the merged rows.
 	ErrUniqueConflict = errors.New("aether: unique index conflict")
 )
+
+// UniqueViolationError identifies the unique index and the two colliding rows.
+// Key is the attempted primary key and ExistingKey is the current owner's primary key.
+// Both slices are caller-owned and omitted from JSON.
+type UniqueViolationError struct {
+	TableID     uint32
+	IndexID     uint16
+	Key         []byte `json:"-"`
+	ExistingKey []byte `json:"-"`
+}
+
+// Error describes the index without exposing either primary key.
+func (e *UniqueViolationError) Error() string {
+	return fmt.Sprintf("%s (table %d, index %d)", ErrUniqueViolation, e.TableID, e.IndexID)
+}
+
+// Unwrap exposes ErrUniqueViolation for errors.Is.
+func (e *UniqueViolationError) Unwrap() error { return ErrUniqueViolation }
+
+func uniqueViolation(d IndexDefinition, key, existing []byte) *UniqueViolationError {
+	return &UniqueViolationError{TableID: d.TableID, IndexID: d.IndexID, Key: bytes.Clone(key), ExistingKey: bytes.Clone(existing)}
+}
 
 func (t *transaction) indexesFor(id uint32) ([]IndexDefinition, error) {
 	if t.noIndexes {
@@ -134,7 +157,7 @@ func (c WriteCollection) maintain(defs []IndexDefinition, primaryKey, raw []byte
 				return err
 			}
 			if ok && !bytes.Equal(prev, pk) {
-				return ErrUniqueViolation
+				return uniqueViolation(defs[i], pk, prev)
 			}
 		}
 	}
@@ -227,8 +250,8 @@ func (t *transaction) indexChanges(ctx context.Context, defs []IndexDefinition, 
 				bad = badEntry
 				return false
 			}
-			if _, ok := prepared[string(k)]; ok {
-				bad = ErrUniqueViolation
+			if existing, ok := prepared[string(k)]; ok {
+				bad = uniqueViolation(d, e.Key[5:], existing.Val)
 				return false
 			}
 			prepared[string(k)] = prolly.Mutation{Key: k, Val: v}

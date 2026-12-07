@@ -9,6 +9,8 @@ import (
 )
 
 // Remote stores immutable chunks and conditionally updated branch references.
+// A commit returned by GetRef has a complete, immutable closure in this store,
+// including all ancestor commits, schemas, data and table trees, and blobs.
 // Sync operations may call GetChunk or PutChunk concurrently and wait for all
 // calls to return on cancellation. Implementations should honor the supplied
 // context. Set SyncOptions.Concurrency to one for serial chunk transfers.

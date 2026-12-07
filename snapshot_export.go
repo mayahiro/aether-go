@@ -22,7 +22,7 @@ type SnapshotExportOptions struct {
 }
 
 // ExportSnapshot writes a verified 0600 database at path from one pinned generation.
-// Updates can continue during the copy. Pending CAS intents are omitted.
+// Updates can continue during the copy. The copy omits pending CAS intents and local conflict records.
 // Cancellation before rename preserves the previous output. ErrCompactUnknown
 // means the output was renamed but its directory sync failed. ErrChunkIndexPublish
 // returns confirmed database statistics when publishing the optional index fails.

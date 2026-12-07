@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"math"
-	"slices"
 	"time"
 
 	"github.com/mayahiro/aether-go/internal/chunk"
@@ -220,27 +219,23 @@ func MarkForExport(ctx context.Context, s *Store, names map[string]Hash, branche
 	for k := range e.Entries("\x05") {
 		e.Delete(k)
 	}
-	if len(branches) != 0 {
-		for k := range e.Entries("\x04") {
-			if _, keep := slices.BinarySearch(branches, k[35:len(k)-64]); !keep {
-				e.Delete(k)
-			}
-		}
-		if s.Refs != (Hash{}) && len(branches) < len(names) {
-			ms := make([]prolly.Mutation, 0, len(branches))
-			for _, name := range branches {
-				if err := ctx.Err(); err != nil {
-					return nil, err
-				}
-				h := names[name]
-				ms = append(ms, prolly.Mutation{Key: []byte(name), Val: h[:]})
-			}
-			root, err := prolly.Apply(&p.stage, Hash{}, ms)
-			if err != nil {
+	for k := range e.Entries("\x04") {
+		e.Delete(k)
+	}
+	if len(branches) > 0 && len(branches) < len(names) && s.Refs != (Hash{}) {
+		ms := make([]prolly.Mutation, 0, len(branches))
+		for _, name := range branches {
+			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			p.super.Refs = root
+			h := names[name]
+			ms = append(ms, prolly.Mutation{Key: []byte(name), Val: h[:]})
 		}
+		root, err := prolly.Apply(&p.stage, Hash{}, ms)
+		if err != nil {
+			return nil, err
+		}
+		p.super.Refs = root
 	}
 	return p.mark(count, age, now)
 }

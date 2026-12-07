@@ -7,7 +7,6 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
-	"maps"
 	"slices"
 	"time"
 
@@ -74,7 +73,8 @@ func (c ConflictHeads) key() string {
 	return storage.BranchKey(4, c.RemoteID, c.Branch) + string(c.LocalHead[:]) + string(c.RemoteHead[:])
 }
 
-// Conflicts lists every unresolved pair for branch.
+// Conflicts lists the retained conflict pairs for branch. Sync operations and
+// ResolveConflict remove pairs once both commits are in the branch history.
 func (db *DB) Conflicts(branch string) ([]ConflictHeads, error) {
 	g, err := db.acquire()
 	if err != nil {
@@ -84,14 +84,7 @@ func (db *DB) Conflicts(branch string) ([]ConflictHeads, error) {
 	if !chunk.ValidName([]byte(branch)) {
 		return nil, ErrInvalidBranchName
 	}
-	var out []ConflictHeads
-	for k := range g.store.Meta.Entries("\x04") {
-		name := k[35 : len(k)-64]
-		if name == branch {
-			out = append(out, ConflictHeads{Hash32([]byte(k[1:33])), name, Hash32([]byte(k[len(k)-64:])), Hash32([]byte(k[len(k)-32:]))})
-		}
-	}
-	return out, nil
+	return slices.Collect(branchConflicts(g.store.Meta, branch)), nil
 }
 
 // ResolveConflict merges a retained remote tip into the current branch after checking ancestry.
@@ -136,6 +129,9 @@ func (db *DB) ResolveConflict(ctx context.Context, c ConflictHeads, opts ...Merg
 		if err != nil {
 			return Hash32{}, err
 		}
+	}
+	if err := pruneResolvedConflicts(ctx, stage, c.Branch, next); err != nil {
+		return Hash32{}, err
 	}
 	err = db.publishBranch(ctx, g, stage, c.Branch, next, DurabilityFull, Hash32{})
 	return next, err
@@ -308,7 +304,7 @@ func (s syncRun) step(ctx context.Context, g *generation, res SyncResult) (SyncR
 		remote = *cur.Commit
 	}
 	if cur.Commit == nil && cur.ETag != "" && (!s.opts.Recreate || s.direction == pull) {
-		return res, nil
+		return res, s.pruneConflictsIfNeeded(ctx, g, local, false)
 	}
 	if remote == (Hash32{}) {
 		if s.direction == pull {
@@ -328,7 +324,7 @@ func (s syncRun) step(ctx context.Context, g *generation, res SyncResult) (SyncR
 		return res, ErrRemoteMismatch
 	}
 	if local == remote && (s.direction == push || !s.needsFetch(g.store.Flags) && g.names[s.branch] == remote) {
-		return res, nil
+		return res, s.pruneConflictsIfNeeded(ctx, g, local, false)
 	}
 	// A locally verified remote ancestor is sufficient to decide a push.
 	if local != (Hash32{}) && local != remote && s.direction != pull {
@@ -371,9 +367,6 @@ func (s syncRun) step(ctx context.Context, g *generation, res SyncResult) (SyncR
 				}
 			}
 			if found {
-				if s.direction == push {
-					return res, nil
-				}
 				if err = b.verifyContext(ctx, remote); err != nil {
 					return res, err
 				}
@@ -404,7 +397,7 @@ func (s syncRun) step(ctx context.Context, g *generation, res SyncResult) (SyncR
 			next = local
 		case local:
 			if s.direction == push {
-				return res, nil
+				return res, s.pruneConflictsIfNeeded(ctx, g, local, false)
 			}
 		default:
 			if s.opts.FastForwardOnly || s.opts.DisableAutoMerge {
@@ -422,17 +415,7 @@ func (s syncRun) step(ctx context.Context, g *generation, res SyncResult) (SyncR
 		}
 	}
 	if local == next && len(b.chunks) == 0 && !b.meta.Changed() {
-		if partial && b.meta.Remote == s.r.ID() {
-			if err := s.db.writer.lockContext(ctx); err != nil {
-				return res, err
-			}
-			defer s.db.writer.Unlock()
-			if err := s.current(g); err != nil {
-				return res, err
-			}
-			s.db.bind(s.r)
-		}
-		return res, nil
+		return res, s.pruneConflictsIfNeeded(ctx, g, local, partial && b.meta.Remote == s.r.ID())
 	}
 	if merged {
 		if err := s.db.writer.lockContext(ctx); err != nil {
@@ -458,6 +441,9 @@ func (s syncRun) step(ctx context.Context, g *generation, res SyncResult) (SyncR
 					return res, e
 				}
 			}
+			return res, err
+		}
+		if err = pruneResolvedConflicts(ctx, stage, s.branch, next); err != nil {
 			return res, err
 		}
 		if err = s.db.publishBranch(ctx, g, stage, s.branch, next, DurabilityFull, Hash32{}); err != nil {
@@ -556,8 +542,13 @@ func (s syncRun) install(ctx context.Context, g *generation, b *received, res Sy
 	if err != nil {
 		return err
 	}
-	if !metadataOnly && s.opts.Mode == SyncPartial && b.meta.Remote == s.r.ID() {
-		s.db.bind(s.r)
+	if !metadataOnly {
+		if err := pruneResolvedConflicts(ctx, stage, s.branch, next); err != nil {
+			return err
+		}
+		if s.opts.Mode == SyncPartial && b.meta.Remote == s.r.ID() {
+			s.db.bind(s.r)
+		}
 	}
 	if metadataOnly || next == res.LocalHead {
 		return baseCause(s.db.persistMode(ctx, g, stage, g.store.Refs, g.names, DurabilityFull, Hash32{}, nil, nil))
@@ -637,6 +628,9 @@ func (s syncRun) clear(ctx context.Context, value string) error {
 	e := storage.EditMeta(g.store.Meta)
 	e.Delete(s.key)
 	stage := &storage.Stage{Base: g.store, Meta: e}
+	if err := pruneResolvedConflicts(ctx, stage, s.branch, g.names[s.branch]); err != nil {
+		return err
+	}
 	return baseCause(s.db.persistMode(ctx, g, stage, g.store.Refs, g.names, DurabilityFull, Hash32{}, nil, nil))
 }
 func pendingUpdate(value string) RefUpdate {
@@ -717,27 +711,15 @@ func (s syncRun) upload(ctx context.Context, g *generation, res SyncResult) (*pr
 	if g.store.Flags&1 == 0 {
 		proof = &protocol.VerifiedCAS{RemoteID: s.r.ID(), Branch: s.branch, ExpectedETag: res.Remote.ETag, NextCommit: res.LocalHead}
 	}
-	known := map[Hash32]bool{}
-	var roots [2]Hash32
+	base := uploadBase{known: make(map[Hash32]bool)}
 	if res.Remote.Commit != nil {
 		head := *res.Remote.Commit
-		known[head] = true
 		if proof != nil {
 			proof.HasExpectedCommit = true
 			proof.ExpectedCommit = head
 		}
-		v, err := g.store.Lookup(head)
-		if err != nil && err != ErrChunkNotFound {
+		if err := base.prepare(ctx, g.store, head, res.LocalHead); err != nil {
 			return nil, err
-		}
-		if err == nil {
-			if v.Kind() != chunk.Commit {
-				return nil, ErrCorruptChunk
-			}
-			roots = [2]Hash32{v.Root(), v.TableRoot()}
-			for _, child := range v.Edges(head) {
-				known[child] = true
-			}
 		}
 	}
 	// Seek only paths overlapping a new node's maximum key in the known base.
@@ -745,7 +727,7 @@ func (s syncRun) upload(ctx context.Context, g *generation, res SyncResult) (*pr
 		if v.Kind() != chunk.Leaf && v.Kind() != chunk.Internal {
 			return false
 		}
-		for _, root := range roots {
+		for _, root := range base.roots {
 			for root != (Hash32{}) {
 				if root == h {
 					return true
@@ -765,10 +747,10 @@ func (s syncRun) upload(ctx context.Context, g *generation, res SyncResult) (*pr
 	}
 	batch := newReceived(g.store)
 	var order []Hash32
-	seen := maps.Clone(known)
+	seen := make(map[Hash32]bool)
 	var walk func(Hash32) error
 	walk = func(h Hash32) error {
-		if seen[h] {
+		if base.known[h] || seen[h] {
 			return nil
 		}
 		seen[h] = true
@@ -811,12 +793,12 @@ func (s syncRun) upload(ctx context.Context, g *generation, res SyncResult) (*pr
 			return nil
 		}
 		for e, child := range v.Edges(h) {
-			if e.Role == chunk.BlobRole && sharedBlob(g.store, roots, v.Key(int(e.Slot)), child) {
+			if e.Role == chunk.BlobRole && sharedBlob(g.store, base.roots, v.Key(int(e.Slot)), child) {
 				continue
 			}
 			if batch.meta.Cut(e, child) {
 				proof = nil
-				if known[child] {
+				if base.known[child] {
 					continue
 				}
 				absent, err := s.r.MissingChunks(ctx, []Hash32{child})
@@ -906,7 +888,7 @@ func (s syncRun) upload(ctx context.Context, g *generation, res SyncResult) (*pr
 	return proof, nil
 }
 
-func sharedBlob(store *storage.Store, roots [2]Hash32, key []byte, blob Hash32) bool {
+func sharedBlob(store *storage.Store, roots []Hash32, key []byte, blob Hash32) bool {
 	for _, h := range roots {
 		for h != (Hash32{}) {
 			v, err := store.Lookup(h)

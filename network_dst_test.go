@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"math/rand"
+	"slices"
 	"sync/atomic"
 	"testing"
 
@@ -169,11 +170,21 @@ func networkScenario(t *testing.T, seed int, counts *scheduleCounts) {
 	resolve := func(d *DB) {
 		cs, e := d.Conflicts("main")
 		requireOK(t, e)
-		for _, c := range cs {
-			ours, _ := d.Head("main")
-			head, e := d.ResolveConflict(ctx, c, WithResolver(ResolveOurs))
+		for len(cs) > 0 {
+			ours, e := d.Head("main")
+			requireOK(t, e)
+			head, e := d.ResolveConflict(ctx, cs[0], WithResolver(ResolveOurs))
 			requireOK(t, e)
 			observe(d, head, ours)
+			ancestors := model.ancestors(head)
+			want := slices.DeleteFunc(cs, func(c ConflictHeads) bool {
+				return ancestors[c.LocalHead] && ancestors[c.RemoteHead]
+			})
+			cs, e = d.Conflicts("main")
+			requireOK(t, e)
+			if !slices.Equal(cs, want) {
+				t.Fatal("conflict retention diverged from history model", cs, want)
+			}
 		}
 	}
 	syncOne := func(d *DB, r Remote, c context.Context) {

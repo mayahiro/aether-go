@@ -321,3 +321,68 @@ func TestSyncTransferBudget(t *testing.T) {
 		})
 	}
 }
+
+type countedMissing struct {
+	aether.Remote
+	queries map[aether.Hash32]int
+}
+
+func (r countedMissing) MissingChunks(ctx context.Context, ids []aether.Hash32) ([]aether.Hash32, error) {
+	for _, h := range ids {
+		r.queries[h]++
+	}
+	return r.Remote.MissingChunks(ctx, ids)
+}
+
+func TestDelayedMergeOverHTTP(t *testing.T) {
+	ctx := t.Context()
+	client, wire := measured(t, dst.NewRemote())
+	open := func(name string) *aether.DB {
+		db, err := aether.Open(name, &aether.Options{FS: dst.New(1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { db.Close() })
+		return db
+	}
+	put := func(db *aether.DB, key string, value []byte) aether.Hash32 {
+		h, err := db.Update("main", func(tx aether.WriteTx) error { return tx.Put([]byte(key), value) })
+		if err != nil {
+			t.Fatal(err)
+		}
+		return h
+	}
+	source, writer := open("source"), open("writer")
+	old := put(source, "prior", nil)
+	value := bytes.Repeat([]byte("old value"), 300)
+	base := put(source, "blob", value)
+	if _, err := source.Push(ctx, client, "main", aether.SyncOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writer.Pull(ctx, client, "main", aether.SyncOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	local := put(writer, "local", nil)
+	for i := range 14 {
+		put(source, "blob", []byte{byte(i)})
+	}
+	if _, err := source.Push(ctx, client, "main", aether.SyncOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	wire.reset()
+	r := countedMissing{client, make(map[aether.Hash32]int)}
+	res, err := writer.Sync(ctx, r, "main", aether.SyncOptions{})
+	if err != nil || res.Remote.Commit == nil || *res.Remote.Commit != res.LocalHead {
+		t.Fatal(res, err)
+	}
+	wire.mu.Lock()
+	defer wire.mu.Unlock()
+	for _, h := range []aether.Hash32{old, base, blake3.Sum256(chunk.EncodeBlob(value))} {
+		if r.queries[h] != 0 || wire.chunks[h] != 0 {
+			t.Fatal(h, r.queries[h], wire.chunks[h])
+		}
+	}
+	if r.queries[local] == 0 || wire.chunks[local] == 0 {
+		t.Fatal("new commit missing from transfer")
+	}
+}

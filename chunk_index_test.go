@@ -67,6 +67,8 @@ func TestChunkIndexModesAndNormalRollback(t *testing.T) {
 	}
 	requireOK(t, db.Verify(t.Context()))
 	requireOK(t, db.Close())
+	_, err := Open("never-opened", &Options{FS: struct{ FS }{}, PersistChunkIndex: true})
+	wantErr(t, err, ErrChunkIndexUnsupported)
 	custom := indexedDB(t, "custom", Options{FS: struct{ FS }{fs}, VerifyMode: VerifyLazy})
 	if !custom.current.Load().store.FullyVerified() {
 		t.Fatal("custom FS fallback")

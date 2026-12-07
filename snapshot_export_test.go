@@ -9,12 +9,14 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/mayahiro/aether-go/internal/blake3"
 	"github.com/mayahiro/aether-go/internal/chunk"
 	"github.com/mayahiro/aether-go/internal/dst"
+	"github.com/mayahiro/aether-go/internal/prolly"
 	"github.com/mayahiro/aether-go/internal/storage"
 )
 
@@ -180,7 +182,7 @@ func TestExportSnapshotBranchMetadata(t *testing.T) {
 			requireOK(t, err)
 			out := openNamed(t, fs, "out")
 			s := out.current.Load().store
-			if _, ok := s.Meta.Get(conflict.key()); ok != tc.keepDraft {
+			if _, ok := s.Meta.Get(conflict.key()); ok {
 				t.Fatal("conflict retention", ok)
 			}
 			for range s.Meta.Entries("\x05") {
@@ -195,13 +197,17 @@ func TestExportSnapshotBranchMetadata(t *testing.T) {
 			}
 			dv, err := db.current.Load().store.Lookup(draft)
 			requireOK(t, err)
-			for _, h := range []Hash32{draft, dv.Root(), remote, old} {
+			for _, h := range []Hash32{draft, dv.Root()} {
 				_, err = s.Lookup(h)
 				if tc.keepDraft {
 					requireOK(t, err)
 				} else {
 					wantErr(t, err, ErrChunkNotFound)
 				}
+			}
+			for _, h := range []Hash32{old, remote} {
+				_, err := s.Lookup(h)
+				wantErr(t, err, ErrChunkNotFound)
 			}
 			requireOK(t, out.Close())
 		})
@@ -217,6 +223,18 @@ func TestExportSnapshotBranchMetadata(t *testing.T) {
 	}
 	if !bytes.Equal(before, fs.Image("db")) {
 		t.Fatal("source metadata changed")
+	}
+	_, err = db.Compact(t.Context(), RetentionPolicy{KeepLastCommits: 1})
+	requireOK(t, err)
+	cs, err := db.Conflicts("draft")
+	requireOK(t, err)
+	if !slices.Equal(cs, []ConflictHeads{conflict}) {
+		t.Fatal(cs)
+	}
+	for _, h := range []Hash32{old, remote} {
+		snap, err := db.SnapshotAt(h)
+		requireOK(t, err)
+		requireOK(t, snap.Close())
 	}
 }
 
@@ -550,35 +568,67 @@ func TestExportSnapshotCrashAtRename(t *testing.T) {
 func TestExportSnapshotRefsResolveMissingData(t *testing.T) {
 	fs := dst.New(7)
 	db := openNamed(t, fs, "db")
-	mustPut(t, db, "main", "old", nil)
-	requireOK(t, db.Branch("draft", "main"))
 	g := db.current.Load()
 	b := newReceived(g.store)
 	id := Hash32{1}
 	head := receiveTestCommit(t, b, id, 2, Hash32{})
-	leaf := chunk.EncodeTree(0, []chunk.Item{{Key: []byte("main"), Val: head[:]}})
+	boundary := strings.Repeat("a", 160) + "000"
+	key := []byte(boundary)
+	leaf := chunk.EncodeTree(0, []chunk.Item{{Key: key, Val: head[:]}})
 	target := Hash32(blake3.Sum256(leaf))
 	owner := receiveTestCommit(t, b, id, 3, target)
-	b.meta.Set((ConflictHeads{id, "main", head, owner}).key(), "")
 	stage, err := b.stage()
 	requireOK(t, err)
-	requireOK(t, db.publish(g, stage, "main", head))
+	refs, err := prolly.Build(stage, []prolly.Mutation{
+		{Key: []byte("a"), Val: head[:]},
+		{Key: key, Val: head[:]},
+		{Key: []byte("main"), Val: owner[:]},
+	})
+	requireOK(t, err)
+	requireOK(t, db.persist(g, stage, refs, map[string]Hash32{"a": head, boundary: head, "main": owner}))
 	before := fs.Image("db")
-	if db.current.Load().store.Flags != 1 {
+	if !db.current.Load().store.Meta.Target(target) {
 		t.Fatal("fixture needs a deferred data root")
 	}
-	_, err = db.ExportSnapshot(t.Context(), "out", SnapshotExportOptions{Branches: []string{"main"}})
+	_, err = db.ExportSnapshot(t.Context(), "out", SnapshotExportOptions{Branches: []string{boundary, "main"}})
 	requireOK(t, err)
 	out := openNamed(t, fs, "out")
 	store := out.current.Load().store
-	if store.Refs != target || store.Flags != 0 || store.Meta.Remote != (Hash32{}) || !bytes.Equal(before, fs.Image("db")) {
+	if store.Flags != 0 || store.Meta.Remote != (Hash32{}) || !bytes.Equal(before, fs.Image("db")) {
 		t.Fatal("unresolved or leaked metadata", store.Super)
 	}
 	s, err := out.SnapshotAt(owner)
 	requireOK(t, err)
 	defer s.Close()
-	value, ok, err := s.Get([]byte("main"))
+	value, ok, err := s.Get(key)
 	if err != nil || !ok || !bytes.Equal(value, head[:]) {
 		t.Fatal("shared refs/data leaf", value, err)
 	}
+}
+
+func TestExportSingleBranchWithConflict(t *testing.T) {
+	db, fs, _, c := conflictFixture(t, "main", false)
+	policy := RetentionPolicy{KeepLastCommits: 1}
+	_, err := db.ExportSnapshot(t.Context(), "out", SnapshotExportOptions{Policy: policy})
+	requireOK(t, err)
+	out := openNamed(t, fs, "out")
+	checkConflictHeads(t, out, "main")
+	g := out.current.Load()
+	if g.names["main"] != c.LocalHead {
+		t.Fatal(g.names)
+	}
+	o := storage.Observation{Store: g.store, Names: g.names}
+	stats, _, err := o.Physical()
+	requireOK(t, err)
+	if stats[chunk.Commit].Count != 1 {
+		t.Fatal(stats)
+	}
+	_, err = out.SnapshotAt(c.RemoteHead)
+	wantErr(t, err, ErrCommitNotFound)
+	_, err = db.Compact(t.Context(), policy)
+	requireOK(t, err)
+	checkConflictHeads(t, db, "main", c)
+	s, err := db.SnapshotAt(c.RemoteHead)
+	requireOK(t, err)
+	requireOK(t, s.Close())
 }

@@ -127,7 +127,7 @@ func bounds(id uint32) ([]byte, []byte) {
 	}
 	return lo, binary.BigEndian.AppendUint32([]byte{1}, id+1)
 }
-func inspect(o *observation, x options) (any, error) {
+func inspect(ctx context.Context, o *observation, x options) (any, error) {
 	stats, dead, e := o.Physical()
 	if e != nil {
 		return nil, e
@@ -195,7 +195,15 @@ func inspect(o *observation, x options) (any, error) {
 	}
 	state["indexes"] = indexes
 	state["unidentified"] = unknown
-	return obj{"format": storage.FormatVersion, "flags": o.Flags, "generation": o.Generation, "slots": slots, "branch_count": len(o.Names), "committed_bytes": o.Tail, "uncommitted_tail": uint64(o.Size) - o.Tail, "chunk_kinds": stats, "dead_ratio": ratio, "local_only": o.Flags&1 != 0, "derived": state}, nil
+	status, e := storage.InspectChunkIndex(ctx, o.File, o.Store)
+	if e != nil {
+		return nil, e
+	}
+	sidecar := obj{"available": status.Available, "matches": status.Matches}
+	if status.HasHeader {
+		sidecar["generation"], sidecar["entries"], sidecar["bytes"] = status.Generation, status.Entries, status.Bytes
+	}
+	return obj{"chunk_index": sidecar, "format": storage.FormatVersion, "flags": o.Flags, "generation": o.Generation, "slots": slots, "branch_count": len(o.Names), "committed_bytes": o.Tail, "uncommitted_tail": uint64(o.Size) - o.Tail, "chunk_kinds": stats, "dead_ratio": ratio, "local_only": o.Flags&1 != 0, "derived": state}, nil
 }
 func verify(ctx context.Context, o *observation, x options) (any, error) {
 	b := boundaries(o)

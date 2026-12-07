@@ -63,9 +63,9 @@ func transferFlags(f *flag.FlagSet, x *options) {
 const compactResultFields = "before_bytes, after_bytes, reclaimed_bytes, live_chunks, duration_ns"
 
 var commands = []commandSpec{
-	{name: "inspect", summary: "Inspect the committed generation, physical storage and derived indexes", access: readOnly,
+	{name: "inspect", summary: "Inspect the committed generation, physical storage, chunk index and derived indexes", access: readOnly,
 		flags:  func(f *flag.FlagSet, x *options) { tableFlag(f, x); atFlag(f, x); definitionFlag(f, x) },
-		result: "format, flags, generation, slots, branch_count, committed_bytes, uncommitted_tail, chunk_kinds, dead_ratio, local_only, derived"},
+		result: "format, flags, generation, slots, branch_count, committed_bytes, uncommitted_tail, chunk_kinds, dead_ratio, local_only, derived, chunk_index"},
 	{name: "verify", summary: "Verify the selected generation and report every declared boundary", access: readOnly,
 		flags: func(f *flag.FlagSet, x *options) {
 			f.BoolVar(&x.verifyIndexes, "verify-indexes", false, "Cross-check secondary indexes at every branch head")

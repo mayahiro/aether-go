@@ -30,6 +30,39 @@ func (OSFS) OpenChunkIndex(source File) (File, error) {
 	return &osFile{File: f, info: st}, nil
 }
 
+type ChunkIndexStatus struct {
+	Available, Matches, HasHeader bool
+	Generation, Entries           uint64
+	Bytes                         int64
+}
+
+func InspectChunkIndex(ctx context.Context, source File, s *Store) (ChunkIndexStatus, error) {
+	var status ChunkIndexStatus
+	if err := ctx.Err(); err != nil {
+		return status, err
+	}
+	f, err := (OSFS{}).OpenChunkIndex(source)
+	status.Available = !errors.Is(err, os.ErrNotExist)
+	if err != nil {
+		return status, ctx.Err()
+	}
+	defer f.Close()
+	status.Generation, status.Entries, status.Bytes, err = ChunkIndexInfo(f)
+	if err != nil {
+		return status, ctx.Err()
+	}
+	status.HasHeader = true
+	d, err := readDiskIndex(ctx, f, s, true)
+	if err != nil {
+		return status, ctx.Err()
+	}
+	defer d.release()
+	probe := &Store{Super: s.Super, region: s.region, disk: d, anchors: d.anchors, OnBorrow: func(Hash) error { return ctx.Err() }}
+	_, err = verify(probe, true)
+	status.Matches = err == nil && ctx.Err() == nil
+	return status, ctx.Err()
+}
+
 type indexWork struct {
 	*snapshotWork
 	closed bool

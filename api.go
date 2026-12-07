@@ -192,5 +192,6 @@ type Options struct {
 	// VerifyMode selects full recovery or lazy verification of a trusted database and chunk index.
 	VerifyMode VerifyMode
 	// PersistChunkIndex publishes the optional index during compaction and clean shutdown.
+	// Open returns ErrChunkIndexUnsupported if the backend cannot persist an index.
 	PersistChunkIndex bool
 }

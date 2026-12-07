@@ -3,6 +3,7 @@ package aether
 import (
 	"bytes"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -142,9 +143,10 @@ func TestMergeNewIndexAndUnindexedBlob(t *testing.T) {
 	}
 }
 func TestIndexConflictRetention(t *testing.T) {
-	for _, mode := range []string{"unique", "definitions", "base-definition"} {
+	for _, mode := range []string{"unique", "unique-push", "unique-sync", "definitions", "base-definition"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := t.Context()
+			unique := strings.HasPrefix(mode, "unique")
 			r := dst.NewRemote()
 			src := openNamed(t, dst.New(11), "src")
 			fs := dst.New(12)
@@ -165,7 +167,7 @@ func TestIndexConflictRetention(t *testing.T) {
 				if mode == "definitions" {
 					requireOK(t, EnsureIndexes(tx, []IndexDefinition{a}))
 				}
-				if mode != "unique" {
+				if !unique {
 					requireOK(t, putIndexed(tx, "row", "ours"))
 				}
 				return putIndexed(tx, "local", "dup")
@@ -175,7 +177,7 @@ func TestIndexConflictRetention(t *testing.T) {
 				requireOK(t, err)
 			}
 			indexUpdate(t, src, "main", func(tx WriteTx) error {
-				if mode != "unique" {
+				if !unique {
 					requireOK(t, EnsureIndexes(tx, []IndexDefinition{b}))
 					requireOK(t, putIndexed(tx, "row", "theirs"))
 				}
@@ -185,7 +187,7 @@ func TestIndexConflictRetention(t *testing.T) {
 			requireOK(t, err)
 			_, err = local.Pull(ctx, r, "main", SyncOptions{})
 			want := ErrUniqueConflict
-			if mode != "unique" {
+			if !unique {
 				want = ErrIncompatibleIndex
 			}
 			wantErr(t, err, want)
@@ -214,7 +216,14 @@ func TestIndexConflictRetention(t *testing.T) {
 				requireOK(t, err)
 			}
 			indexUpdate(t, again, "main", func(tx WriteTx) error { return putIndexed(tx, "local", "fixed") })
-			_, err = again.ResolveConflict(ctx, pairs[0], WithRowResolver(func(r RowConflict) (Resolution, error) { return Resolution{Value: r.OursVal}, nil }))
+			switch mode {
+			case "unique-push":
+				_, err = again.Push(ctx, r, "main", SyncOptions{})
+			case "unique-sync":
+				_, err = again.Sync(ctx, r, "main", SyncOptions{})
+			default:
+				_, err = again.ResolveConflict(ctx, pairs[0], WithRowResolver(func(r RowConflict) (Resolution, error) { return Resolution{Value: r.OursVal}, nil }))
+			}
 			requireOK(t, err)
 			pairs, err = again.Conflicts("main")
 			if len(pairs) != 0 || err != nil {

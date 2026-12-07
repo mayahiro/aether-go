@@ -130,10 +130,14 @@ func (a anchors) valid(tail, count uint64) bool {
 	return (f.offset+uint64(f.length)+7)&^7 <= l.offset
 }
 
+func validIndexHeader(p []byte) bool {
+	return len(p) == headerSize && string(p[:8]) == chunkIndexMagic && binary.LittleEndian.Uint32(p[8:]) == 1 &&
+		binary.LittleEndian.Uint64(p[112:]) == 0 && allZero(p[232:288]) && Hash(p[288:]) == blake3.Sum256(p[:288])
+}
+
 func parseIndexHeader(p []byte, super Super, size int64) (*diskIndex, error) {
 	le := binary.LittleEndian
-	if len(p) != headerSize || size < headerSize+8 || string(p[:8]) != chunkIndexMagic || le.Uint32(p[8:]) != 1 ||
-		le.Uint64(p[112:]) != 0 || !allZero(p[232:288]) || Hash(p[288:320]) != blake3.Sum256(p[:288]) {
+	if size < headerSize+8 || !validIndexHeader(p) {
 		return nil, chunk.ErrCorrupt
 	}
 	bound := Super{Generation: le.Uint64(p[16:]), Refs: Hash(p[24:56]), Tail: le.Uint64(p[56:]), Flags: le.Uint64(p[64:]), MetaRoot: Hash(p[72:104])}
@@ -370,6 +374,9 @@ func ChunkIndexInfo(f File) (gen, count uint64, size int64, err error) {
 	var p [headerSize]byte
 	if _, err = io.ReadFull(io.NewSectionReader(f, 0, headerSize), p[:]); err != nil {
 		return
+	}
+	if !validIndexHeader(p[:]) {
+		return 0, 0, 0, chunk.ErrCorrupt
 	}
 	size, err = f.Size()
 	return binary.LittleEndian.Uint64(p[16:]), binary.LittleEndian.Uint64(p[104:]), size, err

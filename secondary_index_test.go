@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
@@ -154,6 +155,23 @@ func TestSecondaryVectorAndPaging(t *testing.T) {
 		return VerifyIndexes(t.Context(), s)
 	}))
 }
+func checkUniqueViolation(t *testing.T, err error, id uint16, key, existing string) *UniqueViolationError {
+	t.Helper()
+	var v *UniqueViolationError
+	if !errors.Is(err, ErrUniqueViolation) || !errors.As(err, &v) || v.TableID != 1 || v.IndexID != id || string(v.Key) != key || string(v.ExistingKey) != existing {
+		t.Fatalf("wrong unique violation: %#v (%v)", v, err)
+	}
+	raw, err := json.Marshal(v)
+	requireOK(t, err)
+	var fields map[string]uint32
+	requireOK(t, json.Unmarshal(raw, &fields))
+	if len(fields) != 2 || fields["TableID"] != 1 || fields["IndexID"] != uint32(id) ||
+		v.Error() != fmt.Sprintf("aether: unique index violation (table 1, index %d)", id) {
+		t.Fatal(string(raw), v)
+	}
+	return v
+}
+
 func TestIndexFloatDomainAndWriteIsolation(t *testing.T) {
 	db := openNamed(t, dst.New(14), "floats")
 	s := secondarySchema(FieldFloat64)
@@ -166,7 +184,7 @@ func TestIndexFloatDomainAndWriteIsolation(t *testing.T) {
 			requireOK(t, putIndexed(tx, string(rune('a'+i)), x))
 		}
 		changes := len(tx.(*transaction).rows.changes)
-		wantErr(t, putIndexed(tx, "d", math.NaN()), ErrUniqueViolation)
+		checkUniqueViolation(t, putIndexed(tx, "d", math.NaN()), 1, "d", "g")
 		if changes != len(tx.(*transaction).rows.changes) {
 			t.Fatal("failed put changed mutations")
 		}
@@ -226,7 +244,7 @@ func TestIndexSchemaRollbackAndPrune(t *testing.T) {
 	defs := []IndexDefinition{secondaryDef(1, false, true), secondaryDef(2, true, false)}
 	history := []Schema{s, v2}
 	_, err = MigrateSchemaWithIndexes(t.Context(), db, "main", history, defs)
-	wantErr(t, err, ErrUniqueViolation)
+	checkUniqueViolation(t, err, 2, "b", "a")
 	h, err := db.Head("main")
 	if h != old || err != nil {
 		t.Fatal(h, err)
@@ -238,8 +256,8 @@ func TestIndexSchemaRollbackAndPrune(t *testing.T) {
 		tr := tx.(*transaction)
 		before := *tr
 		changes := tr.rows.sorted()
-		wantErr(t, EnsureIndexes(tx, defs), ErrUniqueViolation)
-		wantErr(t, RegisterSchemaWithIndexes(tx, v2, defs), ErrUniqueViolation)
+		checkUniqueViolation(t, EnsureIndexes(tx, defs), 2, "b", "a")
+		checkUniqueViolation(t, RegisterSchemaWithIndexes(tx, v2, defs), 2, "b", "a")
 		if tr.schema != before.schema || tr.schemaHash != before.schemaHash || !bytes.Equal(tr.schemaRaw, before.schemaRaw) || tr.rows != before.rows || !reflect.DeepEqual(changes, tr.rows.sorted()) || !reflect.DeepEqual(before.indexes, tr.indexes) || before.noIndexes != tr.noIndexes {
 			t.Fatal("registration changed transaction")
 		}
@@ -454,7 +472,12 @@ func TestIndexPreflightAllDefinitions(t *testing.T) {
 		requireOK(t, c.Put(pk, first))
 		clear(pk)
 		before := c.tx.rows.sorted()
-		wantErr(t, c.Put([]byte("other"), RecordBuilder{Values: []any{"one", []byte("other")}}), ErrUniqueViolation)
+		attempt := []byte("other")
+		err := c.Put(attempt, RecordBuilder{Values: []any{"one", []byte("other")}})
+		clear(attempt)
+		vErr := checkUniqueViolation(t, err, 2, "other", "key")
+		clear(vErr.Key)
+		clear(vErr.ExistingKey)
 		wantErr(t, c.Put([]byte("key"), RecordBuilder{Values: []any{string(bytes.Repeat([]byte("a"), MaxKeyBytes)), []byte("changed")}}), ErrKeyTooLarge)
 		if !reflect.DeepEqual(before, c.tx.rows.sorted()) {
 			t.Fatal("preflight changed index entries")
@@ -550,4 +573,18 @@ func TestIndexQueryValidatesTrailingOperand(t *testing.T) {
 		}
 		return nil
 	}))
+}
+
+func TestUniqueViolationAfterNaNBackfill(t *testing.T) {
+	db := openNamed(t, dst.New(21), "nan")
+	s := secondarySchema(FieldFloat64)
+	indexUpdate(t, db, "main", func(tx WriteTx) error {
+		requireOK(t, tx.SetSchema(s))
+		requireOK(t, putIndexed(tx, "first", math.NaN()))
+		return putIndexed(tx, "second", math.Float64frombits(0xfff8000000000002))
+	})
+	defs := []IndexDefinition{secondaryDef(7, true, false)}
+	_, err := db.Update("main", func(tx WriteTx) error { return EnsureIndexes(tx, defs) })
+	requireOK(t, db.Close())
+	checkUniqueViolation(t, err, 7, "second", "first")
 }
