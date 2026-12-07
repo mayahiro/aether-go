@@ -80,4 +80,7 @@ Exit codes
   0 generated, checked or displayed help
   1 input, compatibility, output or stale-file error (regenerate before CI --check)
   2 invalid arguments (see flags above)
+
+Docs
+  https://github.com/mayahiro/aether-go/blob/main/docs/ai/CLI.md#aether-gen
 `

@@ -160,6 +160,7 @@ func (c *commandSpec) flagSet(x *options) *flag.FlagSet {
 
 const placement = "Place all flags before <db>. Go flag parsing stops at the first positional argument."
 const refSyntax = "<ref>: branch name or 64 hex commit digits. Use branch:<name> or commit:<hex> to disambiguate."
+const cliDocs = "Docs: https://github.com/mayahiro/aether-go/blob/main/docs/ai/CLI.md#aetherctl"
 const remoteEnv = `Credentials are accepted only through the environment:
   AETHER_REMOTE_TOKEN (HTTP bearer), AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY,
   AWS_SESSION_TOKEN (optional), AWS_ENDPOINT_URL, AWS_REGION (Cloudflare R2: AWS_REGION=auto).`
@@ -219,13 +220,14 @@ func helpText(x options) string {
 				writeExamples(&b, c.name, c, false)
 			}
 		}
+		fmt.Fprintln(&b, "\n"+cliDocs)
 		return b.String()
 	}
 	path := x.commandPath()
 	if c.actions != nil {
 		fmt.Fprintf(&b, "Usage: aetherctl %s <action> [flags] <db>\n%s\n%s\n", path, c.summary, placement)
 		writeCommands(&b, path+" ", c.actions)
-		fmt.Fprintf(&b, "Use aetherctl help %s <action> for flags and examples.\n", path)
+		fmt.Fprintf(&b, "Use aetherctl help %s <action> for flags and examples.\n%s\n", path, cliDocs)
 		return b.String()
 	}
 	fmt.Fprintf(&b, "Usage: aetherctl %s [flags] <db>\n%s\nAccess: [%s]\n", path, c.summary, c.access)
@@ -261,5 +263,6 @@ func helpText(x options) string {
 	}
 	fmt.Fprintln(&b, "\n"+outputContract+"\n\nExamples")
 	writeExamples(&b, path, c, true)
+	fmt.Fprintln(&b, "\n"+cliDocs)
 	return b.String()
 }

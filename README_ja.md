@@ -1,53 +1,76 @@
 # AetherDB for Go
 
-AetherDB はバイト列のキーと値を単一ファイルに保存する組み込みデータベースです。ブランチの作成、過去のコミットの読み取り、スナップショットと更新の並行利用に対応します
+AetherDB は Go 1.26 以降の標準ライブラリだけで動作する、単一ファイル型の組み込みデータベースです。バイト列 KV と構造化テーブル、永続ブランチ、過去コミットの Snapshot、更新と並行する読み取り、3 方向マージ、履歴保持付きコンパクション、リモート CAS 同期（HTTP および S3 / Cloudflare R2）、宣言的セカンダリ索引、任意の可搬チャンク索引、ローカル集計・日本語全文検索・ベクトル検索を提供します
 
-`Open` でファイルを開き、`Update` のコールバックで更新し、`View` で読み取ります。`SnapshotAt` で取得したスナップショットは呼び出し側で閉じます。スナップショットから取得したバイト列は読み取り専用で、スナップショットを閉じるまで有効です
+- **英語概要**: [README.md](README.md)
+- **AI エージェント向け英語ガイド**: [docs/ai/INDEX.md](docs/ai/INDEX.md) · [実装と誤用防止ガイド](docs/ai/USAGE.md) · [CLI リファレンス](docs/ai/CLI.md)
+- **形式・スキーマ仕様**: [Core Format v1](spec/FORMAT.md) · [スキーマ IR とセカンダリ索引](spec/SCHEMA.md) · [検索形式と固定ベクタ](spec/SEARCH.md)
 
-`DiffCommits` と `DiffBranches` は、反復開始時に両端を同じ世代で解決し、キーのバイト順で差分を返します。インライン値は生の値を、Blob は32バイトのアドレスと判別フラグを返します。反復が進んだ後も使うバイト列はコピーしてください。キャンセル可能な差分取得には `db.DiffCommitsContext(ctx, from, to)` または `db.DiffBranchesContext(ctx, from, to)` を使います。nil コンテキストでは `ErrInvalidQuery` を返します。キャンセル後も反復を続けると `ctx.Err()` を 1 回返します。ループを抜けると読み取り参照を直ちに解放します
+## 基本 KV・ブランチ・差分・マージ
 
-`Hash32.String()` はダイジェストを小文字 64 桁の 16 進文字列にします。`ParseHash32` は大文字と小文字を受理し、ゼロ値も復号できます。64 桁の 16 進文字列に一致しない入力は `ErrInvalidHash` を返します
+`Open` で DB を開き、`Update` のコールバックで更新し、`View` で現在のブランチを読み取ります。`SnapshotAt` または `SnapshotAtContext` で取得したスナップショットは必ず呼び出し側で閉じてください。スナップショットから借用したバイト列は読み取り専用で、そのスナップショットを閉じるまで有効です
 
-`Merge(target, source)` は target、source の順で親を記録します。`WithFastForward()` を指定すると祖先から先端へ直接進み、`WithResolver` で競合の解決方法を指定できます。既定では全競合のキーと値を所有する `*MergeConflictError` を返します。`DeleteBranch` で `main` 以外のブランチを削除できます
+- **差分**: `DiffCommits` と `DiffBranches` は反復開始時に両端を同一世代で解決し、キーのバイト順で返します。インライン値は生の値を、Blob は 32 バイトのアドレスと判別フラグを返します。反復が進んだ後も使うバイト列はコピーしてください。キャンセル可能な差分取得には `db.DiffCommitsContext(ctx, from, to)` または `db.DiffBranchesContext(ctx, from, to)` を使います（nil コンテキストは `ErrInvalidQuery`、キャンセル後の継続反復は `ctx.Err()` を 1 回返却、ループ離脱で読み取り参照を即時解放）
+- **逆順スキャン**: 降順の半開区間には `ReverseScan`、`ReverseScanSeq`、`Collection.ReverseScan` を使います。独自読み手は `ReverseScanner` を実装すると逐次逆順走査でき、それ以外の読み手は対象範囲をコピーして逆順に返します。生成クエリは `Desc()` で主キー降順を選べます
+- **ハッシュ**: `Hash32.String()` は小文字 64 桁の 16 進文字列を返します。`ParseHash32` は大文字・小文字 64 桁（ゼロ値含む）を受理し、不正入力は `ErrInvalidHash` を返します
+- **マージとブランチ**: `Merge(target, source)` は target、source の順で親を記録します。`WithFastForward()` で祖先から直接進み、`WithResolver` で競合方針を指定できます（既定は全競合を所有する `*MergeConflictError`）。`DeleteBranch` で `main` 以外のブランチを削除できます
 
-`Compact(ctx, RetentionPolicy{})` は、全公開ブランチの全履歴を保持してファイルを置換します。取得済みのスナップショットと反復中の差分は元のファイルで読み取りを続けます。置換後に新しく開けるスナップショットは保持した履歴のコミットに限られます。`Options.AutoCompact.Enabled` でファイルの成長時の自動実行を有効にできます。従来の位置指定の初期化は `Options{FS: fs, Clock: clock}` のようにフィールド名を指定してください。独自ストレージは `CompactFS` を実装すると置換に対応できます。置換の成否が不明な場合は `ErrCompactUnknown` が返るため、データベースを閉じて開き直します
+## ロック・バッチ更新・耐久性
 
-`KeepLastCommits` で保護対象の先端を1件目とする世代数を、`KeepDuration` で親をたどる期間を指定できます。併用時は両方の保持範囲の和集合を残します。公開先端、遠隔更新の保留候補、未解決の競合を解消するための祖先は保護されます。自動コンパクションと `aetherctl compact --keep-last N --keep-duration D` にも同じ条件が適用されます
+- **ファイル所有と排他ロック**: 1 プロセスがファイルを所有し、ブランチをまたぐ書き込みを直列化します。Linux、macOS、FreeBSD、OpenBSD、NetBSD、DragonFly BSD の `Open` は DB 本体を排他ロックし、運用 CLI を含む 2 番目の書き手には `ErrAlreadyOpen` を返します。現行ファイルを参照する Snapshot が開いている間はロックが維持されます
+- **読み取り専用オープン**: `OpenReadOnly`、`OpenReadOnlyContext`、`OpenReadOnlyWithOptions` は既存ファイルをロックや修復なしで開きます。ハンドル・全 Snapshot・全差分反復を閉じるまで、書き手の停止を維持するか整合コピーを使用してください
+- **グループコミット（`Batch`）**: `db.Batch(ctx, branch, fn)` は同一ブランチへの並行更新をまとめます（既定: `MaxBatchSize = 128`、`MaxBatchDelay = 5ms`）。同一グループの他コールバックのエラーや panic により個別再実行が 1 回起こり得るため、コールバックはべき等に記述してください（単独実行は 1 回のみ）。`runtime.Goexit()` を呼んだコールバックの書き込みは破棄され、その goroutine が終了します。公開失敗時に `ErrCommitUnknown` が返った場合は全員に同じ候補ハッシュが返るため、再オープンしてブランチ先端を確認してください
+- **耐久性**: 既定の `DurabilityFull` はコミットごとにディスク同期します。`Options{Durability: DurabilityNormal}` はプロセス異常終了や電源断で直近の完全同期以降のローカル更新を失う可能性があるため、アプリの区切りで `db.SyncToDisk(ctx)` を呼びます（正常な `Close`、`Compact`、`FlushCache`、遠隔同期のローカル公開も完全同期の境界になります）
+- **Core Format v1**: 新規 DB は生キーと型付きテーブルの両方で Core Format v1 を使用します。統合前の実験ファイルやリモートコミットとは非互換のため、移行時は保留中のリモート更新を元ストアで確定したうえで新しいローカルファイルとリモートプレフィックスを用意してください。コンパクション復旧は DB の親ディレクトリでリネームできる主体が信頼できることを前提とします
 
-`db.ExportSnapshot(ctx, path, SnapshotExportOptions{Policy: RetentionPolicy{KeepLastCommits: 1}})` で書き手の履歴を保持したまま独立した DB を配布できます。出力から保留 CAS を除外し、`Branches` で `main` を含むブランチを選べます。静止中の DB では `ReadOnlyDB.ExportSnapshot` と `aetherctl snapshot --out release.db --keep-last 1 data.db` が書き手ロックを取らずに動作します。書き出しは候補を検証した後、出力ファイルを権限 `0600` で原子的に置換します。リネーム後の親ディレクトリ同期に失敗すると `ErrCompactUnknown` を返します。この場合は出力のクラッシュ後の永続性が未確定で、元 DB での処理は続行できます
+## コンパクション・履歴保持・配布スナップショット
 
-検証済みの配布用 DB には可搬なチャンク索引 `<db>.cidx` を同梱できます。`SnapshotExportOptions{WriteChunkIndex: true}` または `aetherctl snapshot --with-index --out release.db data.db` を指定します。本体の永続化後に索引公開が失敗した場合、`ExportSnapshot` は本体の確定統計と `ErrChunkIndexPublish` に一致するエラーを返します。`aetherctl index build release.db` で索引を再生成できます。`index build` と `index clean` は既存 DB の書き手ロックを取得します
+- **インプレース圧縮**: `Compact(ctx, RetentionPolicy{})` は全現行ブランチの全履歴を保持してファイルを置換します。取得済み Snapshot と反復中の差分は元のファイルで継続できます。`Options.AutoCompact.Enabled` で成長時の自動実行を有効化できます（`Options{FS: fs, Clock: clock}` のようにフィールド名で指定してください）。独自ストレージは `CompactFS` を実装できます。置換の成否が不明な場合は `ErrCompactUnknown` が返るため DB を閉じて開き直します
+- **保持ポリシー**: `KeepLastCommits`（保護対象の先端を 1 件目とする世代数）と `KeepDuration`（期間内の親を辿る）の併用時は和集合を残します。ローカルのコンパクションは公開ブランチ先端、保留リモート候補、および未解決競合の解決に必要な祖先（`Tag 04`）を保護します。`aetherctl compact --keep-last N --keep-duration D` にも同じ条件が適用されます
+- **非破壊の配布スナップショット（`ExportSnapshot`）**: `db.ExportSnapshot(ctx, path, SnapshotExportOptions{Policy: RetentionPolicy{KeepLastCommits: 1}})` により、書き手 DB の履歴を保持したまま権限 `0600` の独立 DB を原子的に書き出せます。`ExportSnapshot` は保留 CAS（`Tag 05`）だけでなく **ローカル競合記録（`Tag 04`）も常時除外** するため、書き手側の未解決衝突によって配布ファイルが肥大化することはありません（書き手本体の `Compact` での `Tag 04` 保護は維持されます）。`Branches` で出力ブランチを絞れます（永続 Ref あり時は `main` 必須）。静止中の DB では `ReadOnlyDB.ExportSnapshot` と `aetherctl snapshot --out release.db --keep-last 1 data.db` が書き手ロックなしで動作します。リネーム後の親ディレクトリ同期失敗時は出力側について `ErrCompactUnknown` を返し、元 DB の利用は継続できます
 
-信頼できる DB と索引の組には `Options{VerifyMode: VerifyLazy}` または `OpenReadOnlyWithOptions(ctx, path, ReadOnlyOptions{VerifyMode: VerifyLazy})` を指定できます。起動時に索引、物理ログの先頭・末尾、管理木とそのコミット先端を検証し、各チャンクの符号化・パディング・ハッシュは初回読取時に確認します。木の読取では通過する親子のキー境界も検査します。索引が不在、旧世代、または使用不能なら全量復旧します。未信頼の入力や全グラフ・件数の照合には既定の `VerifyOnOpen`、`db.Verify(ctx)`、`ReadOnlyDB.Verify`、または `aetherctl verify` を使用します。書き込み可能な遅延オープンには `DurabilityFull` が必要です
+## 任意のチャンク索引（`.cidx`）と検証モードの使い分け
 
-`db.WriteChunkIndex(ctx)` は現在の世代を同期して索引を生成します。`Options.PersistChunkIndex` はコンパクションとクローズ時に索引を更新します。通常の更新では差分をメモリ上に保持し、既存の Snapshot は元のマッピングを借用し続けます。索引に対応していない独自ストレージでは遅延オープン時に全量復旧し、明示的な索引書き込みには `ErrChunkIndexUnsupported` を返します。バイト配置と固定ベクタは[形式仕様](spec/FORMAT.md#optional-chunk-index-sidecar-cidx)を参照してください
+検証済み DB には可搬なチャンク索引サイドカー `<db>.cidx` を同梱できます（[バイト配置と固定ベクタ](spec/FORMAT.md#optional-chunk-index-sidecar-cidx)）
 
-半開区間のキーを降順に読むには `ReverseScan`、`ReverseScanSeq`、`Collection.ReverseScan` を使います。独自の読み手は `ReverseScanner` を実装すると降順で逐次読み取りできます。それ以外の読み手は指定範囲をコピーして逆順に返します。生成クエリでは `Desc()` で主キー降順を選べます
+- **生成と保守**: `SnapshotExportOptions{WriteChunkIndex: true}`、`aetherctl snapshot --with-index --out release.db data.db`、`db.WriteChunkIndex(ctx)`、`aetherctl index build <db>`、または `Options{PersistChunkIndex: true}`（コンパクションと正常クローズ時に更新、通常 `Update` はメモリ上の小差分で保持）を使用します。`ExportSnapshot` で DB 本体の永続化後に `.cidx` 公開が失敗した場合は、本体の確定統計 `CompactStats` と `ErrChunkIndexPublish` に一致するエラーを返すため、`aetherctl index build` で索引だけを再生成できます。索引非対応の独自 `FS` で `PersistChunkIndex: true` を指定すると、`Open` 時に即座に `ErrChunkIndexUnsupported` を返します
+- **`VerifyLazy` と `VerifyOnOpen` の使い分け**:
 
-Linux、macOS、FreeBSD、OpenBSD、NetBSD、DragonFly BSD の `Open` は DB 本体を排他ロックします。運用 CLI を含む2番目の書き手は `ErrAlreadyOpen` を受け取ります。現行ファイルを参照する Snapshot がある間はロックが続きます。`OpenReadOnly` と `OpenReadOnlyContext` は、既存ファイルをロックや修復を伴わずに開きます。ハンドルと全 Snapshot を閉じ、すべての差分反復を終えるまで、書き手の停止を維持するか整合コピーを使用してください
+| ワークロード | 推奨オープンモード | 理由 |
+| --- | --- | --- |
+| 信頼できる `(db, .cidx)` 配布物に対し、セカンダリ索引の `Limit(N)` や主キー点引きで応答する読み手 | `VerifyLazy`（`Open` または `OpenReadOnlyWithOptions`） | 起動時は `.cidx`・先頭/末尾フレーム・管理木・先端のみ検証し、各チャンクは初回読取時に検証・通過経路の境界も検査するため起動時間とヒープを大幅に削減できる |
+| 起動直後に全行をスキャンしてオンメモリキャッシュを構築する読み手 | `VerifyOnOpen`（既定） | `VerifyOnOpen` は全チャンクを並列検証する。`VerifyLazy` は初回読取ごとに直列で BLAKE3 検証し `.cidx` 取得も加わるため逆効果になり得る |
+| 未信頼ファイル、障害復旧、全グラフ・件数の完全照合 | `VerifyOnOpen`、`db.Verify(ctx)`、`ro.Verify(ctx)`、`aetherctl verify` | `VerifyLazy` は検証済み生成元からの `(db, .cidx)` 組を前提に破損・切詰め・不一致を検知するモードであり、未訪問サブツリーの件数証明は行わない |
 
-`db.Batch(ctx, branch, fn)` は同じブランチへの並行更新をまとめます。既定では最大128件、合流待ちは最大5ミリ秒で、`MaxBatchSize` と `MaxBatchDelay` で調整できます。コールバックのエラーや panic の際は各処理を1回再実行する場合があるため、コールバックはべき等に記述してください。単独のコールバックは1回だけ実行します。`runtime.Goexit()` を呼んだコールバックの書き込みは破棄し、その呼び出し元の goroutine を終了します。公開時に `ErrCommitUnknown` が起きると全員に同じ候補ハッシュが返り、再オープンして先端を確認できます
+- `.cidx` が不在・旧世代・使用不能の場合は自動で全量復旧へフォールバックします。書き込み可能な遅延オープンには `DurabilityFull` が必須です（`DurabilityNormal`＋`VerifyLazy` は `ErrInvalidVerifyMode`）。`aetherctl inspect --json <db>` の `chunk_index.available` と `chunk_index.matches` でサイドカーの整合状態を確認できます
 
-既定の `DurabilityFull` はコミットごとに同期します。`Options{Durability: DurabilityNormal}` ではプロセス異常終了や電源断で、直近の完全同期以降のローカル更新が失われる可能性があります。アプリケーションで永続化が必要な時点に `db.SyncToDisk(ctx)` を呼びます。正常な Close、コンパクション、キャッシュのフラッシュ、遠隔同期によるローカル公開も完全同期の境界です
+## 型付きスキーマ・セカンダリ索引・一意制約
 
-新規 DB は Core Format v1 を使います。`Open(path, nil)` で生キーと型付きテーブルの両方を扱えます。統合前の DB ファイルとリモートのコミットは互換性がありません。旧データを保全する場合はローカルファイルを分け、HTTP CAS ストアまたは S3 のバケットやプレフィックスも分けます。保留中のリモート更新は切り替え前に元のストアで確定してください。コンパクションの復旧は、DB の親ディレクトリで名前を変更できる主体が信頼できることを前提とします
+`Update` 内で `tx.SetSchema` と `tx.Table(id)` を使うと行と生キーの変更を同一コミットで公開できます。`RecordBuilder` でフィールド順に値を渡し、`snapshot.Table(id)` で借用行を読み取り、`DiffTableCommits` / `DiffTableBranches` で Blob 含むテーブル差分を取得し、行競合には `WithRowResolver` を使います。既存テーブルは末尾への NULL 許可列追加で進化できます
 
-`Update` 内で `tx.SetSchema` と `tx.Table(id)` を使うと、行と生キーの変更をまとめて公開できます。`RecordBuilder` にフィールド順で値を渡します。`snapshot.Table(id)` で取得した行は借用値で、各型のアクセサは値の有無も返します。既存テーブルには末尾に NULL 許可の列を追加できます。生キーの差分は `DiffCommits` と `DiffBranches` で取得します。`DiffTableCommits` と `DiffTableBranches` は対象テーブルを比較し、Blob に格納した行も解決します。生成コードでも型付き差分、トランザクション内の点引き、行の所有コピーを利用できます。行の競合には `WithRowResolver` を使います
+- **コード生成とクエリ融合**: `aether-gen` は型付きアクセサ、移行ヘルパー、型付き差分、トランザクション内点引き、所有コピー `Copy()`、Snapshot クエリを生成します（出力および `schema.lock.json` は権限 `0644`）。任意のコンパイララッパー `aether-fuse`（`-toolexec`）は対象クエリを融合し、全件走査・走査中変更・再入書込・検索列の静的検査を行います。[spec/SCHEMA.md](spec/SCHEMA.md)
+- **宣言的セカンダリ索引**: スキーマに複合順索引や `UNIQUE` 制約を宣言し、範囲走査・`.After(cursor)` ページング・一意検索 API を生成できます。最初の索引を構築する前に、すべての読み手・書き手・CLI・リモート検証器を対応版へ更新してください（旧版での復旧や切り戻しは非対応です）。全ブランチ先端の行と索引の照合は `aetherctl verify --verify-indexes <db>` で行えます
+- **同期・サイズ費用のトレードオフ**: セカンダリ索引は `TableRoot` Prolly Tree を共有します。時系列順キー（`published_at DESC` 等）への追記は末尾付近の少数 Leaf のみ更新するため差分同期が軽い一方、**UUID・外部 ID・URL・ハッシュ等の分散キーに対する索引は変更行ごとに別 Leaf を書き換えるため、1 本あたりの日次 push/pull 要求数とスナップショットサイズが大きく増えます**。分散キー索引はオンライン索引検索や `UNIQUE` 強制が本当に必要な列だけに絞ってください
+- **`UNIQUE` 制約違反と値の入れ替え**: `WriteCollection.Put`（生成コード `Put<T>` 含む）および `aether.EnsureIndexes`、`RegisterSchemaWithIndexes`、`MigrateSchemaWithIndexes`、生成コード `RegisterSchema` / `MigrateSchema` は `ErrUniqueViolation` をラップした `*aether.UniqueViolationError` を返します。`errors.As` で `TableID`・`IndexID` と独立コピー済みの `Key`・`ExistingKey` を取得できます（`Error()` と `json.Marshal` には両主キーを含めません）。同一トランザクション内の遅延検査はなく書き込みごとに即時検証されるため、2 行間で一意値を入れ替える場合は移動対象行を先に `Delete` してから `Put` してください
 
-`Push`、`Pull`、`Sync` は `Remote` とブランチ履歴を同期します。`httpcas` はクライアントと永続ストア用の HTTP Handler を提供します。`s3remote` は静的認証情報または認証情報を更新するコールバックで S3 と Cloudflare R2 のリクエストに署名します。バケットを一覧取得でき、対象プレフィックスの `chunks/` と `refs/` のオブジェクトを読み書きできる権限が必要です。参照されるチャンクは履歴を保持する期間中、同じ内容で保存してください。R2 の署名リージョンは `auto` です。同じプレフィックスの `hints/` に対する読み取りと条件付き作成を許可すると、長い履歴の Pull で親コミットを先読みできます。ヒントへのアクセスを許可していないバケットでも同期できます
+## リモート同期（`httpcas` / `s3remote`）と競合管理
 
-既定で全履歴を取得します。`SyncOptions{Mode: SyncPartial}` で部分取得を選べます。再オープン時に `Options.Remote` を指定すれば遅延取得を続けられ、オフラインでは取得済みの範囲を読めます。`FlushCache` または正常な Close で取得済みの読み取り結果を永続化します。競合した先端は `Conflicts` で列挙し、`ResolveConflict` でマージできます。遠隔更新の成否が不明なときは同じ同期先とブランチで再試行します
+`Push`、`Pull`、`Sync` は `Remote` とブランチ履歴を同期します。`Remote.GetRef` が返す公開済みコミットは、全祖先コミット・スキーマ・木・Blob を含む完全かつ不変な閉包がリモートに存在する契約です
 
-チャンク転送の既定並列度は 16 です。`SyncOptions.Concurrency` または `aetherctl sync push/pull --concurrency` で変更でき、1 を指定するとチャンク転送が直列になります。Go では S3 の存在確認と公開時の読み取りの並列度を `s3remote.Config.HeadConcurrency` で指定します。圧縮済みコピーから差分を取得するときは、完全 Pull または Sync に `PreserveHistoryBoundaries: true` を指定すると履歴境界を保持できます。CLI では `aetherctl sync pull --preserve-history-boundaries` を使います。マージに必要な祖先が境界を越える場合は `ErrHistoryBoundary` が返ります
+- **標準リモート**: `httpcas` は HTTP CAS クライアントと Handler を提供します。`s3remote` は静的認証情報または更新コールバックで S3 と Cloudflare R2 に署名します（R2 の署名リージョンは `auto`）。プレフィックス配下の `chunks/` と `refs/` の一覧・読み書き権限を付与し、参照チャンクは履歴保持期間中そのまま維持してください。任意の `hints/` オブジェクトは長い Pull を高速化し、不在や権限拒否時でも同期は継続します
+- **取得モードと並列度**: 既定は全履歴取得で、`SyncOptions{Mode: SyncPartial}` で部分取得を選べます（再オープン時に `Options.Remote` を渡して遅延取得を継続、`FlushCache` または正常 `Close` で永続化）。チャンク転送の既定並列度は 16 です（`SyncOptions.Concurrency` / `--concurrency`、1 で直列。S3 のプローブと公開時読取は `s3remote.Config.HeadConcurrency`）。圧縮済みコピーからの差分追従には `PreserveHistoryBoundaries: true`（CLI: `aetherctl sync pull --preserve-history-boundaries`）を指定し、マージに必要な祖先が境界を越えると `ErrHistoryBoundary` が返ります
+- **複数書き手と競合の寿命**: 単一親の線形 fast-forward `Push` は履歴長に依らず新規コミット数に比例（1 コミット追加で `O(1)`）して動作し、分岐マージでもリモート既知祖先と境界祖先から未変更サブツリー・Blob を枝刈りします。それでも不要なマージコミットや一意競合を避けるため、複数書き手運用では書き込み前に `Pull` してから更新・`Push`（または `Sync`）することを推奨します。競合先端は `DB.Conflicts` で参照し `ResolveConflict` で明示解決できます。`DB.Merge` 単体では `Tag 04` は削除されず、後続の同期（`Pull`・`Push`・`Sync`）または `ResolveConflict` 完了時に **`LocalHead` と `RemoteHead` の両方** がブランチ先端の祖先となった記録が自動整理されます。`ErrSyncOutcomeUnknown` は同じリモート ID とブランチで再試行してください
 
-`Aggregate`、`ProjectColumnar`、`SearchFTS`、`SearchVector`、`HybridQuery` では `QueryTarget{Branch: "main"}` または `QueryTarget{Commit: hash}` で対象を選びます。テーブルで厳密なグループ集計、日本語 BM25、ローカルの AEMB モデルによる埋め込み、ベクトル検索を利用できます。再オープン時に `Options.SearchDefinitions` と `Options.Models` を渡すか、`RegisterSearchDefinition` または問い合わせ固有の定義を使います。結果には評価したコミットと所有された主キーが含まれます。再生成可能な索引は `<path>.derived` に保存します。独自 FS では `DerivedFS` で索引を永続化できます。[検索形式と固定ベクタ](spec/SEARCH.md)
+## 分析と検索
 
-`aether-gen` で型付きの行アクセス、スキーマ移行、Snapshot クエリを生成できます。Go ファイル、スキーマロック、任意の IR の権限は `0644` です。`aether-gen --help` にスキーマ、互換性、CI の例があります。Go コンパイララッパー `aether-fuse` を有効にすると、クエリを最適化し、全件走査、索引列、トランザクションの使い方を検査します。同じブロックで無条件に再代入するクエリには、物理キー制約を順に追加できます。`aether-fuse --help` にビルド例と各診断の対処法があります。[スキーマ IR と生成方法](spec/SCHEMA.md)
+`QueryTarget{Branch: "main"}` または `QueryTarget{Commit: hash}` と `Aggregate`、`ProjectColumnar`、`SearchFTS`、`SearchVector`、`HybridQuery` で厳密なグループ集計、日本語 BM25 全文検索、ローカル AEMB 埋め込み、HNSW ベクトル検索を利用できます。定義は `Options.SearchDefinitions` / `Options.Models`、`RegisterSearchDefinition`、またはクエリ引数で指定します。再生成可能な索引は `<path>.derived` に保存されます（独自 FS は `DerivedFS`、`DB.DerivedEntries` で開いている索引エントリを確認可能）。[spec/SEARCH.md](spec/SEARCH.md)
 
-テーブルスキーマにセカンダリ索引と一意制約を宣言すると、範囲走査、カーソルによるページング、一意キー検索の API を生成できます。最初の索引を構築する前に、読み手、書き手、CLI、リモート検証器をすべて対応版へ更新してください。索引付き履歴を旧版で開くと復旧時に世代を失うおそれがあります。全ブランチの head は `aetherctl verify --verify-indexes <db>` で行と索引を照合できます [索引の宣言と移行](spec/SCHEMA.md#declarative-secondary-indexes)
+## 運用・生成 CLI（`aetherctl`・`aether-gen`・`aether-fuse`）
 
-運用 CLI の形式は `aetherctl <command> [action] [flags] <db>` です。inspect、verify、branches、log、diff、export、snapshot、compact、index build/clean、derived rebuild/clean、sync status/push/pull を使用できます。フラグはすべて `<db>` の前に置きます。`aetherctl help` と `aetherctl help <command> [action]` でフラグの制約、アクセス種別、出力項目と例を確認できます。診断には書き手を停止した DB または整合したコピーを指定します。読み取り系は未確定末尾を含む本体とサイドカーの内容を保持します。全体の `derived clean` は既存 DB のサイドカーが不在でも成功します。テーブル指定の削除は対象コミットのスキーマから全テーブルの列投影を識別し、そのコミットに未識別の索引があるときは `--definition` を求めます。HTTP トークンと S3 署名用資格情報は環境変数から取得します。`DB.DerivedEntries` は開いているサイドカーの索引キーと対応するコミットアドレスを返します
+運用 CLI は `aetherctl <command> [action] [flags] <db>` の形式で、`inspect`、`verify`、`branches`、`log`、`diff`、`export`、`snapshot`、`compact`、`index build/clean`、`derived rebuild/clean`、`sync status/push/pull` を提供します
 
-`verify --strict` は保持範囲内の未取得チャンクがないこと（`missing_count == 0`）を要求し、履歴圧縮による切断を許容します。`verify --no-history-cut` は `history_cut_count == 0` を要求します。ローカル完全性と全履歴の両方を要求するには `aetherctl verify --strict --no-history-cut --json data.db` を使います。終了コードは成功が 0、実行失敗が 1、引数エラーが 2、指定の検証条件を満たさない場合が 3 です。`--json` は成否を stdout に出力し、stderr は空です。終了コード 3 の出力には `error.kind = "incomplete_closure"`、両方の件数と境界一覧が含まれます。終了コード 3 の人向け表示も stdout に出力します
-
-Go 1.26 以降の標準ライブラリで動作します。1プロセスがファイルを所有し、同じファイルへの更新を直列化します。バイナリ形式とテストベクタは [Core Format](spec/FORMAT.md) にあります
+- **すべてのフラグは必ず `<db>` の前に指定** し、HTTP / S3 の資格情報は環境変数のみから渡します（`AETHER_REMOTE_TOKEN`、`AWS_ACCESS_KEY_ID`、`AWS_SECRET_ACCESS_KEY`、`AWS_SESSION_TOKEN`、`AWS_ENDPOINT_URL`、`AWS_REGION`）
+- 読み取り系コマンドは書き手を停止した DB または整合コピーに対して実行してください。未確定末尾を含む DB・`.derived`・`.cidx` をすべて保持します。全体の `derived clean` は `.derived` 不在でも成功し、テーブル単位削除では対象コミットに未識別索引がある場合に `--definition` が必要です
+- `verify --strict` は `missing_count == 0` を要求して履歴切断を許容し、`verify --no-history-cut` は `history_cut_count == 0` を要求します。両方を要求するには `aetherctl verify --strict --no-history-cut --json data.db` を使います
+- 終了コードは成功 `0`、実行失敗 `1`、引数エラー `2`、検証条件不一致 `3`（stdout に `error.kind = "incomplete_closure"`、両件数、境界一覧を出力）です。`--json` 指定時は stdout に 1 個の JSON エンベロープのみ出力し stderr は空になります
+- 詳細は `aetherctl help`、`aether-gen --help`、`aether-fuse --help`、または [AI CLI Reference（英語）](docs/ai/CLI.md) を参照してください

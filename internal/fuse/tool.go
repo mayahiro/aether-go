@@ -198,6 +198,7 @@ Static checks and fixes
 
 Exit codes: 0 success or help, 1 static check or tool launch failure,
 2 missing tool. A child Go tool's exit code is passed through.
+Docs: https://github.com/mayahiro/aether-go/blob/main/docs/ai/CLI.md#aether-fuse
 `
 
 func version(line string, digest []byte, full bool) (string, error) {

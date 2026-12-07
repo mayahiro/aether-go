@@ -88,7 +88,7 @@ func TestCommandHelpProcess(t *testing.T) {
 					t.Fatal(title, h)
 				}
 			}
-			containsAll(t, body, "Usage: aetherctl "+title, placement)
+			containsAll(t, body, "Usage: aetherctl "+title, placement, "https://github.com/mayahiro/aether-go/blob/main/docs/ai/CLI.md#aetherctl")
 			if c.actions != nil {
 				for _, child := range c.actions {
 					containsAll(t, body, title+" "+child.name, child.summary)
@@ -107,7 +107,7 @@ func TestCommandHelpProcess(t *testing.T) {
 		}
 	}
 	check(commands, nil)
-	containsAll(t, top, "inspect ", "verify ", "branches ", "log ", "diff ", "export ", "snapshot ", "compact ", "derived rebuild", "derived clean", "sync status", "sync push", "sync pull", "index build", "index clean")
+	containsAll(t, top, "inspect ", "verify ", "branches ", "log ", "diff ", "export ", "snapshot ", "compact ", "derived rebuild", "derived clean", "sync status", "sync push", "sync pull", "index build", "index clean", "https://github.com/mayahiro/aether-go/blob/main/docs/ai/CLI.md#aetherctl")
 	containsAll(t, ctl.help(t, "help", "inspect"), "chunk_index")
 	path := filepath.Join(t.TempDir(), "absent")
 	if ctl.help(t, "verify", "--strict", path, "--help") != ctl.help(t, "help", "verify") ||
@@ -159,9 +159,11 @@ func TestGeneratorAndFuseHelpProcesses(t *testing.T) {
 		containsAll(t, gen.help(t, args), "--in", "--out", "--lock", "--ir", "--check", "--allow-search-change",
 			"go_plural", "primary_key", "bool", "int64", "uint64", "float64", "timestamp_ns", "bytes", "string", "hash32",
 			"MigrateSchema", "RegisterSchema", "Put<T>", "Delete<T>", "Get<T>", "Get<T>Tx", "<T>View.Copy()", "<Plural>(snap)", "<Plural>Tx(tx)",
-			"Diff<Plural>", "Diff<Plural>Branches", "0 generated", "1 input", "2 invalid", "//go:generate", "schema.lock.json")
+			"Diff<Plural>", "Diff<Plural>Branches", "0 generated", "1 input", "2 invalid", "//go:generate", "schema.lock.json",
+			"https://github.com/mayahiro/aether-go/blob/main/docs/ai/CLI.md#aether-gen")
 		containsAll(t, fuse.help(t, args), "go build -toolexec", "go test -race -toolexec", "AETHER_FUSE_DUMP=1",
-			"-aether-fuse-dump", "FusedWhere", "AllowFullScan()", "unconditionally", "Copy()", "RegisterSchema", "SyncToDisk", "MatchFTS", "NearVector", "dimension", "exit code")
+			"-aether-fuse-dump", "FusedWhere", "AllowFullScan()", "unconditionally", "Copy()", "RegisterSchema", "SyncToDisk", "MatchFTS", "NearVector", "dimension", "exit code",
+			"https://github.com/mayahiro/aether-go/blob/main/docs/ai/CLI.md#aether-fuse")
 	}
 	for _, args := range [][]string{nil, {"--in", "input.json"}, {"--nope"}, {"--in", "in", "--out", "out", "extra"}} {
 		out, stderr := gen.run(t, 2, args...)
