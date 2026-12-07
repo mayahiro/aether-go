@@ -18,17 +18,29 @@ func OpenReadOnly(path string) (*ReadOnlyDB, error) {
 
 // OpenReadOnlyContext verifies the committed generation, observing cancellation during verification.
 func OpenReadOnlyContext(ctx context.Context, path string) (*ReadOnlyDB, error) {
+	return OpenReadOnlyWithOptions(ctx, path, ReadOnlyOptions{})
+}
+
+// OpenReadOnlyWithOptions observes a stable existing database using the requested verification mode.
+func OpenReadOnlyWithOptions(ctx context.Context, path string, opts ReadOnlyOptions) (*ReadOnlyDB, error) {
+	if opts.VerifyMode > VerifyLazy {
+		return nil, ErrInvalidVerifyMode
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	o, err := storage.Observe(ctx, path)
+	var recovery storage.RecoveryOptions
+	if opts.VerifyMode == VerifyLazy {
+		recovery = storage.RecoveryOptions{IndexFS: storage.OSFS{}, Lazy: true}
+	}
+	o, err := storage.ObserveIndexed(ctx, path, recovery)
 	if err != nil && ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
 	if err != nil {
 		return nil, err
 	}
-	db := &DB{readOnly: true, snapshotFS: storage.OSFS{}, physicalFile: &physicalFile{file: o.File}}
+	db := &DB{readOnly: true, indexFS: storage.OSFS{}, snapshotFS: storage.OSFS{}, physicalFile: &physicalFile{file: o.File}}
 	db.current.Store(db.generation(o.Store, o.Names))
 	return &ReadOnlyDB{db}, nil
 }

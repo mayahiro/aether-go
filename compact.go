@@ -171,14 +171,25 @@ func (db *DB) replaceJob(ctx context.Context, policy RetentionPolicy) (CompactSt
 	if db.compactFS == nil {
 		return CompactStats{}, ErrCompactUnsupported
 	}
+	if err := db.reserveJob(ctx); err != nil {
+		return CompactStats{}, err
+	}
+	defer db.finishJob()
+	ctx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(db.life, cancel)
+	defer func() { stop(); cancel() }()
+	return db.replaceFile(ctx, policy)
+}
+
+func (db *DB) reserveJob(ctx context.Context) error {
 	for {
 		if err := ctx.Err(); err != nil {
-			return CompactStats{}, err
+			return err
 		}
 		db.jobMu.Lock()
 		if db.closing.Load() {
 			db.jobMu.Unlock()
-			return CompactStats{}, ErrClosed
+			return ErrClosed
 		}
 		job := db.job
 		if job == nil {
@@ -190,16 +201,12 @@ func (db *DB) replaceJob(ctx context.Context, policy RetentionPolicy) (CompactSt
 		select {
 		case <-job:
 		case <-ctx.Done():
-			return CompactStats{}, ctx.Err()
+			return ctx.Err()
 		case <-db.life.Done():
-			return CompactStats{}, ErrClosed
+			return ErrClosed
 		}
 	}
-	defer db.finishJob()
-	ctx, cancel := context.WithCancel(ctx)
-	stop := context.AfterFunc(db.life, cancel)
-	defer func() { stop(); cancel() }()
-	return db.replaceFile(ctx, policy)
+	return nil
 }
 
 func (db *DB) retentionTime(ctx context.Context, policy RetentionPolicy) (int64, error) {
@@ -278,6 +285,20 @@ func (db *DB) replaceFile(ctx context.Context, policy RetentionPolicy) (stats Co
 					next.Release()
 				}
 			}()
+			var indexWork storage.ChunkIndexWork
+			var prepared *storage.PreparedChunkIndex
+			if db.persistIndex {
+				indexWork, err = db.beginIndex(g.owner.file, "")
+				if err != nil {
+					return false, err
+				}
+				defer indexWork.Cleanup()
+				prepared, err = next.PrepareChunkIndex(ctx, indexWork)
+				if err != nil {
+					return false, err
+				}
+				defer prepared.Close()
+			}
 			if db.checkpoint != nil {
 				db.checkpoint("compact-verified")
 			}
@@ -331,6 +352,11 @@ func (db *DB) replaceFile(ctx context.Context, policy RetentionPolicy) (stats Co
 			}
 			if db.checkpoint != nil {
 				db.checkpoint("compact-before-publish")
+			}
+			if prepared != nil && indexWork.Publish(ctx, candidate) == nil {
+				indexed := prepared.Adopt(next)
+				next.Release()
+				next = indexed
 			}
 			pf := &physicalFile{file: candidate}
 			nextGen := db.generationWithOwner(pf, next, names)

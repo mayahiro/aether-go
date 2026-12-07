@@ -445,9 +445,15 @@ func TestCompactWithDeferredParentSchema(t *testing.T) {
 	if !d.current.Load().store.Meta.Missing(edge, raw.SchemaHash()) {
 		t.Fatal("expected intermediate schema boundary")
 	}
-	unrecorded := *d.current.Load().store
+	fs.Restore("unrecorded", fs.Image("db"))
+	f, err := fs.OpenOwned("unrecorded")
+	requireOK(t, err)
+	unrecorded, _, err := storage.Recover(f)
+	requireOK(t, err)
 	unrecorded.Meta = &storage.Metadata{}
-	_, err = storage.Mark(ctx, &unrecorded)
+	_, err = storage.Mark(ctx, unrecorded)
+	requireOK(t, unrecorded.Release())
+	requireOK(t, f.Close())
 	wantErr(t, err, ErrCorrupt)
 	_, err = d.Compact(ctx, RetentionPolicy{})
 	requireOK(t, err)

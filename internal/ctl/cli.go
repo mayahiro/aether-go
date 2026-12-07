@@ -34,7 +34,7 @@ type options struct {
 	cmd, action, db, table, at, branch, from, to, out, kind, definition, model, remote, endpoint, region string
 	limit, keep, concurrency                                                                             int
 	duration                                                                                             time.Duration
-	strict, noHistoryCut, verifyIndexes, json, all, partial, help, preserveHistory                       bool
+	strict, noHistoryCut, verifyIndexes, withIndex, json, all, partial, help, preserveHistory            bool
 }
 
 func (x options) commandPath() string {
@@ -249,11 +249,14 @@ func execute(ctx context.Context, x options) (value any, err error) {
 		case "diff":
 			return diff(o, x)
 		case "export":
-			return export(o, x)
+			return export(ctx, o, x)
 		case "sync":
 			return status(ctx, o, x, remote)
 		}
 		return nil, usage("unknown read-only command")
+	}
+	if x.cmd == "index" {
+		return runIndex(ctx, x)
 	}
 	opts := &a.Options{FS: existingFS{}}
 	if x.cmd == "sync" && x.action == "pull" {
@@ -320,14 +323,17 @@ func snapshot(ctx context.Context, x options) (_ any, err error) {
 		slices.Sort(branches)
 		branches = slices.Compact(branches)
 	}
-	stats, err := db.ExportSnapshot(ctx, x.out, a.SnapshotExportOptions{Policy: x.retention(), Branches: x.branches})
-	if err != nil {
+	stats, err := db.ExportSnapshot(ctx, x.out, a.SnapshotExportOptions{Policy: x.retention(), Branches: x.branches, WriteChunkIndex: x.withIndex})
+	if err != nil && !errors.Is(err, a.ErrChunkIndexPublish) {
 		return nil, err
 	}
 	result := compactResult(stats)
+	if x.withIndex && err == nil {
+		result["chunk_index_bytes"] = storage.ChunkIndexSize(stats.LiveChunks)
+	}
 	result["out"] = x.out
 	result["branches"] = branches
-	return result, nil
+	return result, err
 }
 
 func runDerived(ctx context.Context, db *a.DB, x options) (any, error) {
@@ -422,7 +428,7 @@ func kind(e error) string {
 	for _, v := range []struct {
 		e error
 		k string
-	}{{a.ErrAlreadyOpen, "already_open"}, {a.ErrCorruptChunk, "corrupt_chunk"}, {a.ErrRefConflict, "ref_conflict"}, {a.ErrSyncOutcomeUnknown, "sync_outcome_unknown"}, {a.ErrCorrupt, "corrupt"}, {os.ErrNotExist, "not_found"}, {a.ErrChunkNotFound, "missing_chunk"}, {a.ErrModelMismatch, "model_mismatch"}, {strictBoundary, "incomplete_closure"}} {
+	}{{a.ErrAlreadyOpen, "already_open"}, {a.ErrCorruptChunk, "corrupt_chunk"}, {a.ErrRefConflict, "ref_conflict"}, {a.ErrSyncOutcomeUnknown, "sync_outcome_unknown"}, {a.ErrCorrupt, "corrupt"}, {os.ErrNotExist, "not_found"}, {a.ErrChunkNotFound, "missing_chunk"}, {a.ErrMissingLocalChunks, "missing_chunk"}, {a.ErrModelMismatch, "model_mismatch"}, {strictBoundary, "incomplete_closure"}} {
 		if errors.Is(e, v.e) {
 			return v.k
 		}

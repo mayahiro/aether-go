@@ -8,10 +8,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"math"
-	"os"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -384,55 +383,19 @@ func diff(o *observation, x options) (any, error) {
 	}
 	return rows, nil
 }
-func alias(p, q string) (bool, error) {
-	abs := func(p string) (string, error) {
-		dir, e := filepath.EvalSymlinks(filepath.Dir(p))
-		if e != nil {
-			return "", e
-		}
-		return filepath.Abs(filepath.Join(dir, filepath.Base(p)))
-	}
-	a, e := abs(p)
-	if e != nil {
-		return false, e
-	}
-	b, e := abs(q)
-	if e != nil {
-		return false, e
-	}
-	if a == b {
-		return true, nil
-	}
-	l, e := os.Stat(p)
-	if errors.Is(e, os.ErrNotExist) {
-		return false, nil
-	}
-	if e != nil {
-		return false, e
-	}
-	r, e := os.Stat(q)
-	if errors.Is(e, os.ErrNotExist) {
-		return false, nil
-	}
-	if e != nil {
-		return false, e
-	}
-	return os.SameFile(l, r), nil
-}
-func export(o *observation, x options) (any, error) {
-	mainPath, e := filepath.EvalSymlinks(x.db)
+func export(ctx context.Context, o *observation, x options) (_ any, err error) {
+	work, e := (storage.OSFS{}).BeginSnapshot(o.File, x.out)
 	if e != nil {
 		return nil, e
 	}
-	for _, p := range []string{x.db, x.db + ".derived", mainPath + ".derived"} {
-		same, e := alias(x.out, p)
-		if e != nil {
-			return nil, e
+	defer func() { err = errors.Join(err, work.Cleanup()) }()
+	f := work.Candidate()
+	closed := false
+	defer func() {
+		if !closed {
+			err = errors.Join(err, f.Close())
 		}
-		if same {
-			return nil, errors.New("export path aliases database or sidecar")
-		}
-	}
+	}()
 	h, e := resolve(o, x.at)
 	if e != nil {
 		return nil, e
@@ -445,12 +408,7 @@ func export(o *observation, x options) (any, error) {
 	if e != nil {
 		return nil, e
 	}
-	f, e := os.CreateTemp(filepath.Dir(x.out), ".aether-export-*")
-	if e != nil {
-		return nil, e
-	}
-	defer os.Remove(f.Name())
-	enc := json.NewEncoder(f)
+	enc := json.NewEncoder(io.NewOffsetWriter(f, 0))
 	n := 0
 	var cause error
 	lo, hi := bounds(t.TableID)
@@ -489,10 +447,11 @@ func export(o *observation, x options) (any, error) {
 		e = f.Sync()
 	}
 	e = errors.Join(e, f.Close())
+	closed = true
 	if e != nil {
 		return nil, e
 	}
-	if e = os.Rename(f.Name(), x.out); e != nil {
+	if e = work.Publish(ctx); e != nil {
 		return nil, e
 	}
 	return obj{"rows": n, "commit": address(h)}, nil

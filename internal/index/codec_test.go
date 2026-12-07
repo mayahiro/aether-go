@@ -152,3 +152,14 @@ func TestPhysicalDefinitionAndPrimaryKeys(t *testing.T) {
 		}
 	}
 }
+
+func TestAppendBoundValidatesTrailingColumn(t *testing.T) {
+	field := record.FieldSchema{Type: record.String}
+	for _, n := range []int{0, 2049, 2050} {
+		for _, bad := range []any{nil, 17, string([]byte{255})} {
+			if p, err := AppendBound(make([]byte, n), field, false, bad, false); p != nil || !errors.Is(err, ErrInvalid) {
+				t.Fatal(n, bad, p, err)
+			}
+		}
+	}
+}

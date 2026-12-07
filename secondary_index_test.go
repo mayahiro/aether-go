@@ -522,3 +522,32 @@ func TestIndexFreeDeletedStagedTable(t *testing.T) {
 	})
 	verifyHead(t, db)
 }
+
+func TestIndexQueryValidatesTrailingOperand(t *testing.T) {
+	db := openNamed(t, dst.New(1), "db")
+	s := secondarySchema(FieldString)
+	s.Tables[0].Fields[0].Nullable = false
+	s.Tables[0].Fields[1].Type = FieldString
+	d := secondaryDef(1, true, false)
+	d.Columns = append(d.Columns, IndexColumn{FieldID: 1})
+	_, err := db.Update("main", func(tx WriteTx) error { return RegisterSchemaWithIndexes(tx, s, []IndexDefinition{d}) })
+	requireOK(t, err)
+	requireOK(t, db.View("main", func(snap Snapshot) error {
+		for _, n := range []int{2, 2042} {
+			first := string(bytes.Repeat([]byte{'x'}, n))
+			for _, bad := range []any{25, string([]byte{255}), nil} {
+				q := BindIndex[string](snap, &s.Tables[0], d, keyView).EQ(first).EQ(bad)
+				count, queryErr := q.Count()
+				_, ok, uniqueErr := GetByUniqueIndex[string](snap, &s.Tables[0], d, keyView, first, bad)
+				var want error
+				if bad != nil {
+					want = ErrInvalidQuery
+				}
+				if !errors.Is(queryErr, want) || !errors.Is(uniqueErr, want) || count != 0 || ok {
+					t.Fatal(n, bad, count, ok, queryErr, uniqueErr)
+				}
+			}
+		}
+		return nil
+	}))
+}

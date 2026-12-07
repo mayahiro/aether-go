@@ -64,12 +64,13 @@ type Clock struct{ Time int64 }
 func (c *Clock) NowUnixNano() int64 { return c.Time }
 
 type file struct {
-	fs        *FS
-	node      *inode
-	name      string
-	candidate bool
-	snapshot  bool
-	openedAs  string
+	fs         *FS
+	node       *inode
+	name       string
+	candidate  bool
+	snapshot   bool
+	chunkIndex bool
+	openedAs   string
 }
 
 func (f *FS) OpenOwned(name string) (storage.File, error) {
@@ -101,7 +102,9 @@ func (f *file) fire(point string) error {
 		if strings.HasSuffix(f.name, ".derived") {
 			point = "derived-" + point
 		}
-		if f.snapshot {
+		if f.chunkIndex {
+			point = "cidx-file-" + point
+		} else if f.snapshot {
 			point = "snapshot-file-" + point
 		} else if f.candidate {
 			point = "compact-file-" + point

@@ -31,8 +31,17 @@ func AppendValue(dst []byte, f record.FieldSchema, desc bool, value any, prefix 
 func AppendBound(dst []byte, f record.FieldSchema, desc bool, value any, prefix bool) ([]byte, error) {
 	const boundSize = chunk.MaxKeyBytes + 1
 	if len(dst) >= boundSize {
+		var scratch [34]byte
+		if _, err := appendOperand(scratch[:0], f, desc, value, prefix, 0); err != nil {
+			return nil, err
+		}
 		return dst[:boundSize], nil
 	}
+	return appendOperand(dst, f, desc, value, prefix, boundSize-len(dst))
+}
+
+func appendOperand(dst []byte, f record.FieldSchema, desc bool, value any, prefix bool, remaining int) ([]byte, error) {
+	const boundSize = chunk.MaxKeyBytes + 1
 	start := len(dst)
 	if value == nil {
 		if !f.Nullable {
@@ -45,6 +54,7 @@ func AppendBound(dst []byte, f record.FieldSchema, desc bool, value any, prefix 
 	}
 	if f.Nullable {
 		dst = append(dst, 1)
+		remaining = max(0, remaining-1)
 	}
 	var ok bool
 	switch f.Type {
@@ -89,10 +99,10 @@ func AppendBound(dst []byte, f record.FieldSchema, desc bool, value any, prefix 
 			var s string
 			s, ok = value.(string)
 			ok = ok && utf8.ValidString(s)
-			p = []byte(s[:min(len(s), boundSize-len(dst))])
+			p = []byte(s[:min(len(s), remaining)])
 		} else {
 			p, ok = value.([]byte)
-			p = p[:min(len(p), boundSize-len(dst))]
+			p = p[:min(len(p), remaining)]
 		}
 		for _, b := range p {
 			dst = append(dst, b)

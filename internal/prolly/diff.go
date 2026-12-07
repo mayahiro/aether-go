@@ -40,11 +40,17 @@ func (c *diffCursor) open(r Reader, h Hash, level int) error {
 		c.root = Hash{}
 		return nil
 	}
-	v, err := node(r, h, level)
+	var next frame
+	var err error
+	if c.depth == 0 {
+		next.node, err = node(r, h, level)
+	} else {
+		next, err = c.path[c.depth-1].child(r)
+	}
 	if err != nil {
 		return err
 	}
-	c.path[c.depth] = frame{node: v}
+	c.path[c.depth] = next
 	c.depth++
 	return nil
 }

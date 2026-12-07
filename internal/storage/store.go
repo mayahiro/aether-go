@@ -34,15 +34,40 @@ func (r *region) release() error {
 
 type Store struct {
 	Super
-	Meta   *Metadata
-	index  *Index
-	region *region
+	anchors
+	fullyVerified atomic.Bool
+	disk          *diskIndex
+	Meta          *Metadata
+	index         *Index
+	region        *region
 	// OnBorrow can inject a read error or record addresses in deterministic tests.
 	OnBorrow func(Hash) error
 }
 
-func (s *Store) Release() error { return s.region.release() }
-func (s *Store) Retain()        { s.region.refs.Add(1) }
+func (s *Store) Release() error {
+	err := s.region.release()
+	if s.disk != nil {
+		err = errors.Join(err, s.disk.release())
+	}
+	return err
+}
+func (s *Store) Retain() {
+	s.region.refs.Add(1)
+	if s.disk != nil {
+		s.disk.refs.Add(1)
+	}
+}
+func (s *Store) FullyVerified() bool     { return s.fullyVerified.Load() }
+func (s *Store) IndexedGeneration() bool { return s.disk != nil && s.disk.super == s.Super }
+func (s *Store) locate(h Hash) (slot, bool) {
+	if loc, ok := s.index.get(h); ok {
+		return loc, true
+	}
+	if i, ok := s.disk.find(h); ok {
+		return s.disk.entry(i), true
+	}
+	return slot{}, false
+}
 func (s *Store) Borrow(h Hash) (chunk.View, error) {
 	v, err := s.Lookup(h)
 	if err == ErrChunkNotFound {
@@ -62,7 +87,17 @@ func (s *Store) Lookup(h Hash) (chunk.View, error) {
 	}
 	loc, ok := s.index.get(h)
 	if !ok {
-		return nil, ErrChunkNotFound
+		i, found := s.disk.find(h)
+		if !found {
+			return nil, ErrChunkNotFound
+		}
+		loc = s.disk.entry(i)
+		if !s.disk.known(i) && !s.FullyVerified() {
+			if err := s.checkFrame(loc); err != nil {
+				return nil, err
+			}
+			s.disk.mark(i)
+		}
 	}
 	end := loc.offset + uint64(loc.length)
 	if end > s.Tail {
@@ -72,6 +107,7 @@ func (s *Store) Lookup(h Hash) (chunk.View, error) {
 }
 
 type Stage struct {
+	anchors
 	Base            *Store
 	Meta            *MetaEdit
 	metaRoot        Hash
@@ -85,7 +121,7 @@ func (s *Stage) Has(h Hash) (bool, error) {
 	if _, ok := s.additions.get(h); ok {
 		return true, nil
 	}
-	_, ok := s.Base.index.get(h)
+	_, ok := s.Base.locate(h)
 	return ok, nil
 }
 
@@ -252,14 +288,24 @@ func (s *Stage) Put(raw []byte) (Hash, error) {
 	if h == (Hash{}) {
 		return Hash{}, chunk.ErrCorrupt
 	}
-	if has, _ := s.Has(h); has {
+	if _, ok := s.additions.get(h); ok {
+		return h, nil
+	}
+	if _, ok := s.Base.locate(h); ok {
+		if s.Base.disk != nil && !s.Base.FullyVerified() {
+			if _, err := s.Base.Lookup(h); err != nil {
+				return Hash{}, err
+			}
+		}
 		return h, nil
 	}
 	offset := s.Base.Tail + uint64(len(s.log))
 	s.log = append(s.log, raw...)
 	padding := (-len(raw)) & 7
 	s.log = append(s.log, make([]byte, padding)...)
-	s.additions.insert(slot{hash: h, offset: offset, length: uint32(len(raw))})
+	loc := slot{hash: h, offset: offset, length: uint32(len(raw))}
+	s.additions.insert(loc)
+	s.anchors.append(loc)
 	return h, nil
 }
 
@@ -297,6 +343,12 @@ func (s *Stage) PersistGeneration(f File, refs Hash, block *[BlockSize]byte, gen
 	length := int64(tail)
 	old := base.region
 	next := &Store{Super: base.Super, index: publishTable(base.index, s.additions), Meta: base.Meta}
+	next.anchors = base.anchors
+	if s.first.length != 0 {
+		next.anchors.append(s.first)
+		next.last = s.last
+	}
+	next.fullyVerified.Store(base.FullyVerified())
 	next.Generation = generation
 	next.Refs = refs
 	next.Tail = tail
@@ -353,6 +405,10 @@ func (s *Stage) PersistGeneration(f File, refs Hash, block *[BlockSize]byte, gen
 	}
 	if err != nil {
 		return nil, errors.Join(ErrCommitUnknown, err)
+	}
+	next.disk = base.disk
+	if next.disk != nil {
+		next.disk.refs.Add(1)
 	}
 	owned = false
 	return next, nil

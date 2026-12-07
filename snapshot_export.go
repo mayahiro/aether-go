@@ -17,12 +17,15 @@ type SnapshotExportOptions struct {
 	// Branches defaults to all branches. An explicit selection must include main.
 	// Duplicate names select a branch once.
 	Branches []string
+	// WriteChunkIndex also publishes a portable index after the database becomes durable.
+	WriteChunkIndex bool
 }
 
 // ExportSnapshot writes a verified 0600 database at path from one pinned generation.
 // Updates can continue during the copy. Pending CAS intents are omitted.
 // Cancellation before rename preserves the previous output. ErrCompactUnknown
-// means the output was renamed but its directory sync failed.
+// means the output was renamed but its directory sync failed. ErrChunkIndexPublish
+// returns confirmed database statistics when publishing the optional index fails.
 func (db *DB) ExportSnapshot(ctx context.Context, path string, opts SnapshotExportOptions) (stats CompactStats, err error) {
 	start := time.Now()
 	if err := ctx.Err(); err != nil {
@@ -71,14 +74,29 @@ func (db *DB) ExportSnapshot(ctx context.Context, path string, opts SnapshotExpo
 			stats.Duration = time.Since(start)
 		}
 	}()
-	after, live, err := prepareSnapshot(ctx, work.Candidate(), g, opts, now)
+	var indexWork storage.ChunkIndexWork
+	f := work.Candidate()
+	if opts.WriteChunkIndex {
+		indexWork, err = db.beginIndex(g.owner.file, path)
+		if err != nil {
+			return stats, errors.Join(err, f.Close())
+		}
+		defer func() { err = errors.Join(err, indexWork.Cleanup()) }()
+	}
+	after, live, err := prepareSnapshot(ctx, f, g, opts, now, indexWork)
 	if err != nil {
 		return stats, err
 	}
 	if err := work.Publish(ctx); err != nil {
 		return stats, err
 	}
-	return CompactStats{BeforeBytes: before, AfterBytes: after, ReclaimedBytes: max(0, before-after), LiveChunks: live}, nil
+	stats = CompactStats{BeforeBytes: before, AfterBytes: after, ReclaimedBytes: max(0, before-after), LiveChunks: live}
+	if indexWork != nil {
+		if err = indexWork.Publish(ctx, f); err != nil {
+			return stats, errors.Join(ErrChunkIndexPublish, err)
+		}
+	}
+	return stats, nil
 }
 
 func exportBranches(g *generation, requested []string) ([]string, error) {
@@ -106,7 +124,7 @@ func exportBranches(g *generation, requested []string) ([]string, error) {
 	return names, nil
 }
 
-func prepareSnapshot(ctx context.Context, f storage.File, g *generation, opts SnapshotExportOptions, now int64) (size int64, live uint64, err error) {
+func prepareSnapshot(ctx context.Context, f storage.File, g *generation, opts SnapshotExportOptions, now int64, indexWork storage.ChunkIndexWork) (size int64, live uint64, err error) {
 	defer func() { err = errors.Join(err, f.Close()) }()
 	plan, err := storage.MarkForExport(ctx, g.store, g.names, opts.Branches, opts.Policy.KeepLastCommits, opts.Policy.KeepDuration, now)
 	if err != nil {
@@ -117,7 +135,17 @@ func prepareSnapshot(ctx context.Context, f storage.File, g *generation, opts Sn
 	if err != nil {
 		return 0, 0, err
 	}
-	return int64(verified.Tail), live, verified.Release()
+	defer func() { err = errors.Join(err, verified.Release()) }()
+	if indexWork != nil {
+		index, err := verified.PrepareChunkIndex(ctx, indexWork)
+		if err != nil {
+			return 0, 0, err
+		}
+		if err = index.Close(); err != nil {
+			return 0, 0, err
+		}
+	}
+	return int64(verified.Tail), live, nil
 }
 
 // ExportSnapshot writes a standalone copy using the observed generation.

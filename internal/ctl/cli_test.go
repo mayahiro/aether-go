@@ -25,7 +25,10 @@ import (
 	s "github.com/mayahiro/aether-go/examples/orders"
 	"github.com/mayahiro/aether-go/httpcas"
 	"github.com/mayahiro/aether-go/internal/blake3"
+	"github.com/mayahiro/aether-go/internal/chunk"
 	"github.com/mayahiro/aether-go/internal/dst"
+	"github.com/mayahiro/aether-go/internal/index"
+	"github.com/mayahiro/aether-go/internal/record"
 	"github.com/mayahiro/aether-go/internal/storage"
 )
 
@@ -953,5 +956,179 @@ func TestVerifySecondaryIndexOutput(t *testing.T) {
 		if ok != enabled || enabled && value != true {
 			t.Fatal(out.String())
 		}
+	}
+}
+
+func commandEnvelope(t *testing.T, code int, path string, args ...string) obj {
+	t.Helper()
+	var out, stderr bytes.Buffer
+	got := Run(t.Context(), append(args, "--json", path), &out, &stderr)
+	var envelope obj
+	if err := json.Unmarshal(out.Bytes(), &envelope); err != nil || got != code || stderr.Len() != 0 || envelope["ok"] != (code == 0) {
+		t.Fatalf("%v: exit %d, %s %s", args, got, out.String(), stderr.String())
+	}
+	return envelope
+}
+
+func verificationFixture(t *testing.T, partial bool) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "data")
+	f, err := (storage.OSFS{}).OpenOwned(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, _, err := storage.Recover(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer base.Release()
+	stage := storage.Stage{Base: base}
+	put := func(p []byte) a.Hash32 {
+		h, e := stage.Put(p)
+		if e != nil {
+			t.Fatal(e)
+		}
+		return h
+	}
+	sh := a.Hash32{1}
+	var root a.Hash32
+	if !partial {
+		schema := record.Schema{Version: 1, Tables: []record.TableSchema{{TableID: 1, Name: "T", Fields: []record.FieldSchema{{Name: "v", Type: record.Bool}}}}}
+		p, e := chunk.EncodeSchema(schema)
+		if e != nil {
+			t.Fatal(e)
+		}
+		sh = put(p)
+		d := index.Definition{TableID: 1, IndexID: 1, Unique: true, Columns: []index.Column{{FieldID: 0}}}
+		root = put(chunk.EncodeTree(0, []chunk.Item{{Key: append(index.IDOf(d).Prefix(2), 1), Val: []byte("missing-row")}, {Key: index.IDOf(d).Prefix(3), Val: index.DefinitionValue(d)}}))
+	}
+	head := put(chunk.EncodeCommitRoots(a.Hash32{}, root, sh, 0, nil))
+	if partial {
+		stage.Meta = storage.EditMeta(base.Meta)
+		id := a.Hash32{2}
+		stage.Meta.Set("\x01", string(id[:]))
+		stage.Meta.Set(storage.EdgeKey(chunk.Edge{Owner: head, Role: chunk.SchemaRole}), string(sh[:]))
+	}
+	refs := put(chunk.EncodeTree(0, []chunk.Item{{Key: []byte("main"), Val: head[:]}}))
+	if err = stage.FinalizeMetadata(); err != nil {
+		t.Fatal(err)
+	}
+	next, err := stage.Persist(f, refs, new([storage.BlockSize]byte))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = errors.Join(next.Release(), f.Close()); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+func TestVerifyIndexesFailureEnvelopes(t *testing.T) {
+	for _, partial := range []bool{false, true} {
+		path := verificationFixture(t, partial)
+		commandEnvelope(t, 0, path, "verify")
+		for _, strict := range []bool{false, true} {
+			args := []string{"verify", "--verify-indexes"}
+			code, kind := 1, "corrupt"
+			if partial {
+				kind = "missing_chunk"
+			}
+			if strict {
+				args = append(args, "--strict")
+				if partial {
+					code, kind = 3, "incomplete_closure"
+				}
+			}
+			env := commandEnvelope(t, code, path, args...)
+			if env["error"].(obj)["kind"] != kind {
+				t.Fatal(env)
+			}
+			if result, _ := env["result"].(obj); result["indexes_verified"] != nil {
+				t.Fatal(env)
+			}
+		}
+	}
+}
+func TestChunkIndexCLI(t *testing.T) {
+	path, _ := seed(t)
+	indexPath := path + ".cidx"
+	call := func(code int, args ...string) obj { return commandEnvelope(t, code, path, args...) }
+	ok := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if r := call(0, "index", "clean")["result"].(obj); r["removed"] != false {
+		t.Fatal(r)
+	}
+	r := call(0, "index", "build")["result"].(obj)
+	raw := image(t, indexPath)
+	if r["bytes"] != float64(len(raw)) || r["entries"] != float64(binary.LittleEndian.Uint64(raw[104:])) || r["generation"] != float64(binary.LittleEndian.Uint64(raw[16:])) {
+		t.Fatal(r)
+	}
+	out := path + ".snapshot"
+	r = call(0, "snapshot", "--with-index", "--out", out)["result"].(obj)
+	if len(r) != 8 || r["chunk_index_bytes"] != float64(len(image(t, out+".cidx"))) {
+		t.Fatal(r)
+	}
+	r = call(0, "snapshot", "--out", out)["result"].(obj)
+	if len(r) != 7 {
+		t.Fatal(r)
+	}
+	busy, e := a.Open(path, nil)
+	ok(e)
+	for _, action := range []string{"build", "clean"} {
+		if call(1, "index", action)["error"].(obj)["kind"] != "already_open" {
+			t.Fatal(action)
+		}
+	}
+	ok(busy.Close())
+	if call(0, "index", "clean")["result"].(obj)["removed"] != true {
+		t.Fatal("clean")
+	}
+
+	for _, name := range []string{indexPath, strings.ToUpper(filepath.Base(indexPath))} {
+		dst := name
+		if name != indexPath {
+			dir := filepath.Dir(path)
+			if _, err := os.Stat(filepath.Join(dir, strings.ToUpper(filepath.Base(path)))); err != nil {
+				continue
+			}
+			dst = filepath.Join(dir, name)
+		}
+		call(1, "export", "--table", "Order", "--out", dst)
+		call(1, "snapshot", "--out", dst)
+	}
+	alias := path + ".future"
+	ok(os.Symlink(alias+".hop", indexPath))
+	ok(os.Symlink(alias, alias+".hop"))
+	call(1, "export", "--table", "Order", "--out", alias)
+	call(1, "snapshot", "--out", alias)
+	call(1, "index", "clean")
+	call(1, "index", "build")
+	ok(os.Remove(indexPath))
+	ok(os.WriteFile(indexPath, []byte("personal"), 0600))
+	call(1, "index", "build")
+	call(1, "index", "clean")
+	if !bytes.Equal(image(t, indexPath), []byte("personal")) {
+		t.Fatal("unknown file overwritten")
+	}
+	ok(os.Remove(indexPath))
+	ok(os.WriteFile(indexPath, raw, 0600))
+	ok(os.Link(indexPath, indexPath+".link"))
+	call(1, "index", "build")
+	call(1, "index", "clean")
+	ok(os.Remove(indexPath + ".link"))
+	ok(os.Remove(indexPath))
+	ok(os.Mkdir(indexPath, 0700))
+	call(1, "index", "build")
+	call(1, "index", "clean")
+	ok(os.Remove(indexPath))
+	ok(os.WriteFile(indexPath, raw, 0600))
+	body := image(t, path)
+	body[storage.DataStart] ^= 1
+	ok(os.WriteFile(path, body, 0600))
+	if call(1, "verify")["error"].(obj)["kind"] != "corrupt" {
+		t.Fatal("verify trusted sidecar")
 	}
 }

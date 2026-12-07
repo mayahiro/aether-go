@@ -55,6 +55,8 @@ type DB struct {
 	clock      Clock
 	current    atomic.Pointer[generation]
 	*physicalFile
+	indexFS      storage.ChunkIndexFS
+	persistIndex bool
 	snapshotFS   storage.SnapshotFS
 	compactFS    CompactFS
 	auto         AutoCompactOptions
@@ -120,12 +122,18 @@ func Open(path string, opts *Options) (*DB, error) {
 	var maxBatchSize int
 	var maxBatchDelay time.Duration
 	var durability Durability
+	var mode VerifyMode
+	var persist bool
 	if opts != nil {
 		maxBatchSize, maxBatchDelay = opts.MaxBatchSize, opts.MaxBatchDelay
 		durability = opts.Durability
+		mode, persist = opts.VerifyMode, opts.PersistChunkIndex
 	}
 	if durability > DurabilityNormal {
 		return nil, ErrInvalidDurability
+	}
+	if mode > VerifyLazy || mode == VerifyLazy && durability == DurabilityNormal {
+		return nil, ErrInvalidVerifyMode
 	}
 	if maxBatchSize < 0 || maxBatchDelay < 0 {
 		return nil, ErrInvalidBatchOptions
@@ -175,13 +183,18 @@ func Open(path string, opts *Options) (*DB, error) {
 			}
 		}
 	}
-	s, names, err := storage.RecoverDatabase(f, durability == DurabilityNormal)
+	indexFS, _ := fs.(storage.ChunkIndexFS)
+	var readIndex storage.ChunkIndexFS
+	if persist || mode == VerifyLazy {
+		readIndex = indexFS
+	}
+	s, names, err := storage.RecoverIndexed(f, durability == DurabilityNormal, storage.RecoveryOptions{IndexFS: readIndex, Lazy: mode == VerifyLazy})
 	if err != nil {
 		f.Close()
 		return nil, err
 	}
 	life, stop := context.WithCancel(context.Background())
-	db := &DB{durability: durability, durableGen: s.Generation, physicalFile: &physicalFile{file: f}, clock: clock, compactFS: compactFS, auto: auto, baseline: s.Tail, life: life, stop: stop}
+	db := &DB{indexFS: indexFS, persistIndex: persist, durability: durability, durableGen: s.Generation, physicalFile: &physicalFile{file: f}, clock: clock, compactFS: compactFS, auto: auto, baseline: s.Tail, life: life, stop: stop}
 	db.snapshotFS, _ = fs.(storage.SnapshotFS)
 	db.batches.size, db.batches.delay = maxBatchSize, maxBatchDelay
 	type checkpointer interface{ Checkpoint(string) }
@@ -246,6 +259,9 @@ func (db *DB) Close() error {
 		db.fetch.stageLock.Unlock()
 		if g := db.current.Load(); g != nil && !db.recovery.Load() {
 			db.closeErr = errors.Join(db.closeErr, db.syncLocked(g))
+			if db.closeErr == nil && db.persistIndex && !g.store.IndexedGeneration() {
+				db.closeErr = db.writeFinalIndex(g)
+			}
 		}
 		if db.uncertain != nil {
 			db.closeErr = errors.Join(db.closeErr, db.uncertain.Close())

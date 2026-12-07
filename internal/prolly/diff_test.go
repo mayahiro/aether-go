@@ -172,3 +172,42 @@ func TestDiffDepthStopAndFailure(t *testing.T) {
 		t.Fatal(count, s.reads)
 	}
 }
+
+func TestReadRejectsTraversedSeparatorMismatch(t *testing.T) {
+	for _, mode := range []string{"max", "previous", "ancestor"} {
+		s := &countingStore{raw: map[Hash]chunk.View{}}
+		put := func(level byte, items ...chunk.Item) Hash { h, _ := s.Put(chunk.EncodeTree(level, items)); return h }
+		left := put(0, chunk.Item{Key: []byte("b")})
+		lo := []byte("c")
+		if mode != "max" {
+			lo = []byte("a")
+		}
+		right := put(0, chunk.Item{Key: lo}, chunk.Item{Key: []byte("e")})
+		edge := func(key string, h Hash, n uint64) chunk.Item { return chunk.Item{Key: []byte(key), Hash: h, Count: n} }
+		sep := "e"
+		if mode == "max" {
+			sep = "f"
+		}
+		level := byte(1)
+		if mode == "ancestor" {
+			left = put(1, edge("b", left, 1))
+			right = put(1, edge("e", right, 2))
+			level++
+		}
+		root := put(level, edge("b", left, 1), edge(sep, right, 2))
+		_, _, err := Get(s, root, []byte("e"))
+		yield := func([]byte, []byte) bool { return true }
+		for _, err := range []error{err, Scan(s, root, []byte("d"), nil, yield), ReverseScan(s, root, nil, nil, yield)} {
+			if !errors.Is(err, chunk.ErrCorrupt) {
+				t.Fatal(mode, err)
+			}
+		}
+		var got error
+		for _, e := range DiffRange(s, s, Hash{}, root, []byte("d"), nil) {
+			got = e
+		}
+		if !errors.Is(got, chunk.ErrCorrupt) {
+			t.Fatal(mode, "diff", got)
+		}
+	}
+}

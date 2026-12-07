@@ -36,6 +36,8 @@ type snapshotWork struct {
 	root              *os.Root
 	source, candidate *osFile
 	dir, target, temp string
+	ownIndex          bool
+	chunkIndex        bool
 }
 
 func (w *snapshotWork) checkTarget() error {
@@ -65,6 +67,14 @@ func (w *snapshotWork) checkTarget() error {
 			return err
 		}
 	}
+	if w.chunkIndex && !w.ownIndex {
+		stemPath := w.dir + string(filepath.Separator) + strings.TrimSuffix(w.target, ".cidx")
+		for _, suffix := range []string{"", ".derived", ".lock"} {
+			if err := w.checkProtected(parent, out, stemPath+suffix, folded); err != nil {
+				return err
+			}
+		}
+	}
 	for _, path := range w.source.sourcePaths {
 		if stem != nil {
 			st, err := os.Lstat(path)
@@ -75,7 +85,10 @@ func (w *snapshotWork) checkTarget() error {
 				return os.ErrInvalid
 			}
 		}
-		for _, suffix := range []string{"", ".derived", ".lock"} {
+		for _, suffix := range []string{"", ".derived", ".lock", ".cidx"} {
+			if w.ownIndex && suffix == ".cidx" {
+				continue
+			}
 			if err := w.checkProtected(parent, out, path+suffix, folded); err != nil {
 				return err
 			}
@@ -96,7 +109,7 @@ func (w *snapshotWork) missingTarget() (folded bool, stem os.FileInfo, err error
 	if folded {
 		ext = strings.ToLower(ext)
 	}
-	if (ext != ".derived" && ext != ".lock") || len(w.target) == len(ext) {
+	if (ext != ".derived" && ext != ".lock" && (ext != ".cidx" || w.ownIndex)) || len(w.target) == len(ext) {
 		return folded, nil, nil
 	}
 	stem, err = w.root.Lstat(w.target[:len(w.target)-len(ext)])
@@ -146,6 +159,14 @@ func (w *snapshotWork) checkProtected(parent, out os.FileInfo, path string, fold
 }
 
 func (OSFS) BeginSnapshot(source File, path string) (_ SnapshotWork, err error) {
+	work, err := beginOutput(source, path, ".aether-snapshot-", false)
+	if err != nil {
+		return nil, err
+	}
+	return work, nil
+}
+
+func beginOutput(source File, path, prefix string, ownIndex bool) (_ *snapshotWork, err error) {
 	s, ok := source.(*osFile)
 	if !ok {
 		return nil, ErrCompactUnsupported
@@ -161,17 +182,19 @@ func (OSFS) BeginSnapshot(source File, path string) (_ SnapshotWork, err error) 
 	if err != nil {
 		return nil, err
 	}
-	w := &snapshotWork{source: s, root: root, dir: dir, target: target}
+	w := &snapshotWork{source: s, root: root, dir: dir, target: target, ownIndex: ownIndex}
 	defer func() {
 		if err != nil {
 			root.Close()
 		}
 	}()
-	if err := w.checkTarget(); err != nil {
-		return nil, err
+	if !ownIndex {
+		if err := w.checkTarget(); err != nil {
+			return nil, err
+		}
 	}
 	for w.temp == "" || w.temp == target {
-		w.temp = ".aether-snapshot-" + rand.Text()
+		w.temp = prefix + rand.Text()
 	}
 	f, err := root.OpenFile(w.temp, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
@@ -183,7 +206,9 @@ func (OSFS) BeginSnapshot(source File, path string) (_ SnapshotWork, err error) 
 	}
 	if err == nil {
 		w.candidate = &osFile{File: f, info: st}
-		err = w.checkTarget()
+		if !ownIndex {
+			err = w.checkTarget()
+		}
 	}
 	if err != nil {
 		return nil, errors.Join(err, f.Close(), root.Remove(w.temp))
@@ -194,6 +219,10 @@ func (OSFS) BeginSnapshot(source File, path string) (_ SnapshotWork, err error) 
 func (w *snapshotWork) Candidate() File { return w.candidate }
 
 func (w *snapshotWork) Publish(ctx context.Context) error {
+	return w.publish(ctx, ErrCompactUnknown)
+}
+
+func (w *snapshotWork) publish(ctx context.Context, syncFailure error) error {
 	if err := w.checkTarget(); err != nil {
 		return err
 	}
@@ -216,7 +245,7 @@ func (w *snapshotWork) Publish(ctx context.Context) error {
 		err = errors.Join(dir.Sync(), dir.Close())
 	}
 	if err != nil {
-		return errors.Join(ErrCompactUnknown, err)
+		return errors.Join(syncFailure, err)
 	}
 	return nil
 }

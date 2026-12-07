@@ -38,11 +38,15 @@ type Observation struct {
 }
 
 func Observe(ctx context.Context, path string) (*Observation, error) {
+	return ObserveIndexed(ctx, path, RecoveryOptions{})
+}
+
+func ObserveIndexed(ctx context.Context, path string, opts RecoveryOptions) (*Observation, error) {
 	f, e := OpenObservationFile(path)
 	if e != nil {
 		return nil, e
 	}
-	s, n, e := readGeneration(ctx, f, nil, false, false)
+	s, n, e := readGeneration(ctx, f, nil, false, false, opts)
 	if e != nil {
 		f.Close()
 		return nil, e

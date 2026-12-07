@@ -585,6 +585,11 @@ func (s syncRun) protect(ctx context.Context, g *generation, b *received, res Sy
 }
 
 func (s syncRun) send(ctx context.Context, g *generation, res SyncResult) (SyncResult, error) {
+	if !g.store.FullyVerified() {
+		if err := graph.NewCache().Verify(contextReader{ctx, g.store}, res.LocalHead, g.store.Meta.Skip); err != nil {
+			return res, publicationGraphError(err)
+		}
+	}
 	proof, err := s.upload(ctx, g, res)
 	if err != nil {
 		return res, err

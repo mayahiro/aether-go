@@ -16,6 +16,12 @@ AetherDB はバイト列のキーと値を単一ファイルに保存する組�
 
 `db.ExportSnapshot(ctx, path, SnapshotExportOptions{Policy: RetentionPolicy{KeepLastCommits: 1}})` で書き手の履歴を保持したまま独立した DB を配布できます。出力から保留 CAS を除外し、`Branches` で `main` を含むブランチを選べます。静止中の DB では `ReadOnlyDB.ExportSnapshot` と `aetherctl snapshot --out release.db --keep-last 1 data.db` が書き手ロックを取らずに動作します。書き出しは候補を検証した後、出力ファイルを権限 `0600` で原子的に置換します。リネーム後の親ディレクトリ同期に失敗すると `ErrCompactUnknown` を返します。この場合は出力のクラッシュ後の永続性が未確定で、元 DB での処理は続行できます
 
+検証済みの配布用 DB には可搬なチャンク索引 `<db>.cidx` を同梱できます。`SnapshotExportOptions{WriteChunkIndex: true}` または `aetherctl snapshot --with-index --out release.db data.db` を指定します。本体の永続化後に索引公開が失敗した場合、`ExportSnapshot` は本体の確定統計と `ErrChunkIndexPublish` に一致するエラーを返します。`aetherctl index build release.db` で索引を再生成できます。`index build` と `index clean` は既存 DB の書き手ロックを取得します
+
+信頼できる DB と索引の組には `Options{VerifyMode: VerifyLazy}` または `OpenReadOnlyWithOptions(ctx, path, ReadOnlyOptions{VerifyMode: VerifyLazy})` を指定できます。起動時に索引、物理ログの先頭・末尾、管理木とそのコミット先端を検証し、各チャンクの符号化・パディング・ハッシュは初回読取時に確認します。木の読取では通過する親子のキー境界も検査します。索引が不在、旧世代、または使用不能なら全量復旧します。未信頼の入力や全グラフ・件数の照合には既定の `VerifyOnOpen`、`db.Verify(ctx)`、`ReadOnlyDB.Verify`、または `aetherctl verify` を使用します。書き込み可能な遅延オープンには `DurabilityFull` が必要です
+
+`db.WriteChunkIndex(ctx)` は現在の世代を同期して索引を生成します。`Options.PersistChunkIndex` はコンパクションとクローズ時に索引を更新します。通常の更新では差分をメモリ上に保持し、既存の Snapshot は元のマッピングを借用し続けます。索引に対応していない独自ストレージでは遅延オープン時に全量復旧し、明示的な索引書き込みには `ErrChunkIndexUnsupported` を返します。バイト配置と固定ベクタは[形式仕様](spec/FORMAT.md#optional-chunk-index-sidecar-cidx)を参照してください
+
 半開区間のキーを降順に読むには `ReverseScan`、`ReverseScanSeq`、`Collection.ReverseScan` を使います。独自の読み手は `ReverseScanner` を実装すると降順で逐次読み取りできます。それ以外の読み手は指定範囲をコピーして逆順に返します。生成クエリでは `Desc()` で主キー降順を選べます
 
 Linux、macOS、FreeBSD、OpenBSD、NetBSD、DragonFly BSD の `Open` は DB 本体を排他ロックします。運用 CLI を含む2番目の書き手は `ErrAlreadyOpen` を受け取ります。現行ファイルを参照する Snapshot がある間はロックが続きます。`OpenReadOnly` と `OpenReadOnlyContext` は、既存ファイルをロックや修復を伴わずに開きます。ハンドルと全 Snapshot を閉じ、すべての差分反復を終えるまで、書き手の停止を維持するか整合コピーを使用してください
@@ -40,7 +46,7 @@ Linux、macOS、FreeBSD、OpenBSD、NetBSD、DragonFly BSD の `Open` は DB 本
 
 テーブルスキーマにセカンダリ索引と一意制約を宣言すると、範囲走査、カーソルによるページング、一意キー検索の API を生成できます。最初の索引を構築する前に、読み手、書き手、CLI、リモート検証器をすべて対応版へ更新してください。索引付き履歴を旧版で開くと復旧時に世代を失うおそれがあります。全ブランチの head は `aetherctl verify --verify-indexes <db>` で行と索引を照合できます [索引の宣言と移行](spec/SCHEMA.md#declarative-secondary-indexes)
 
-運用 CLI の形式は `aetherctl <command> [action] [flags] <db>` です。inspect、verify、branches、log、diff、export、snapshot、compact、derived rebuild/clean、sync status/push/pull を使用できます。フラグはすべて `<db>` の前に置きます。`aetherctl help` と `aetherctl help <command> [action]` でフラグの制約、アクセス種別、出力項目と例を確認できます。診断には書き手を停止した DB または整合したコピーを指定します。読み取り系は未確定末尾を含む本体とサイドカーの内容を保持します。全体の `derived clean` は既存 DB のサイドカーが不在でも成功します。テーブル指定の削除は対象コミットのスキーマから全テーブルの列投影を識別し、そのコミットに未識別の索引があるときは `--definition` を求めます。HTTP トークンと S3 署名用資格情報は環境変数から取得します。`DB.DerivedEntries` は開いているサイドカーの索引キーと対応するコミットアドレスを返します
+運用 CLI の形式は `aetherctl <command> [action] [flags] <db>` です。inspect、verify、branches、log、diff、export、snapshot、compact、index build/clean、derived rebuild/clean、sync status/push/pull を使用できます。フラグはすべて `<db>` の前に置きます。`aetherctl help` と `aetherctl help <command> [action]` でフラグの制約、アクセス種別、出力項目と例を確認できます。診断には書き手を停止した DB または整合したコピーを指定します。読み取り系は未確定末尾を含む本体とサイドカーの内容を保持します。全体の `derived clean` は既存 DB のサイドカーが不在でも成功します。テーブル指定の削除は対象コミットのスキーマから全テーブルの列投影を識別し、そのコミットに未識別の索引があるときは `--definition` を求めます。HTTP トークンと S3 署名用資格情報は環境変数から取得します。`DB.DerivedEntries` は開いているサイドカーの索引キーと対応するコミットアドレスを返します
 
 `verify --strict` は保持範囲内の未取得チャンクがないこと（`missing_count == 0`）を要求し、履歴圧縮による切断を許容します。`verify --no-history-cut` は `history_cut_count == 0` を要求します。ローカル完全性と全履歴の両方を要求するには `aetherctl verify --strict --no-history-cut --json data.db` を使います。終了コードは成功が 0、実行失敗が 1、引数エラーが 2、指定の検証条件を満たさない場合が 3 です。`--json` は成否を stdout に出力し、stderr は空です。終了コード 3 の出力には `error.kind = "incomplete_closure"`、両方の件数と境界一覧が含まれます。終了コード 3 の人向け表示も stdout に出力します
 

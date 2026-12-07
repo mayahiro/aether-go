@@ -43,12 +43,18 @@ type markTable struct {
 }
 
 type marks struct {
-	tables []markTable
-	live   uint64
+	tables             []markTable
+	disk               *diskIndex
+	diskData, diskRefs []uint64
+	live               uint64
 }
 
-func newMarks(index *Index) marks {
-	var m marks
+func newMarks(index *Index, disk *diskIndex) marks {
+	m := marks{disk: disk}
+	if disk != nil {
+		n := (uint64(disk.count) + 63) / 64
+		m.diskData, m.diskRefs = make([]uint64, n), make([]uint64, n)
+	}
 	for ; index != nil; index = index.older {
 		n := (len(index.top.slots) + 63) / 64
 		m.tables = append(m.tables, markTable{&index.top, make([]uint64, n), make([]uint64, n)})
@@ -62,6 +68,9 @@ func (m *marks) locate(h Hash) (data, refs *uint64, mask uint64) {
 		if t.table.slots[i].hash == h {
 			return &t.data[i/64], &t.refs[i/64], uint64(1) << (i % 64)
 		}
+	}
+	if i, ok := m.disk.find(h); ok {
+		return &m.diskData[i/64], &m.diskRefs[i/64], uint64(1) << (i & 63)
 	}
 	return nil, nil, 0
 }
@@ -242,7 +251,7 @@ func (p *CopyPlan) mark(count int, age time.Duration, now int64) (*CopyPlan, err
 	if p.stage.additions.used > 0 {
 		index = &Index{top: p.stage.additions, older: index}
 	}
-	p.marks = newMarks(index)
+	p.marks = newMarks(index, s.disk)
 	if err := p.tree(p.super.Refs, true); err != nil {
 		return nil, err
 	}
@@ -439,7 +448,7 @@ func finishCandidate(ctx context.Context, f File, super Super, live uint64) (*St
 	if err := f.Sync(); err != nil {
 		return nil, nil, 0, err
 	}
-	next, names, err := readGeneration(ctx, f, &super, false, false)
+	next, names, err := readGeneration(ctx, f, &super, false, false, RecoveryOptions{})
 	if err != nil {
 		return nil, nil, 0, err
 	}

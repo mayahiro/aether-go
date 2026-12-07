@@ -54,7 +54,17 @@ func Recover(f File) (*Store, map[string]Hash, error) {
 	return RecoverDatabase(f, false)
 }
 func RecoverDatabase(f File, fallback bool) (*Store, map[string]Hash, error) {
-	return readGeneration(context.Background(), f, nil, true, fallback)
+	return RecoverIndexed(f, fallback, RecoveryOptions{})
+}
+
+type RecoveryOptions struct {
+	IndexFS  ChunkIndexFS
+	Lazy     bool
+	OnBorrow func(Hash) error
+}
+
+func RecoverIndexed(f File, fallback bool, opts RecoveryOptions) (*Store, map[string]Hash, error) {
+	return readGeneration(context.Background(), f, nil, true, fallback, opts)
 }
 
 func CheckSuperFormat(f File) error {
@@ -104,7 +114,7 @@ func readSupers(f File, size int64, expected *Super) (Super, Super, error) {
 	return s, older, nil
 }
 
-func readGeneration(ctx context.Context, f File, expected *Super, recoverTail, fallback bool) (*Store, map[string]Hash, error) {
+func readGeneration(ctx context.Context, f File, expected *Super, recoverTail, fallback bool, opts RecoveryOptions) (*Store, map[string]Hash, error) {
 	size, err := f.Size()
 	if err != nil {
 		return nil, nil, err
@@ -127,9 +137,9 @@ func readGeneration(ctx context.Context, f File, expected *Super, recoverTail, f
 			return nil, nil, err
 		}
 	}
-	store, names, err := verifyGeneration(ctx, f, s)
+	store, names, err := verifyGeneration(ctx, f, s, opts)
 	if fallback && older.Generation != 0 && errors.Is(err, chunk.ErrCorrupt) {
-		store, names, err = verifyGeneration(ctx, f, older)
+		store, names, err = verifyGeneration(ctx, f, older, opts)
 		if err == nil {
 			err = WriteAt(f, []byte{0}, s.offset())
 			s = older
@@ -152,7 +162,7 @@ func readGeneration(ctx context.Context, f File, expected *Super, recoverTail, f
 	return store, names, nil
 }
 
-func verifyGeneration(ctx context.Context, f File, s Super) (*Store, map[string]Hash, error) {
+func verifyGeneration(ctx context.Context, f File, s Super, opts RecoveryOptions) (*Store, map[string]Hash, error) {
 	m, err := f.MapReadOnly(int64(s.Tail))
 	if err != nil {
 		return nil, nil, err
@@ -160,11 +170,16 @@ func verifyGeneration(ctx context.Context, f File, s Super) (*Store, map[string]
 	if m == nil {
 		return nil, nil, chunk.ErrCorrupt
 	}
-	store := &Store{Super: s, region: newRegion(m)}
+	store := &Store{Super: s, region: newRegion(m), OnBorrow: opts.OnBorrow}
 	if ctx.Done() != nil {
-		store.OnBorrow = func(Hash) error { return ctx.Err() }
+		store.OnBorrow = func(h Hash) error {
+			if err := ctx.Err(); err != nil || opts.OnBorrow == nil {
+				return err
+			}
+			return opts.OnBorrow(h)
+		}
 	}
-	names, err := store.recoverIndex(ctx)
+	names, err := store.recoverWithIndex(ctx, f, opts.IndexFS, opts.Lazy)
 	store.OnBorrow = nil
 	if err != nil {
 		store.Release()
@@ -196,14 +211,18 @@ func (s *Store) recoverIndex(ctx context.Context) (map[string]Hash, error) {
 			if err != nil {
 				return nil, err
 			}
-			frame.insert(&index, h)
+			frame.insert(&index, &s.anchors, h)
 			pos = next
 		}
-	} else if err := recoverBatches(ctx, data, s.Tail, workers, &index); err != nil {
+	} else if err := recoverBatches(ctx, data, s.Tail, workers, &index, &s.anchors); err != nil {
 		return nil, err
 	}
 	s.index = publishTable(nil, index)
-	return verify(s)
+	names, err := verify(s, false)
+	if err == nil {
+		s.fullyVerified.Store(true)
+	}
+	return names, err
 }
 
 type logFrame struct {
@@ -243,12 +262,14 @@ func (f logFrame) hash(data []byte) (Hash, error) {
 	}
 	return h, nil
 }
-func (f logFrame) insert(idx *table, h Hash) {
+func (f logFrame) insert(idx *table, a *anchors, h Hash) {
+	e := slot{hash: h, offset: f.offset, length: f.length}
+	a.append(e)
 	if _, ok := idx.get(h); !ok {
-		idx.insert(slot{hash: h, offset: f.offset, length: f.length})
+		idx.insert(e)
 	}
 }
-func recoverBatches(ctx context.Context, data []byte, tail uint64, workers int, index *table) error {
+func recoverBatches(ctx context.Context, data []byte, tail uint64, workers int, index *table, a *anchors) error {
 	const maxFrames = 4096
 	frames := make([]logFrame, 0, maxFrames)
 	hashes := make([]Hash, maxFrames)
@@ -280,7 +301,7 @@ func recoverBatches(ctx context.Context, data []byte, tail uint64, workers int, 
 			return err
 		}
 		for i, frame := range frames {
-			frame.insert(index, hashes[i])
+			frame.insert(index, a, hashes[i])
 		}
 	}
 	return nil

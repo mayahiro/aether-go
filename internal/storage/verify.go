@@ -23,7 +23,7 @@ func (m *Metadata) Heads() []Hash {
 	}
 	return heads
 }
-func verify(s *Store) (map[string]Hash, error) {
+func verify(s *Store, lazy bool) (map[string]Hash, error) {
 	m := &Metadata{}
 	names := map[string]Hash{}
 	// Management trees always require their complete local structure.
@@ -99,7 +99,28 @@ func verify(s *Store) (map[string]Hash, error) {
 	if !valid || (len(names) > 0 && names["main"] == (Hash{})) {
 		return nil, chunk.ErrCorrupt
 	}
-	if err := m.VerifyHeads(s, names); err != nil {
+	if lazy {
+		check := func(h Hash) error {
+			raw, err := s.Borrow(h)
+			if err != nil {
+				return err
+			}
+			if raw.Kind() != chunk.Commit {
+				return chunk.ErrCorrupt
+			}
+			return nil
+		}
+		for _, h := range names {
+			if err := check(h); err != nil {
+				return nil, err
+			}
+		}
+		for _, h := range m.Heads() {
+			if err := check(h); err != nil {
+				return nil, err
+			}
+		}
+	} else if err := m.VerifyHeads(s, names); err != nil {
 		return nil, err
 	}
 	s.Meta = m

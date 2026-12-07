@@ -91,20 +91,25 @@ var commands = []commandSpec{
 		flags: func(f *flag.FlagSet, x *options) {
 			tableFlag(f, x)
 			atFlag(f, x)
-			f.StringVar(&x.out, "out", "", "JSONL path, distinct from the DB and .derived, including aliases, symlinks and hard links")
+			f.StringVar(&x.out, "out", "", "JSONL path, distinct from the DB, .derived, .lock and .cidx, including aliases, symlinks and hard links")
 		}, required: []string{"table", "out"}, result: "rows, commit. JSONL key and bytes use Base64, int64/uint64/timestamp_ns use decimal strings, hash32 uses lowercase hex, nonfinite float64 uses \"NaN\"/\"+Inf\"/\"-Inf\", NULL is null",
 		example: "--table Order --out rows.jsonl"},
 	{name: "snapshot", summary: "Write a standalone database with selected branches and history", access: readOnly,
 		flags: func(f *flag.FlagSet, x *options) {
 			retentionFlags(f, x)
-			f.StringVar(&x.out, "out", "", "Output snapshot DB path (0600), distinct from the DB, .derived and .lock")
+			f.BoolVar(&x.withIndex, "with-index", false, "Also publish the portable chunk index beside the snapshot")
+			f.StringVar(&x.out, "out", "", "Output snapshot DB path (0600), distinct from the DB, .derived, .lock and .cidx")
 			f.Func("branch", "Branch `name` to include (repeatable, defaults to all branches, must include main)", func(name string) error {
 				x.branches = append(x.branches, name)
 				return nil
 			})
-		}, required: []string{"out"}, result: "out, branches, " + compactResultFields, example: "--out release.db --keep-last 1 --branch main"},
+		}, required: []string{"out"}, result: "out, branches, " + compactResultFields + ", optional chunk_index_bytes", example: "--out release.db --keep-last 1 --branch main"},
 	{name: "compact", summary: "Compact storage with the requested retention policy", access: writes,
 		flags: retentionFlags, result: compactResultFields, example: "--keep-last 10"},
+	{name: "index", summary: "Manage the portable chunk index", actions: []commandSpec{
+		{name: "build", summary: "Verify the database and publish its chunk index", access: writes, result: "generation, entries, bytes"},
+		{name: "clean", summary: "Remove a recognized chunk index", access: writes, result: "removed"},
+	}},
 	{name: "derived", summary: "Manage the local derived index sidecar", actions: []commandSpec{
 		{name: "rebuild", summary: "Build derived indexes at a snapshot", access: writes,
 			flags: func(f *flag.FlagSet, x *options) {

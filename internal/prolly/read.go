@@ -47,12 +47,13 @@ func Get(r Reader, root Hash, key []byte) ([]byte, bool, error) {
 	if root == (Hash{}) || len(key) > chunk.MaxKeyBytes {
 		return nil, false, nil
 	}
-	level := -1
+	v, err := node(r, root, -1)
+	if err != nil {
+		return nil, false, err
+	}
+	f := frame{node: v}
 	for {
-		v, err := node(r, root, level)
-		if err != nil {
-			return nil, false, err
-		}
+		v := f.node
 		i := v.LowerBound(key)
 		if i == v.Len() {
 			return nil, false, nil
@@ -64,8 +65,11 @@ func Get(r Reader, root Hash, key []byte) ([]byte, bool, error) {
 			p, err := value(r, v, i)
 			return p, err == nil, err
 		}
-		root = v.Item(i).Hash
-		level = int(v.Level()) - 1
+		f.index = i
+		f, err = f.child(r)
+		if err != nil {
+			return nil, false, err
+		}
 	}
 }
 
@@ -84,15 +88,16 @@ func Scan(r Reader, root Hash, start, end []byte, yield func([]byte, []byte) boo
 	if root == (Hash{}) || (start != nil && end != nil && bytes.Compare(start, end) >= 0) {
 		return nil
 	}
-	_, err := walk(r, root, -1, start, end, yield)
+	v, err := node(r, root, -1)
+	if err != nil {
+		return err
+	}
+	_, err = walk(r, frame{node: v}, start, end, yield)
 	return err
 }
 
-func walk(r Reader, h Hash, level int, start, end []byte, yield func([]byte, []byte) bool) (bool, error) {
-	v, err := node(r, h, level)
-	if err != nil {
-		return false, err
-	}
+func walk(r Reader, f frame, start, end []byte, yield func([]byte, []byte) bool) (bool, error) {
+	v := f.node
 	i := 0
 	if start != nil {
 		i = v.LowerBound(start)
@@ -111,7 +116,12 @@ func walk(r Reader, h Hash, level int, start, end []byte, yield func([]byte, []b
 				return false, nil
 			}
 		} else {
-			more, err := walk(r, v.Item(i).Hash, int(v.Level())-1, start, end, yield)
+			f.index = i
+			child, err := f.child(r)
+			if err != nil {
+				return false, err
+			}
+			more, err := walk(r, child, start, end, yield)
 			if !more || err != nil {
 				return false, err
 			}
@@ -128,15 +138,16 @@ func ReverseScan(r Reader, root Hash, start, end []byte, yield func([]byte, []by
 	if root == (Hash{}) || (start != nil && end != nil && bytes.Compare(start, end) >= 0) {
 		return nil
 	}
-	_, err := reverseWalk(r, root, -1, start, end, yield)
+	v, err := node(r, root, -1)
+	if err != nil {
+		return err
+	}
+	_, err = reverseWalk(r, frame{node: v}, start, end, yield)
 	return err
 }
 
-func reverseWalk(r Reader, h Hash, level int, start, end []byte, yield func([]byte, []byte) bool) (bool, error) {
-	v, err := node(r, h, level)
-	if err != nil {
-		return false, err
-	}
+func reverseWalk(r Reader, f frame, start, end []byte, yield func([]byte, []byte) bool) (bool, error) {
+	v := f.node
 	i := v.Len() - 1
 	if end != nil {
 		bound := v.LowerBound(end)
@@ -160,7 +171,12 @@ func reverseWalk(r Reader, h Hash, level int, start, end []byte, yield func([]by
 				return false, nil
 			}
 		} else {
-			more, err := reverseWalk(r, v.Item(i).Hash, int(v.Level())-1, start, end, yield)
+			f.index = i
+			child, err := f.child(r)
+			if err != nil {
+				return false, err
+			}
+			more, err := reverseWalk(r, child, start, end, yield)
 			if err != nil || !more {
 				return false, err
 			}

@@ -14,6 +14,7 @@ import (
 type snapshotWork struct {
 	source, candidate *file
 	target            string
+	ownIndex          bool
 }
 
 func (w *snapshotWork) checkTarget() error {
@@ -31,7 +32,10 @@ func (w *snapshotWork) checkTarget() error {
 		if source == "" {
 			continue
 		}
-		for _, suffix := range []string{"", ".derived", ".lock"} {
+		for _, suffix := range []string{"", ".derived", ".lock", ".cidx"} {
+			if w.ownIndex && suffix == ".cidx" {
+				continue
+			}
 			path := source + suffix
 			for hops := 0; ; hops++ {
 				if hops == 40 || w.target == filepath.Clean(path) {
@@ -55,6 +59,14 @@ func (w *snapshotWork) checkTarget() error {
 }
 
 func (fs *FS) BeginSnapshot(f storage.File, path string) (storage.SnapshotWork, error) {
+	work, err := fs.beginOutput(f, path, ".aether-snapshot-", false)
+	if err != nil {
+		return nil, err
+	}
+	return work, nil
+}
+
+func (fs *FS) beginOutput(f storage.File, path, prefix string, ownIndex bool) (*snapshotWork, error) {
 	_, name := filepath.Split(path)
 	if name == "" || name == "." || name == ".." {
 		return nil, os.ErrInvalid
@@ -65,18 +77,20 @@ func (fs *FS) BeginSnapshot(f storage.File, path string) (storage.SnapshotWork, 
 	}
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
-	w := &snapshotWork{source: source, target: filepath.Clean(path)}
-	if err := w.checkTarget(); err != nil {
-		return nil, err
+	w := &snapshotWork{source: source, target: filepath.Clean(path), ownIndex: ownIndex}
+	if !ownIndex {
+		if err := w.checkTarget(); err != nil {
+			return nil, err
+		}
 	}
 	for {
 		fs.serial++
-		temp := filepath.Join(filepath.Dir(path), fmt.Sprintf(".aether-snapshot-%d", fs.serial))
+		temp := filepath.Join(filepath.Dir(path), fmt.Sprintf("%s%d", prefix, fs.serial))
 		if fs.files[temp] != nil || temp == w.target {
 			continue
 		}
 		n := &inode{named: true}
-		w.candidate = &file{fs: fs, name: temp, node: n, snapshot: true}
+		w.candidate = &file{fs: fs, name: temp, node: n, snapshot: prefix == ".aether-snapshot-", chunkIndex: prefix == ".aether-cidx-"}
 		n.owner = w.candidate
 		fs.files[temp] = n
 		return w, nil
