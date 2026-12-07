@@ -71,7 +71,7 @@ func TestCommandHelpProcess(t *testing.T) {
 		"[read-only, no lock]", "[writes, locks db]", "[writes, locks db, may create db]", "-h", "--help", "--json",
 		"0 success", "1 execution", "2 invalid", "3 verify", "error.kind", "arguments", "already_open", "not_found", "corrupt",
 		"corrupt_chunk", "missing_chunk", "ref_conflict", "sync_outcome_unknown", "model_mismatch", "incomplete_closure", "execution",
-		"branch:<name>", "commit:<hex>", "AETHER_REMOTE_TOKEN", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY",
+		"branch:<name>", "commit:<hex>", "AETHER_REMOTE_TOKEN", "AETHER_GCS_TOKEN", "GOOGLE_APPLICATION_CREDENTIALS", "STORAGE_EMULATOR_HOST", "Cloud Run", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY",
 		"AWS_SESSION_TOKEN", "AWS_ENDPOINT_URL", "AWS_REGION=auto", "verify --strict", "compact --keep-last", "export --table")
 	var check func([]commandSpec, []string)
 	check = func(specs []commandSpec, prefix []string) {
@@ -109,6 +109,7 @@ func TestCommandHelpProcess(t *testing.T) {
 	check(commands, nil)
 	containsAll(t, top, "inspect ", "verify ", "branches ", "log ", "diff ", "export ", "snapshot ", "compact ", "derived rebuild", "derived clean", "sync status", "sync push", "sync pull", "index build", "index clean", "https://github.com/mayahiro/aether-go/blob/main/docs/ai/CLI.md#aetherctl")
 	containsAll(t, ctl.help(t, "help", "inspect"), "chunk_index")
+	containsAll(t, ctl.help(t, "help", "sync", "pull"), "gs://bucket/prefix", "STORAGE_EMULATOR_HOST", "Cloud Run")
 	path := filepath.Join(t.TempDir(), "absent")
 	if ctl.help(t, "verify", "--strict", path, "--help") != ctl.help(t, "help", "verify") ||
 		ctl.help(t, "sync", "pull", path, "-h") != ctl.help(t, "help", "sync", "pull") {

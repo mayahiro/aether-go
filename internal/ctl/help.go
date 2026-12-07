@@ -50,8 +50,8 @@ func retentionFlags(f *flag.FlagSet, x *options) {
 
 func remoteFlags(f *flag.FlagSet, x *options) {
 	branchFlag(f, x)
-	f.StringVar(&x.remote, "remote", "", "CAS URL (https://host/path or s3://bucket/prefix). Supply credentials through the environment")
-	f.StringVar(&x.endpoint, "endpoint", "", "S3 endpoint URL (AWS_ENDPOINT_URL, otherwise the regional AWS endpoint)")
+	f.StringVar(&x.remote, "remote", "", "CAS URL (https://host/path, s3://bucket/prefix or gs://bucket/prefix)")
+	f.StringVar(&x.endpoint, "endpoint", "", "Storage endpoint. S3 uses AWS_ENDPOINT_URL or the regional AWS endpoint. GCS uses STORAGE_EMULATOR_HOST or the production endpoint")
 	f.StringVar(&x.region, "region", "", "S3 signing region (AWS_REGION, otherwise us-east-1). For R2 set AWS_REGION=auto")
 }
 
@@ -161,9 +161,11 @@ func (c *commandSpec) flagSet(x *options) *flag.FlagSet {
 const placement = "Place all flags before <db>. Go flag parsing stops at the first positional argument."
 const refSyntax = "<ref>: branch name or 64 hex commit digits. Use branch:<name> or commit:<hex> to disambiguate."
 const cliDocs = "Docs: https://github.com/mayahiro/aether-go/blob/main/docs/ai/CLI.md#aetherctl"
-const remoteEnv = `Credentials are accepted only through the environment:
+const remoteEnv = `Remote authentication and environment settings
   AETHER_REMOTE_TOKEN (HTTP bearer), AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY,
-  AWS_SESSION_TOKEN (optional), AWS_ENDPOINT_URL, AWS_REGION (Cloudflare R2: AWS_REGION=auto).`
+  AWS_SESSION_TOKEN (optional), AWS_ENDPOINT_URL, AWS_REGION (Cloudflare R2: AWS_REGION=auto).
+  GCS: AETHER_GCS_TOKEN or ADC (GOOGLE_APPLICATION_CREDENTIALS, gcloud, Cloud Run metadata).
+  STORAGE_EMULATOR_HOST selects an anonymous GCS emulator.`
 const outputContract = `Exit codes: 0 success, 1 execution error, 2 invalid arguments, 3 verify boundary requirement failed.
 --json writes one object to stdout and leaves stderr empty:
   {"ok":true,"result":...}

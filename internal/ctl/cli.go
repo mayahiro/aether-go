@@ -17,6 +17,7 @@ import (
 	"time"
 
 	a "github.com/mayahiro/aether-go"
+	"github.com/mayahiro/aether-go/gcsremote"
 	"github.com/mayahiro/aether-go/httpcas"
 	"github.com/mayahiro/aether-go/internal/chunk"
 	"github.com/mayahiro/aether-go/internal/protocol"
@@ -29,6 +30,7 @@ type usage string
 func (e usage) Error() string { return string(e) }
 
 type options struct {
+	endpointSet, regionSet                                                                               bool
 	branches                                                                                             []string
 	spec                                                                                                 *commandSpec
 	cmd, action, db, table, at, branch, from, to, out, kind, definition, model, remote, endpoint, region string
@@ -100,14 +102,7 @@ func parse(args []string) (options, error) {
 	}
 	set := map[string]bool{}
 	f.Visit(func(v *flag.Flag) { set[v.Name] = true })
-	if x.cmd == "sync" {
-		if !set["endpoint"] {
-			x.endpoint = os.Getenv("AWS_ENDPOINT_URL")
-		}
-		if !set["region"] {
-			x.region = os.Getenv("AWS_REGION")
-		}
-	}
+	x.endpointSet, x.regionSet = set["endpoint"], set["region"]
 	switch {
 	case x.concurrency < 0:
 		return x, usage("--concurrency must be nonnegative")
@@ -153,7 +148,22 @@ func (x options) client() (a.Remote, error) {
 	if e != nil || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
 		return nil, usage("invalid remote URL")
 	}
+	if u.Scheme == "gs" {
+		if u.Host == "" || u.ForceQuery || strings.Contains(x.remote, "#") {
+			return nil, usage("invalid remote URL")
+		}
+		if x.regionSet {
+			return nil, usage("--region is only valid for s3:// remotes")
+		}
+		return gcsremote.NewClient(gcsremote.Config{Endpoint: x.endpoint, Bucket: u.Host, Prefix: u.Path, HeadConcurrency: x.concurrency})
+	}
 	if u.Scheme == "s3" {
+		if !x.endpointSet {
+			x.endpoint = os.Getenv("AWS_ENDPOINT_URL")
+		}
+		if !x.regionSet {
+			x.region = os.Getenv("AWS_REGION")
+		}
 		region := x.region
 		if region == "" {
 			region = "us-east-1"

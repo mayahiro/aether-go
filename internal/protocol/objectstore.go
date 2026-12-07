@@ -1,4 +1,4 @@
-package s3remote
+package protocol
 
 import (
 	"bytes"
@@ -9,11 +9,9 @@ import (
 	"slices"
 	"sync"
 
-	aether "github.com/mayahiro/aether-go"
 	"github.com/mayahiro/aether-go/internal/chunk"
 	"github.com/mayahiro/aether-go/internal/graph"
 	"github.com/mayahiro/aether-go/internal/index"
-	"github.com/mayahiro/aether-go/internal/protocol"
 )
 
 const (
@@ -22,20 +20,20 @@ const (
 	prefetchBytes = 32 << 20
 )
 
-type chunkCache struct {
+type ChunkCache struct {
 	mu     sync.Mutex
-	chunks map[aether.Hash32]chunk.View
-	order  []aether.Hash32
+	chunks map[Hash]chunk.View
+	order  []Hash
 	bytes  int
 }
 
-func (c *chunkCache) get(h aether.Hash32) chunk.View {
+func (c *ChunkCache) get(h Hash) chunk.View {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.chunks[h]
 }
 
-func (c *chunkCache) add(h aether.Hash32, p []byte) {
+func (c *ChunkCache) Add(h Hash, p []byte) {
 	if len(p) > maxCacheEntry {
 		return
 	}
@@ -45,7 +43,7 @@ func (c *chunkCache) add(h aether.Hash32, p []byte) {
 		return
 	}
 	if c.chunks == nil {
-		c.chunks = make(map[aether.Hash32]chunk.View)
+		c.chunks = make(map[Hash]chunk.View)
 	}
 	for c.bytes+len(p) > putCacheBytes {
 		old := c.order[0]
@@ -58,12 +56,12 @@ func (c *chunkCache) add(h aether.Hash32, p []byte) {
 	c.bytes += len(p)
 }
 
-type prefetchBudget struct {
+type PrefetchBudget struct {
 	mu        sync.Mutex
 	remaining int64
 }
 
-func (b *prefetchBudget) reserve(n int64) bool {
+func (b *PrefetchBudget) reserve(n int64) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if n > b.remaining {
@@ -73,19 +71,19 @@ func (b *prefetchBudget) reserve(n int64) bool {
 	return true
 }
 
-func (b *prefetchBudget) release(n int64) {
+func (b *PrefetchBudget) release(n int64) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.remaining += n
 }
 
-func (b *prefetchBudget) exhausted() bool {
+func (b *PrefetchBudget) Exhausted() bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.remaining <= 0
 }
 
-func (b *prefetchBudget) takeStep() int64 {
+func (b *PrefetchBudget) takeStep() int64 {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	n := min(int64(64<<10), b.remaining)
@@ -95,13 +93,13 @@ func (b *prefetchBudget) takeStep() int64 {
 
 var errPrefetchFull = errors.New("prefetch budget exhausted")
 
-type budgetReader struct {
+type BudgetReader struct {
 	body                  io.Reader
-	budget                *prefetchBudget
+	budget                *PrefetchBudget
 	limit, reserved, used int64
 }
 
-func (r *budgetReader) Read(p []byte) (int, error) {
+func (r *BudgetReader) Read(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
@@ -114,7 +112,7 @@ func (r *budgetReader) Read(p []byte) (int, error) {
 				return 0, err
 			}
 			if r.used == r.limit {
-				return 0, protocol.ErrTooLarge
+				return 0, ErrTooLarge
 			}
 			return 0, errPrefetchFull
 		}
@@ -124,11 +122,11 @@ func (r *budgetReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func readChunk(ctx context.Context, resp *http.Response, h protocol.Hash, limit int64, budget *prefetchBudget) ([]byte, error) {
+func ReadChunk(ctx context.Context, resp *http.Response, h Hash, limit int64, budget *PrefetchBudget) ([]byte, error) {
 	if resp.ContentLength > limit {
-		return nil, aether.ErrCorruptChunk
+		return nil, ErrCorrupt
 	}
-	r := budgetReader{body: resp.Body, budget: budget, limit: limit}
+	r := BudgetReader{body: resp.Body, budget: budget, limit: limit}
 	var body io.Reader = resp.Body
 	var retained int64
 	if budget != nil {
@@ -143,17 +141,17 @@ func readChunk(ctx context.Context, resp *http.Response, h protocol.Hash, limit 
 			body = &r
 		}
 	}
-	p, err := protocol.Body(body, limit)
+	p, err := Body(body, limit)
 	if errors.Is(err, errPrefetchFull) {
 		return nil, nil
 	}
-	if errors.Is(err, protocol.ErrTooLarge) {
-		return nil, aether.ErrCorruptChunk
+	if errors.Is(err, ErrTooLarge) {
+		return nil, ErrCorrupt
 	}
 	if err != nil {
 		return nil, err
 	}
-	if err := protocol.ValidateChunk(h, p); err != nil {
+	if err := ValidateChunk(h, p); err != nil {
 		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
@@ -163,26 +161,38 @@ func readChunk(ctx context.Context, resp *http.Response, h protocol.Hash, limit 
 	return p, nil
 }
 
-type objectReader struct {
-	ctx        context.Context
-	c          *Client
-	prefetched map[aether.Hash32]chunk.View
+type ObjectVerifier struct {
+	Chunks      ChunkCache
+	concurrency int
+	read        func(context.Context, Hash, *PrefetchBudget) ([]byte, error)
+	verifyMu    sync.Mutex
+	verified    *graph.Cache
 }
 
-func (r objectReader) Borrow(h aether.Hash32) (chunk.View, error) {
+func NewObjectVerifier(concurrency int, read func(context.Context, Hash, *PrefetchBudget) ([]byte, error)) *ObjectVerifier {
+	return &ObjectVerifier{concurrency: concurrency, read: read, verified: graph.NewCache()}
+}
+
+type objectReader struct {
+	ctx        context.Context
+	c          *ObjectVerifier
+	Prefetched map[Hash]chunk.View
+}
+
+func (r objectReader) Borrow(h Hash) (chunk.View, error) {
 	if err := r.ctx.Err(); err != nil {
 		return nil, err
 	}
-	if v := r.prefetched[h]; v != nil {
+	if v := r.Prefetched[h]; v != nil {
 		return v, nil
 	}
-	if v := r.c.putCache.get(h); v != nil {
+	if v := r.c.Chunks.get(h); v != nil {
 		return v, nil
 	}
-	return r.c.GetChunk(r.ctx, h)
+	return r.c.read(r.ctx, h, nil)
 }
 
-func (c *Client) commitVerified(h aether.Hash32) bool {
+func (c *ObjectVerifier) commitVerified(h Hash) bool {
 	if !c.verifyMu.TryLock() {
 		return false
 	}
@@ -190,27 +200,27 @@ func (c *Client) commitVerified(h aether.Hash32) bool {
 	return c.verified.CommitVerified(h)
 }
 
-func (r objectReader) prefetch(head aether.Hash32, limit int64) error {
+func (r objectReader) prefetch(head Hash, limit int64) error {
 	if r.c.commitVerified(head) {
 		return r.ctx.Err()
 	}
-	budget := &prefetchBudget{remaining: limit}
-	frontier := []aether.Hash32{head}
-	seen := map[aether.Hash32]bool{head: true}
-	tableNodes := map[aether.Hash32]bool{}
+	budget := &PrefetchBudget{remaining: limit}
+	frontier := []Hash{head}
+	seen := map[Hash]bool{head: true}
+	tableNodes := map[Hash]bool{}
 	for len(frontier) > 0 {
-		var next []aether.Hash32
-		for batch := range slices.Chunk(frontier, r.c.cfg.HeadConcurrency) {
+		var next []Hash
+		for batch := range slices.Chunk(frontier, r.c.concurrency) {
 			out := make([]chunk.View, len(batch))
-			err := protocol.Parallel(r.ctx, len(batch), r.c.cfg.HeadConcurrency, func(ctx context.Context, i int) error {
+			err := Parallel(r.ctx, len(batch), r.c.concurrency, func(ctx context.Context, i int) error {
 				h := batch[i]
-				if p := r.c.putCache.get(h); p != nil {
+				if p := r.c.Chunks.get(h); p != nil {
 					if budget.reserve(int64(len(p))) {
 						out[i] = p
 					}
 					return nil
 				}
-				p, err := r.c.getChunk(ctx, h, budget)
+				p, err := r.c.read(ctx, h, budget)
 				out[i] = p
 				return err
 			})
@@ -224,7 +234,7 @@ func (r objectReader) prefetch(head aether.Hash32, limit int64) error {
 					continue
 				}
 				h := batch[i]
-				r.prefetched[h] = p
+				r.Prefetched[h] = p
 				for e, child := range p.Edges(h) {
 					if e.Role == chunk.TableRole || e.Role == chunk.ChildRole && tableNodes[h] {
 						tableNodes[child] = true
@@ -252,20 +262,46 @@ func (r objectReader) prefetch(head aether.Hash32, limit int64) error {
 	return nil
 }
 
-func (c *Client) verifyCandidate(ctx context.Context, expected *aether.Hash32, next aether.Hash32) error {
-	r := objectReader{ctx, c, make(map[aether.Hash32]chunk.View)}
-	if err := r.prefetch(next, prefetchBytes); err != nil {
+func (c *ObjectVerifier) Prefetch(ctx context.Context, next Hash, limit int64) (objectReader, error) {
+	r := objectReader{ctx, c, make(map[Hash]chunk.View)}
+	return r, r.prefetch(next, limit)
+}
+
+func (c *ObjectVerifier) VerifyCandidate(ctx context.Context, expected *Hash, next Hash) error {
+	r, err := c.Prefetch(ctx, next, prefetchBytes)
+	if err != nil {
 		return err
 	}
 	c.verifyMu.Lock()
-	err := c.verified.Verify(r, next, nil)
+	err = c.verified.Verify(r, next, nil)
 	c.verifyMu.Unlock()
 	if err != nil || expected == nil {
 		return err
 	}
 	ok, err := graph.Ancestor(r, *expected, next)
 	if err == nil && !ok {
-		return aether.ErrCorruptChunk
+		return ErrCorrupt
+	}
+	return err
+}
+
+func ChunkKey(h Hash) string { s := Hex(h); return "chunks/" + s[:2] + "/" + s }
+
+func (c *ObjectVerifier) VerifyUpdate(ctx context.Context, store *ChunkStore, id Hash, branch string, cur RefState, u RefUpdate) error {
+	if u.NextCommit == nil {
+		return nil
+	}
+	var err error
+	if proof, ok := MatchVerifiedCAS(ctx, store, id, branch, cur, u); ok {
+		err = Parallel(ctx, len(proof.VerifyOnly), c.concurrency, func(ctx context.Context, i int) error {
+			_, err := c.read(ctx, proof.VerifyOnly[i], nil)
+			return err
+		})
+	} else {
+		err = c.VerifyCandidate(ctx, cur.Commit, *u.NextCommit)
+	}
+	if errors.Is(err, chunk.ErrCorrupt) {
+		return errors.Join(ErrCorrupt, err)
 	}
 	return err
 }

@@ -8,12 +8,10 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
-	"sync"
 	"time"
 
 	aether "github.com/mayahiro/aether-go"
 	"github.com/mayahiro/aether-go/internal/chunk"
-	"github.com/mayahiro/aether-go/internal/graph"
 	"github.com/mayahiro/aether-go/internal/protocol"
 )
 
@@ -50,10 +48,8 @@ type Client struct {
 	cfg      Config
 	endpoint url.URL
 	id       aether.Hash32
-	verifyMu sync.Mutex
-	verified *graph.Cache
+	verify   *protocol.ObjectVerifier
 	store    protocol.ChunkStore
-	putCache chunkCache
 }
 
 // NewClient configures a signed remote without performing network I/O.
@@ -76,7 +72,9 @@ func NewClient(c Config) (*Client, error) {
 	client := *c.HTTPClient
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	c.HTTPClient = &client
-	return &Client{cfg: c, endpoint: *u, id: protocol.ID(c.RemoteID, u.String()+"/"+c.Bucket+"/"+escape(c.Prefix, true)), verified: graph.NewCache()}, nil
+	clientStore := &Client{cfg: c, endpoint: *u, id: protocol.ID(c.RemoteID, u.String()+"/"+c.Bucket+"/"+escape(c.Prefix, true))}
+	clientStore.verify = protocol.NewObjectVerifier(c.HeadConcurrency, clientStore.getChunk)
+	return clientStore, nil
 }
 
 // ID identifies the bucket and prefix independent of credentials or addressing style.
@@ -127,7 +125,6 @@ func (c *Client) request(ctx context.Context, method, key string, p []byte, head
 		return req, nil
 	})
 }
-func chunkKey(h aether.Hash32) string { s := protocol.Hex(h); return "chunks/" + s[:2] + "/" + s }
 func (c *Client) bucket(ctx context.Context) error {
 	resp, err := c.request(ctx, "HEAD", "", nil, nil, true)
 	if err != nil {
@@ -148,7 +145,7 @@ func (c *Client) MissingChunks(ctx context.Context, hashes []aether.Hash32) ([]a
 	}
 	missing := make([]bool, len(ids))
 	err = protocol.Parallel(ctx, len(ids), c.cfg.HeadConcurrency, func(ctx context.Context, i int) error {
-		resp, err := c.request(ctx, "HEAD", chunkKey(ids[i]), nil, nil, true)
+		resp, err := c.request(ctx, "HEAD", protocol.ChunkKey(ids[i]), nil, nil, true)
 		if err != nil {
 			return err
 		}
@@ -184,17 +181,17 @@ func (c *Client) GetChunk(ctx context.Context, h aether.Hash32) ([]byte, error) 
 	return c.getChunk(ctx, h, nil)
 }
 
-func (c *Client) getChunk(ctx context.Context, h aether.Hash32, budget *prefetchBudget) ([]byte, error) {
+func (c *Client) getChunk(ctx context.Context, h aether.Hash32, budget *protocol.PrefetchBudget) ([]byte, error) {
 	if h == (aether.Hash32{}) {
 		return nil, aether.ErrCorruptChunk
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if budget != nil && budget.exhausted() {
+	if budget != nil && budget.Exhausted() {
 		return nil, nil
 	}
-	resp, err := c.request(ctx, "GET", chunkKey(h), nil, nil, true)
+	resp, err := c.request(ctx, "GET", protocol.ChunkKey(h), nil, nil, true)
 	if err != nil {
 		return nil, err
 	}
@@ -215,9 +212,9 @@ func (c *Client) getChunk(ctx context.Context, h aether.Hash32, budget *prefetch
 	if protocol.IsHintChunk(ctx) {
 		limit = chunk.MaxCommitBytes
 	}
-	p, err := readChunk(ctx, resp, h, limit, budget)
+	p, err := protocol.ReadChunk(ctx, resp, h, limit, budget)
 	if err == nil && p != nil && !protocol.IsHintChunk(ctx) {
-		c.putCache.add(h, p)
+		c.verify.Chunks.Add(h, p)
 	}
 	return p, err
 }
@@ -227,14 +224,14 @@ func (c *Client) PutChunk(ctx context.Context, h aether.Hash32, p []byte) error 
 	if err := protocol.ValidateChunk(h, p); err != nil {
 		return err
 	}
-	resp, err := c.request(ctx, "PUT", chunkKey(h), p, http.Header{"If-None-Match": {"*"}, "Content-Type": {"application/octet-stream"}}, true)
+	resp, err := c.request(ctx, "PUT", protocol.ChunkKey(h), p, http.Header{"If-None-Match": {"*"}, "Content-Type": {"application/octet-stream"}}, true)
 	if err != nil {
 		return err
 	}
 	protocol.DrainClose(resp.Body)
 	switch resp.StatusCode {
 	case 200, 201:
-		c.putCache.add(h, p)
+		c.verify.Chunks.Add(h, p)
 	case 409, 412:
 		if _, err := c.GetChunk(ctx, h); err != nil {
 			return err
@@ -310,21 +307,8 @@ func (c *Client) CompareAndSwapRef(ctx context.Context, branch string, u aether.
 	if cur.ETag != u.ExpectedETag {
 		return cur, &aether.RefConflictError{Current: cur}
 	}
-	if u.NextCommit != nil {
-		if proof, ok := protocol.MatchVerifiedCAS(ctx, &c.store, c.id, branch, cur, u); ok {
-			err = protocol.Parallel(ctx, len(proof.VerifyOnly), c.cfg.HeadConcurrency, func(ctx context.Context, i int) error {
-				_, err := c.GetChunk(ctx, proof.VerifyOnly[i])
-				return err
-			})
-		} else {
-			err = c.verifyCandidate(ctx, cur.Commit, *u.NextCommit)
-		}
-		if err != nil {
-			if errors.Is(err, chunk.ErrCorrupt) {
-				return zero, errors.Join(aether.ErrCorruptChunk, err)
-			}
-			return zero, err
-		}
+	if err := c.verify.VerifyUpdate(ctx, &c.store, c.id, branch, cur, u); err != nil {
+		return zero, err
 	}
 	headers := http.Header{"Content-Type": {"application/json"}}
 	if u.ExpectedETag == "" {

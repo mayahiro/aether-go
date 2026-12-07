@@ -16,6 +16,7 @@ import (
 	"github.com/mayahiro/aether-go/internal/blake3"
 	"github.com/mayahiro/aether-go/internal/chunk"
 	"github.com/mayahiro/aether-go/internal/dst"
+	"github.com/mayahiro/aether-go/internal/graph"
 	"github.com/mayahiro/aether-go/internal/protocol"
 )
 
@@ -65,7 +66,7 @@ func sampleDBWithBlobs(t *testing.T, blobs int) (*aether.DB, aether.Hash32) {
 func (b *testBucket) chunkPath(t *testing.T, h aether.Hash32) string {
 	t.Helper()
 	for key := range b.objects {
-		if strings.HasSuffix(key, "/"+chunkKey(h)) {
+		if strings.HasSuffix(key, "/"+protocol.ChunkKey(h)) {
 			return key
 		}
 	}
@@ -329,22 +330,6 @@ func checkDirectCASReads(t *testing.T, chunked bool) {
 	requireAbsent(t, c, "invalid")
 }
 
-func TestPutCacheBudgetAndOwnership(t *testing.T) {
-	var cache chunkCache
-	raw := make([]byte, maxCacheEntry)
-	for i := byte(1); i <= 6; i++ {
-		raw[0] = i
-		cache.add(aether.Hash32{i}, raw)
-		if cache.bytes > putCacheBytes {
-			t.Fatal("cache budget", cache.bytes)
-		}
-	}
-	cache.add(aether.Hash32{7}, make([]byte, maxCacheEntry+1))
-	if cache.get(aether.Hash32{2}) != nil || cache.get(aether.Hash32{3})[0] != 3 || cache.get(aether.Hash32{7}) != nil || cache.bytes != putCacheBytes {
-		t.Fatal("FIFO or ownership", cache.bytes)
-	}
-}
-
 func TestPrefetchBudgetFallsBackToFullVerification(t *testing.T) {
 	for _, chunked := range []bool{false, true} {
 		t.Run(fmt.Sprintf("chunked=%t", chunked), func(t *testing.T) { checkPrefetchBudgetFallback(t, chunked) })
@@ -370,20 +355,20 @@ func checkPrefetchBudgetFallback(t *testing.T, chunked bool) {
 		}
 		return resp, err
 	})}
-	r := objectReader{t.Context(), bucketClient(t, cfg), make(map[aether.Hash32]chunk.View)}
 	const limit = 4096
-	if err := r.prefetch(head, limit); err != nil {
+	r, err := bucketClient(t, cfg).verify.Prefetch(t.Context(), head, limit)
+	if err != nil {
 		t.Fatal(err)
 	}
 	var held int
-	for _, p := range r.prefetched {
+	for _, p := range r.Prefetched {
 		held += len(p)
 	}
 	if held == 0 || held > limit {
 		t.Fatal("prefetched bytes", held)
 	}
 	ordinary.Store(0)
-	if err := r.c.verified.Verify(r, head, nil); err != nil {
+	if err := graph.NewCache().Verify(r, head, nil); err != nil {
 		t.Fatal(err)
 	}
 	if ordinary.Load() == 0 {

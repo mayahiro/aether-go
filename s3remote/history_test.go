@@ -71,12 +71,12 @@ func historyPayload(head aether.Hash32, ancestors ...aether.Hash32) []byte {
 func TestHistoryHintEncoding(t *testing.T) {
 	head, a, b := aether.Hash32{1}, aether.Hash32{2}, aether.Hash32{3}
 	good := historyPayload(head, a, b)
-	got, ok := decodeHint(good, head)
+	got, ok := protocol.DecodeHint(good, head)
 	if !ok || !slices.Equal(got, []aether.Hash32{a, b}) {
 		t.Fatal(got, ok)
 	}
 	for _, bad := range [][]byte{nil, good[:37], good[:len(good)-1], append(bytes.Clone(good), 0), append([]byte("AHN2"), good[4:]...), historyPayload(a, b), historyPayload(head), historyPayload(head, head), historyPayload(head, a, a), historyPayload(head, aether.Hash32{}), historyPayload(head, make([]aether.Hash32, protocol.MaxHintAncestors+1)...)} {
-		if _, ok := decodeHint(bad, head); ok {
+		if _, ok := protocol.DecodeHint(bad, head); ok {
 			t.Fatal("accepted invalid hint", len(bad))
 		}
 	}
@@ -177,7 +177,7 @@ func TestHistoryHintPull(t *testing.T) {
 				path := r.URL.Path
 				if strings.Contains(path, "/hints/") {
 					hints.Add(1)
-					if !strings.HasSuffix(path, hintKey(history[len(history)-1])) {
+					if !strings.HasSuffix(path, protocol.HintKey(history[len(history)-1])) {
 						t.Error("wrong hint key", path)
 					}
 				}
@@ -305,7 +305,7 @@ func TestUnreachableHintObjectsStayOutOfStore(t *testing.T) {
 		if r.Method == "GET" && strings.Contains(path, "/hints/") {
 			return historyResponse(200, historyPayload(head, unreachable...)), nil
 		}
-		if r.Method == "GET" && strings.HasSuffix(path, chunkKey(history[7])) {
+		if r.Method == "GET" && strings.HasSuffix(path, protocol.ChunkKey(history[7])) {
 			select {
 			case <-all:
 			case <-r.Context().Done():
@@ -315,7 +315,7 @@ func TestUnreachableHintObjectsStayOutOfStore(t *testing.T) {
 		resp, err := base.RoundTrip(r)
 		if r.Method == "GET" {
 			for _, h := range unreachable {
-				if strings.HasSuffix(path, chunkKey(h)) && fakeGets.Add(1) == 3 {
+				if strings.HasSuffix(path, protocol.ChunkKey(h)) && fakeGets.Add(1) == 3 {
 					close(all)
 				}
 			}

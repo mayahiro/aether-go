@@ -2,6 +2,7 @@ package protocol
 
 import (
 	"context"
+	"encoding/binary"
 	"sync/atomic"
 	"time"
 )
@@ -48,4 +49,46 @@ func HintChunkContext(ctx context.Context) context.Context {
 
 func IsHintChunk(ctx context.Context) bool {
 	return ctx.Value(hintChunkKey{}) == true
+}
+
+const HintHeaderBytes = 38
+
+func HintKey(head Hash) string {
+	h := Hex(head)
+	return "hints/" + h[:2] + "/" + h
+}
+
+func EncodeHint(head Hash, ancestors []Hash) []byte {
+	if len(ancestors) < MinHintAncestors || len(ancestors) > MaxHintAncestors {
+		return nil
+	}
+	p := make([]byte, HintHeaderBytes, HintHeaderBytes+32*len(ancestors))
+	copy(p, "AHN1")
+	copy(p[4:], head[:])
+	binary.BigEndian.PutUint16(p[36:], uint16(len(ancestors)))
+	for _, h := range ancestors {
+		p = append(p, h[:]...)
+	}
+	return p
+}
+
+func DecodeHint(p []byte, head Hash) ([]Hash, bool) {
+	if len(p) < HintHeaderBytes || string(p[:4]) != "AHN1" || Hash(p[4:36]) != head {
+		return nil, false
+	}
+	n := int(binary.BigEndian.Uint16(p[36:]))
+	if n == 0 || n > MaxHintAncestors || len(p) != HintHeaderBytes+32*n {
+		return nil, false
+	}
+	seen := map[Hash]bool{head: true, {}: true}
+	out := make([]Hash, 0, n)
+	for i := range n {
+		h := Hash(p[HintHeaderBytes+32*i:])
+		if seen[h] {
+			return nil, false
+		}
+		seen[h] = true
+		out = append(out, h)
+	}
+	return out, true
 }
