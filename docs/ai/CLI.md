@@ -25,9 +25,10 @@ aetherctl <command> [action] [flags] <db>
    - `[read-only, no lock]`: run only on a quiescent DB or a consistent copy; preserves DB, `.derived`, and `.cidx` (including uncommitted tails).
    - `[writes, locks db]`: requires an existing DB and takes its exclusive OS writer lock (`already_open` if a writer holds it).
    - `[writes, locks db, may create db]`: only `sync pull` can create a missing `<db>` (after validating the remote).
-4. **Credentials come from environment variables only** (never pass tokens or keys in flags or URLs):
-   - HTTP CAS: `AETHER_REMOTE_TOKEN` (Bearer token)
-   - S3 / Cloudflare R2: `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` (optional), `AWS_ENDPOINT_URL`, `AWS_REGION` (**Cloudflare R2 requires `AWS_REGION=auto`**)
+4. **Credentials come from environment variables or ADC only** (never pass tokens or keys in flags or URLs; env vars are resolved strictly per remote scheme):
+   - HTTP CAS (`https://...`): `AETHER_REMOTE_TOKEN` (Bearer token)
+   - S3 / Cloudflare R2 (`s3://bucket/prefix`): `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` (optional), `AWS_ENDPOINT_URL`, `AWS_REGION` (**Cloudflare R2 requires `AWS_REGION=auto`**)
+   - Google Cloud Storage (`gs://bucket/prefix`): `AETHER_GCS_TOKEN` (static Bearer token), or standard ADC (`GOOGLE_APPLICATION_CREDENTIALS`, local `gcloud` ADC, Cloud Run/GCE metadata server). `STORAGE_EMULATOR_HOST` selects an anonymous GCS emulator when `--endpoint` is omitted. `gs://` never reads `AWS_*` variables, and `s3://` never reads `AETHER_GCS_TOKEN`.
 5. **Reference syntax (`<ref>`)**: branch name or 64-char hex commit digest. Use `branch:<name>` or `commit:<hex>` when ambiguous.
 
 ### Exit Codes and Mechanical Recovery (`--json`)
@@ -69,9 +70,9 @@ aetherctl <command> [action] [flags] <db>
 | `index clean` | `[writes, locks db]` | — | `removed` |
 | `derived rebuild` | `[writes, locks db]` | `--table` (req), `--at`, `--kind` (`all\|columnar\|fts\|vector`), `--definition` (req unless `columnar`), `--model` | `table`, `commit` |
 | `derived clean` | `[writes, locks db]` | `--table`, `--at`, `--definition` | `table` (omit `--table` to remove whole `.derived`; succeeds if absent) |
-| `sync status` | `[read-only, no lock]` | `--remote` (req), `--branch`, `--endpoint`, `--region` | `local_head`, `remote_head`, `ahead`, `behind`, `boundaries`, `pending_cas`, optional `reason` |
-| `sync push` | `[writes, locks db]` | `--remote` (req), `--branch`, `--endpoint`, `--region`, `--concurrency` | `branch`, `local_head`, `operation_id` |
-| `sync pull` | `[writes, locks db, may create db]` | `--remote` (req), `--branch`, `--endpoint`, `--region`, `--concurrency`, `--preserve-history-boundaries`, `--partial` | `branch`, `local_head`, `operation_id` |
+| `sync status` | `[read-only, no lock]` | `--remote` (req: `https://`, `s3://`, or `gs://`), `--branch`, `--endpoint`, `--region` (`s3://` only) | `local_head`, `remote_head`, `ahead`, `behind`, `boundaries`, `pending_cas`, optional `reason` |
+| `sync push` | `[writes, locks db]` | `--remote` (req), `--branch`, `--endpoint`, `--region` (`s3://` only), `--concurrency` | `branch`, `local_head`, `operation_id` |
+| `sync pull` | `[writes, locks db, may create db]` | `--remote` (req), `--branch`, `--endpoint`, `--region` (`s3://` only), `--concurrency`, `--preserve-history-boundaries`, `--partial` | `branch`, `local_head`, `operation_id` |
 
 ### Interpreting `inspect` -> `chunk_index`
 
@@ -103,13 +104,19 @@ aetherctl verify --strict --no-history-cut --verify-indexes --json data.db
 AWS_REGION=auto AWS_ENDPOINT_URL=https://<account>.r2.cloudflarestorage.com \
   aetherctl sync pull --remote s3://my-bucket/prefix --preserve-history-boundaries --json release.db
 
-# 6. Compare local and remote heads before pushing
+# 6. Compare local and remote heads before pushing (S3 / R2)
 aetherctl sync status --remote s3://my-bucket/prefix --json data.db
 aetherctl sync push --remote s3://my-bucket/prefix --concurrency 16 --json data.db
+
+# 7. Sync with Google Cloud Storage (uses ADC or AETHER_GCS_TOKEN; set STORAGE_EMULATOR_HOST for a local emulator)
+aetherctl sync status --remote gs://my-bucket/prefix --json data.db
+aetherctl sync pull --remote gs://my-bucket/prefix --preserve-history-boundaries --json release.db
 ```
 
 ### Common `aetherctl` Pitfalls
 
+- Passing `--region` with a `gs://` remote -> exit `2` (`--region` is only valid for `s3://`).
+- Passing a plaintext `http://` `--endpoint` with a `gs://` remote -> rejected (Bearer auth requires `https://`; omit `--endpoint` and set `STORAGE_EMULATOR_HOST` for an anonymous local emulator).
 - Passing `--partial` to `sync push` or `sync status` -> exit `2` (`--partial` is `sync pull`-only).
 - Passing `--preserve-history-boundaries` to `sync push` or `sync status` -> exit `2` (`sync pull`-only).
 - Passing `--keep-all` together with `--keep-last` or `--keep-duration` -> exit `2`.

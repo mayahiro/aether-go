@@ -157,6 +157,35 @@ func TestADCRoutesAndSecretErrors(t *testing.T) {
 	checkErr(1)
 }
 
+func TestADCWithoutHome(t *testing.T) {
+	missing := adcEnv(t)
+	t.Setenv("CLOUDSDK_CONFIG", "")
+	t.Setenv("HOME", "")
+	t.Setenv("USERPROFILE", "")
+	t.Setenv("home", "")
+	if _, err := os.UserHomeDir(); err == nil {
+		t.Skip("this platform supplies a home directory without an environment variable")
+	}
+	var calls atomic.Int32
+	client := &http.Client{Transport: transport(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host != "169.254.169.254" || r.Header.Get("Metadata-Flavor") != "Google" {
+			t.Error("unexpected metadata request")
+		}
+		calls.Add(1)
+		return response(200, `{"access_token":"instance","expires_in":3600}`), nil
+	})}
+	token := func() (string, error) {
+		return DefaultTokenSource(WithTokenHTTPClient(client))(t.Context())
+	}
+	if got, err := token(); got != "instance" || err != nil || calls.Load() != 1 {
+		t.Fatal(got, err, calls.Load())
+	}
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", missing)
+	if _, err := token(); err == nil || calls.Load() != 1 {
+		t.Fatal("explicit credentials", err, calls.Load())
+	}
+}
+
 type observedWaiter struct {
 	context.Context
 	once    sync.Once

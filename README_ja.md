@@ -1,6 +1,6 @@
 # AetherDB for Go
 
-AetherDB は Go 1.26 以降の標準ライブラリだけで動作する、単一ファイル型の組み込みデータベースです。バイト列 KV と構造化テーブル、永続ブランチ、過去コミットの Snapshot、更新と並行する読み取り、3 方向マージ、履歴保持付きコンパクション、リモート CAS 同期（HTTP および S3 / Cloudflare R2）、宣言的セカンダリ索引、任意の可搬チャンク索引、ローカル集計・日本語全文検索・ベクトル検索を提供します
+AetherDB は Go 1.26 以降の標準ライブラリだけで動作する、単一ファイル型の組み込みデータベースです。バイト列 KV と構造化テーブル、永続ブランチ、過去コミットの Snapshot、更新と並行する読み取り、3 方向マージ、履歴保持付きコンパクション、リモート CAS 同期（HTTP、S3 / Cloudflare R2、Google Cloud Storage）、宣言的セカンダリ索引、任意の可搬チャンク索引、ローカル集計・日本語全文検索・ベクトル検索を提供します
 
 - **英語概要**: [README.md](README.md)
 - **AI エージェント向け英語ガイド**: [docs/ai/INDEX.md](docs/ai/INDEX.md) · [実装と誤用防止ガイド](docs/ai/USAGE.md) · [CLI リファレンス](docs/ai/CLI.md)
@@ -53,13 +53,14 @@ AetherDB は Go 1.26 以降の標準ライブラリだけで動作する、単�
 - **同期・サイズ費用のトレードオフ**: セカンダリ索引は `TableRoot` Prolly Tree を共有します。時系列順キー（`published_at DESC` 等）への追記は末尾付近の少数 Leaf のみ更新するため差分同期が軽い一方、**UUID・外部 ID・URL・ハッシュ等の分散キーに対する索引は変更行ごとに別 Leaf を書き換えるため、1 本あたりの日次 push/pull 要求数とスナップショットサイズが大きく増えます**。分散キー索引はオンライン索引検索や `UNIQUE` 強制が本当に必要な列だけに絞ってください
 - **`UNIQUE` 制約違反と値の入れ替え**: `WriteCollection.Put`（生成コード `Put<T>` 含む）および `aether.EnsureIndexes`、`RegisterSchemaWithIndexes`、`MigrateSchemaWithIndexes`、生成コード `RegisterSchema` / `MigrateSchema` は `ErrUniqueViolation` をラップした `*aether.UniqueViolationError` を返します。`errors.As` で `TableID`・`IndexID` と独立コピー済みの `Key`・`ExistingKey` を取得できます（`Error()` と `json.Marshal` には両主キーを含めません）。同一トランザクション内の遅延検査はなく書き込みごとに即時検証されるため、2 行間で一意値を入れ替える場合は移動対象行を先に `Delete` してから `Put` してください
 
-## リモート同期（`httpcas` / `s3remote`）と競合管理
+## リモート同期（`httpcas` / `s3remote` / `gcsremote`）と競合管理
 
 `Push`、`Pull`、`Sync` は `Remote` とブランチ履歴を同期します。`Remote.GetRef` が返す公開済みコミットは、全祖先コミット・スキーマ・木・Blob を含む完全かつ不変な閉包がリモートに存在する契約です
 
-- **標準リモート**: `httpcas` は HTTP CAS クライアントと Handler を提供します。`s3remote` は静的認証情報または更新コールバックで S3 と Cloudflare R2 に署名します（R2 の署名リージョンは `auto`）。プレフィックス配下の `chunks/` と `refs/` の一覧・読み書き権限を付与し、参照チャンクは履歴保持期間中そのまま維持してください。任意の `hints/` オブジェクトは長い Pull を高速化し、不在や権限拒否時でも同期は継続します
-- **取得モードと並列度**: 既定は全履歴取得で、`SyncOptions{Mode: SyncPartial}` で部分取得を選べます（再オープン時に `Options.Remote` を渡して遅延取得を継続、`FlushCache` または正常 `Close` で永続化）。チャンク転送の既定並列度は 16 です（`SyncOptions.Concurrency` / `--concurrency`、1 で直列。S3 のプローブと公開時読取は `s3remote.Config.HeadConcurrency`）。圧縮済みコピーからの差分追従には `PreserveHistoryBoundaries: true`（CLI: `aetherctl sync pull --preserve-history-boundaries`）を指定し、マージに必要な祖先が境界を越えると `ErrHistoryBoundary` が返ります
+- **標準リモート**: `httpcas` は HTTP CAS クライアントと Handler を提供します。`s3remote` は静的認証情報または更新コールバックで S3 と Cloudflare R2 に署名します（R2 の署名リージョンは `auto`）。`gcsremote` は Google Cloud Storage JSON API と `ifGenerationMatch` による世代条件付き更新、標準ライブラリ 4 経路 ADC（`DefaultTokenSource`: `AETHER_GCS_TOKEN`、`GOOGLE_APPLICATION_CREDENTIALS`、ローカル `gcloud` ADC、Cloud Run / GCE メタデータサーバー）、HTTPS 限定 Bearer 認証（平文 `http://` は `STORAGE_EMULATOR_HOST` 等の無認証エミュレータ専用）、およびテナント間で認証と HTTP 接続を共有しつつ検証状態を分離する `Client.Sub(prefix)` を提供します。プレフィックス配下の `chunks/` と `refs/` に必要な権限を付与し（GCS の読み手は `storage.buckets.get` 不要で `roles/storage.objectViewer` のみ、書き手は `refs/` に `objects.{get,list,create,delete}`、`chunks/` と `hints/` に削除なしの `objects.{get,list,create}`、簡易構成なら `roles/storage.objectUser`）、参照チャンクは履歴保持期間中そのまま維持してください。任意の `hints/` オブジェクトは長い Pull を高速化し、不在や権限拒否時でも同期は継続します
+- **取得モードと並列度**: 既定は全履歴取得で、`SyncOptions{Mode: SyncPartial}` で部分取得を選べます（再オープン時に `Options.Remote` を渡して遅延取得を継続、`FlushCache` または正常 `Close` で永続化）。チャンク転送の既定並列度は 16 です（`SyncOptions.Concurrency` / `--concurrency`、1 で直列。オブジェクトストアのプローブと公開時読取は `s3remote.Config.HeadConcurrency` および `gcsremote.Config.HeadConcurrency`）。圧縮済みコピーからの差分追従には `PreserveHistoryBoundaries: true`（CLI: `aetherctl sync pull --preserve-history-boundaries`）を指定し、マージに必要な祖先が境界を越えると `ErrHistoryBoundary` が返ります
 - **複数書き手と競合の寿命**: 単一親の線形 fast-forward `Push` は履歴長に依らず新規コミット数に比例（1 コミット追加で `O(1)`）して動作し、分岐マージでもリモート既知祖先と境界祖先から未変更サブツリー・Blob を枝刈りします。それでも不要なマージコミットや一意競合を避けるため、複数書き手運用では書き込み前に `Pull` してから更新・`Push`（または `Sync`）することを推奨します。競合先端は `DB.Conflicts` で参照し `ResolveConflict` で明示解決できます。`DB.Merge` 単体では `Tag 04` は削除されず、後続の同期（`Pull`・`Push`・`Sync`）または `ResolveConflict` 完了時に **`LocalHead` と `RemoteHead` の両方** がブランチ先端の祖先となった記録が自動整理されます。`ErrSyncOutcomeUnknown` は同じリモート ID とブランチで再試行してください
+- **実運用パターンの実装例**: 競合検出テスト付きの実装例を `examples/catalog_release`（不変リリース配布とマニフェスト CAS、所有コピー型および参照カウント付き `VerifyLazy` 無停止切替、別作業ファイルでの差分 `Pull`）、`examples/multitenant_partial`（認可済みテナント分離、`Client.Sub` による認証・接続共有、リモート反映確認後の応答、安全な LRU 退避）、`examples/multiwriter_conflicts`（遅れた書き手の自動マージ、修正コミットによる自動整理、明示解決、未解決競合を漏らさない配布出力）に同梱しています
 
 ## 分析と検索
 
@@ -69,7 +70,7 @@ AetherDB は Go 1.26 以降の標準ライブラリだけで動作する、単�
 
 運用 CLI は `aetherctl <command> [action] [flags] <db>` の形式で、`inspect`、`verify`、`branches`、`log`、`diff`、`export`、`snapshot`、`compact`、`index build/clean`、`derived rebuild/clean`、`sync status/push/pull` を提供します
 
-- **すべてのフラグは必ず `<db>` の前に指定** し、HTTP / S3 の資格情報は環境変数のみから渡します（`AETHER_REMOTE_TOKEN`、`AWS_ACCESS_KEY_ID`、`AWS_SECRET_ACCESS_KEY`、`AWS_SESSION_TOKEN`、`AWS_ENDPOINT_URL`、`AWS_REGION`）
+- **すべてのフラグは必ず `<db>` の前に指定** し、リモート資格情報は環境変数または ADC のみから渡します（HTTP: `AETHER_REMOTE_TOKEN`、S3 / R2: `AWS_ACCESS_KEY_ID`・`AWS_SECRET_ACCESS_KEY`・`AWS_SESSION_TOKEN`・`AWS_ENDPOINT_URL`・`AWS_REGION`、GCS `gs://`: `AETHER_GCS_TOKEN`・`GOOGLE_APPLICATION_CREDENTIALS`・ローカル `gcloud` ADC・Cloud Run / GCE メタデータサーバー・無認証エミュレータ用 `STORAGE_EMULATOR_HOST`）
 - 読み取り系コマンドは書き手を停止した DB または整合コピーに対して実行してください。未確定末尾を含む DB・`.derived`・`.cidx` をすべて保持します。全体の `derived clean` は `.derived` 不在でも成功し、テーブル単位削除では対象コミットに未識別索引がある場合に `--definition` が必要です
 - `verify --strict` は `missing_count == 0` を要求して履歴切断を許容し、`verify --no-history-cut` は `history_cut_count == 0` を要求します。両方を要求するには `aetherctl verify --strict --no-history-cut --json data.db` を使います
 - 終了コードは成功 `0`、実行失敗 `1`、引数エラー `2`、検証条件不一致 `3`（stdout に `error.kind = "incomplete_closure"`、両件数、境界一覧を出力）です。`--json` 指定時は stdout に 1 個の JSON エンベロープのみ出力し stderr は空になります

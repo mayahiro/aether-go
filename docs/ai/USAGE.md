@@ -108,7 +108,7 @@ An optional portable chunk index sidecar (`<db>.cidx`) maps each committed chunk
 
 ### Remote Contract and Efficient Uploads
 
-- **Closure invariant (`aether.Remote`)**: Any commit returned by `Remote.GetRef` must have a complete, immutable closure in the remote store (all ancestor commits, schemas, data/table trees, and blobs). Never expire or delete referenced `chunks/` objects. Optional S3/R2 `hints/` objects may be expired via bucket lifecycle rules safely.
+- **Closure invariant (`aether.Remote`)**: Any commit returned by `Remote.GetRef` must have a complete, immutable closure in the remote store (all ancestor commits, schemas, data/table trees, and blobs). Never expire or delete referenced `chunks/` objects. Optional S3/R2/GCS `hints/` objects may be expired via bucket lifecycle rules safely.
 - **Cloudflare R2 configuration**: Set `s3remote.Config.Region = "auto"` (CLI: `AWS_REGION=auto`) and set `PathStyle: true` with your R2 endpoint URL.
 - **Multi-writer workflow**:
   - Single-parent linear fast-forward `Push` runs in `O(new commits)` without walking old history.
@@ -140,6 +140,42 @@ An optional portable chunk index sidecar (`<db>.cidx`) maps each committed chunk
   1. Download a single `ExportSnapshot(KeepLastCommits: 1)` release file directly to disk on cold start (avoid buffering the whole file in Go heap).
   2. Follow incremental updates with `SyncOptions{PreserveHistoryBoundaries: true}` (CLI: `aetherctl sync pull --preserve-history-boundaries`) so full `Pull`/`Sync` does not re-download trimmed history.
   3. On memory-backed `/tmp` (tmpfs, no swap), delete superseded release files immediately after swapping readers and closing old snapshots, and cap `GOMEMLIMIT` below `container_memory_limit - max_tmpfs_bytes - os_headroom` because Go's GC does not account for tmpfs file usage.
+
+---
+
+## Google Cloud Storage (`gcsremote`) and Reference Patterns
+
+`github.com/mayahiro/aether-go/gcsremote` implements `aether.Remote` directly over the GCS JSON API (`/download/storage/v1/...`, `/storage/v1/...`, `/upload/storage/v1/...`) using `ifGenerationMatch` conditional writes and zero external dependencies.
+
+### Authentication (`DefaultTokenSource`) and Transport Security
+
+- **4-step standard-library ADC chain** (`gcsremote.DefaultTokenSource()`):
+  1. `AETHER_GCS_TOKEN` — static Bearer token (whitespace-trimmed; control characters rejected).
+  2. `GOOGLE_APPLICATION_CREDENTIALS` — supports `"type": "service_account"` (RS256 JWT, PKCS#8 and PKCS#1 PEM) and `"type": "authorized_user"`. Missing, unreadable, or unsupported credential files return an explicit error without falling through. OAuth `token_uri` is restricted to official Google HTTPS token endpoints.
+  3. Local `gcloud` ADC file — `$CLOUDSDK_CONFIG/application_default_credentials.json` or `$HOME/.config/gcloud/application_default_credentials.json`. If the file does not exist or `$HOME` is unset (such as `FROM scratch` containers on Cloud Run), resolution proceeds directly to step 4.
+  4. Cloud Run / GCE metadata server — `http://169.254.169.254` (or validated `GCE_METADATA_HOST`) with `Metadata-Flavor: Google`, using a direct transport with HTTP proxies disabled.
+- **Singleflight refresh & cancellation**: Concurrent callers share one bounded token exchange (5s metadata / 15s OAuth2) via a completion channel; a waiter whose `ctx` cancels returns `ctx.Err()` immediately without aborting other callers. For custom auth schemes (e.g. Workload Identity Federation), supply `Config.TokenSource`.
+- **Strict HTTPS boundary**: Authenticated requests (`Authorization: Bearer`) strictly require `https://` regardless of `TokenSource` origin. Plaintext `http://` is permitted **only** for anonymous custom/emulator endpoints (`Anonymous: true` or `Endpoint == ""` with `STORAGE_EMULATOR_HOST` and `TokenSource == nil`). `Anonymous: true` against `storage.googleapis.com` is rejected, and HTTP redirects are always disabled.
+- **Multi-tenant client sharing (`Client.Sub`)**: Construct one root `*gcsremote.Client` and derive per-tenant clients with `root.Sub("tenants/" + safeID)`. Child clients share the root's `TokenSource` and `*http.Client` connection pool while keeping independent `RemoteID`, verification cache, and CAS receipt state.
+
+### Minimal GCS IAM Permissions
+
+`gcsremote` checks 404 errors using `objects.list` scoped to `prefix` (`storage.objects.list`) and **never** calls `storage.buckets.get`.
+
+| Role | Recommended Minimal Permissions | Notes |
+| --- | --- | --- |
+| Reader SA | `roles/storage.objectViewer` (`storage.objects.get`, `storage.objects.list`) on the bucket or managed folder prefix | Works secretlessly via Cloud Run metadata ADC |
+| Writer SA (least privilege) | `refs/`: `storage.objects.{get,list,create,delete}`<br>`chunks/`, `hints/`: `storage.objects.{get,list,create}` (no `delete`) | GCS requires `storage.objects.delete` to overwrite an existing `refs/` object even with `ifGenerationMatch`; withholding `delete` on `chunks/` protects immutable history. Simple alternative: `roles/storage.objectUser` |
+
+### Tested Reference Patterns (`examples/`)
+
+Use the race-tested packages under `examples/` as starting templates instead of inventing ad-hoc orchestration:
+
+| Pattern Package | Target Workload | Key Invariants Demonstrated |
+| --- | --- | --- |
+| [`examples/catalog_release`](../../examples/catalog_release) | Public catalog distribution + zero-downtime reader swap on Cloud Run | Pins manifest expected generation before `Pull`/`Update`/`Push`, verifies exported `main` head matches pushed commit, uploads immutable `releases/<commit>.aether` + `.cidx` (`ifGenerationMatch=0`), and atomically swaps `releases/manifest.json` via CAS. Readers show both `MemoryCatalog` (owned `Copy`/clone on `VerifyOnOpen`) and `DiskCatalog` (refcounted `VerifyLazy` swap + separate-copy delta `Pull` matched to manifest commit) |
+| [`examples/multitenant_partial`](../../examples/multitenant_partial) | Per-tenant databases on ephemeral `/tmp` with bounded open handles | Validates authorized `tenantID` to a single safe path segment, shares GCS auth and connections via `GCSRemotes` (`Client.Sub`), acknowledges `Put` only after remote `Sync` confirmation, uses fast-forward `Pull` for confirmed reads so transient read errors stay evictable, and blocks LRU eviction while users > 0, unconfirmed writes, recovery-needed DBs, or pending `Tag 05` CAS intents exist |
+| [`examples/multiwriter_conflicts`](../../examples/multiwriter_conflicts) | Multiple concurrent writers with conflict detection and resolution | Demonstrates delayed-writer auto-merge, `Sync` + `DB.Conflicts`, `Repair` (corrective commit + re-`Sync` auto-pruning `Tag 04`), explicit `ResolveConflict`, and `ExportSnapshot(KeepLastCommits: 1)` excluding unresolved `Tag 04` while writer `Compact` protects it |
 
 ---
 

@@ -187,6 +187,21 @@ func TestConfigurationAndInvalidChunk(t *testing.T) {
 	}
 }
 
+func TestSubStoreIsolation(t *testing.T) {
+	root := testClient(t, Config{Endpoint: "https://storage.test", Bucket: "b", Prefix: "/base/", RemoteID: a.Hash32{42}})
+	first, second := root.Sub("/tenants/a/"), root.Sub("tenants/b")
+	canonical := testClient(t, Config{Endpoint: "https://storage.test", Bucket: "b", Prefix: "base/tenants/a"})
+	if first.ID() != canonical.ID() || first.ID() == second.ID() || first.ID() == root.ID() || first.cfg.Prefix != "base/tenants/a" {
+		t.Fatal("child store identity or prefix")
+	}
+	if root.Sub("/") != root || root.Sub("tenants").Sub("a").ID() != first.ID() {
+		t.Fatal("relative prefix")
+	}
+	if first.cfg.HTTPClient != root.cfg.HTTPClient || second.cfg.HTTPClient != first.cfg.HTTPClient || first.verify == second.verify || first.verify == root.verify || &first.store == &second.store {
+		t.Fatal("transport or verification scope")
+	}
+}
+
 func TestRefGenerationAndPreconditions(t *testing.T) {
 	v1, v2 := fmt.Sprintf("%032x", 1), fmt.Sprintf("%032x", 2)
 	state := func(v string) string { return fmt.Sprintf(`{"commit":null,"version":%q}`, v) }

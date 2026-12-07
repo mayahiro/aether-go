@@ -150,8 +150,8 @@ func (o tokenOptions) resolve(ctx context.Context) (string, time.Duration, error
 		dir := os.Getenv("CLOUDSDK_CONFIG")
 		if dir == "" {
 			home, err := os.UserHomeDir()
-			if err != nil {
-				return "", 0, errCredentials
+			if err != nil || home == "" {
+				return o.instanceToken(ctx)
 			}
 			dir = filepath.Join(home, ".config", "gcloud")
 		}

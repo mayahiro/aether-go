@@ -103,10 +103,28 @@ func NewClient(c Config) (*Client, error) {
 	}
 	c.HTTPClient = noRedirect(c.HTTPClient)
 	c.Prefix = strings.Trim(c.Prefix, "/")
-	id := protocol.ID(c.RemoteID, "gcs:"+u.String()+"/"+c.Bucket+"/"+url.PathEscape(c.Prefix))
-	client := &Client{cfg: c, endpoint: *u, id: id}
+	return newStore(c, *u), nil
+}
+
+func newStore(c Config, endpoint url.URL) *Client {
+	id := protocol.ID(c.RemoteID, "gcs:"+endpoint.String()+"/"+c.Bucket+"/"+url.PathEscape(c.Prefix))
+	client := &Client{cfg: c, endpoint: endpoint, id: id}
 	client.verify = protocol.NewObjectVerifier(c.HeadConcurrency, client.getChunk)
-	return client, nil
+	return client
+}
+
+// Sub returns the store under a relative object prefix, sharing credentials and
+// HTTP connections. Slashes at either end are ignored. An empty prefix returns c.
+// Each child derives its ID from its full location and keeps its own verification state.
+func (c *Client) Sub(prefix string) *Client {
+	prefix = strings.Trim(prefix, "/")
+	if prefix == "" {
+		return c
+	}
+	cfg := c.cfg
+	cfg.Prefix = c.object(prefix)
+	cfg.RemoteID = aether.Hash32{}
+	return newStore(cfg, c.endpoint)
 }
 
 // ID identifies the store independently of its credentials.

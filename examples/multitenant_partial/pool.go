@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"strings"
 	"sync"
 
 	a "github.com/mayahiro/aether-go"
@@ -24,16 +23,15 @@ var ErrCapacity = errors.New("all tenant databases are in use or awaiting synchr
 type RemoteForPrefix func(string) (a.Remote, error)
 
 // GCSRemotes creates a GCS client for each tenant under the configured bucket and base prefix.
-// Each tenant derives its identity from its own prefix.
+// It resolves base once and shares credentials and HTTP connections among tenant stores.
 func GCSRemotes(base gcsremote.Config) RemoteForPrefix {
+	base.RemoteID = a.Hash32{}
+	root, err := gcsremote.NewClient(base)
 	return func(prefix string) (a.Remote, error) {
-		cfg := base
-		cfg.RemoteID = a.Hash32{}
-		if cfg.Prefix != "" {
-			prefix = strings.Trim(cfg.Prefix, "/") + "/" + prefix
+		if err != nil {
+			return nil, err
 		}
-		cfg.Prefix = prefix
-		return gcsremote.NewClient(cfg)
+		return root.Sub(prefix), nil
 	}
 }
 
@@ -45,6 +43,13 @@ type tenant struct {
 	users     int
 	used      uint64
 	confirmed bool
+}
+
+func matchingHeads(res a.SyncResult) bool {
+	if res.Remote.Commit == nil {
+		return res.Remote.ETag == "" && res.LocalHead == (a.Hash32{})
+	}
+	return *res.Remote.Commit == res.LocalHead
 }
 
 // Pool bounds open tenant databases. Callers must authorize tenant IDs before using the pool.
@@ -127,21 +132,55 @@ func (p *Pool) release(id string, e *tenant) {
 	}
 }
 
-func (e *tenant) sync(ctx context.Context) error {
+func (e *tenant) refresh(ctx context.Context, mode a.SyncMode) (bool, error) {
+	if !e.confirmed {
+		return false, nil
+	}
+	res, err := e.db.Pull(ctx, e.remote, "main", a.SyncOptions{Mode: mode, FastForwardOnly: true})
+	switch {
+	case err == nil:
+		if matchingHeads(res) {
+			return true, nil
+		}
+	case errors.Is(err, a.ErrBranchNotFound):
+		if res.Remote.Commit == nil && matchingHeads(res) {
+			return true, nil
+		}
+	case !errors.Is(err, a.ErrRefConflict):
+		if errors.Is(err, a.ErrNoCommonAncestor) {
+			e.confirmed = false
+		}
+		return false, err
+	}
 	e.confirmed = false
+	return false, nil
+}
+
+func (e *tenant) sync(ctx context.Context) error {
+	if ready, err := e.refresh(ctx, a.SyncPartial); ready || err != nil {
+		return err
+	}
 	res, err := e.db.Sync(ctx, e.remote, "main", a.SyncOptions{Mode: a.SyncPartial})
 	if err != nil {
 		return err
 	}
-	if res.Remote.Commit == nil {
-		if res.LocalHead != (a.Hash32{}) || res.Remote.ETag != "" {
+	if !matchingHeads(res) {
+		if res.Remote.Commit == nil {
 			return errors.New("remote tenant branch is absent or deleted")
 		}
-	} else if *res.Remote.Commit != res.LocalHead {
 		return errors.New("remote tenant head differs from local head")
 	}
 	e.confirmed = true
 	return nil
+}
+
+func (e *tenant) materialize(ctx context.Context) error {
+	if ready, err := e.refresh(ctx, a.SyncFull); ready || err != nil {
+		return err
+	}
+	res, err := e.db.Pull(ctx, e.remote, "main", a.SyncOptions{})
+	e.confirmed = err == nil && matchingHeads(res)
+	return err
 }
 
 func (p *Pool) use(ctx context.Context, id string, fn func(*tenant) error) error {
@@ -164,10 +203,15 @@ func (p *Pool) use(ctx context.Context, id string, fn func(*tenant) error) error
 			return err
 		}
 	}
-	if err := e.sync(ctx); err != nil {
-		return err
+	if err = e.sync(ctx); err == nil {
+		err = fn(e)
 	}
-	return fn(e)
+	if err != nil && e.confirmed {
+		if _, headErr := e.db.Head("main"); headErr != nil || errors.Is(err, a.ErrCommitUnknown) || errors.Is(err, a.ErrSyncOutcomeUnknown) {
+			e.confirmed = false
+		}
+	}
+	return err
 }
 
 // Get returns an owned value after a partial sync and any required lazy reads.
@@ -182,17 +226,26 @@ func (p *Pool) Get(ctx context.Context, id string, key []byte) (value []byte, ok
 	return
 }
 
+func (e *tenant) update(change func(a.WriteTx) error) error {
+	previous := e.confirmed
+	e.confirmed = false
+	_, err := e.db.Update("main", change)
+	if err != nil && !errors.Is(err, a.ErrCommitUnknown) {
+		e.confirmed = previous
+	}
+	return err
+}
+
 // Put acknowledges a write only after a matching remote head has been confirmed.
 func (p *Pool) Put(ctx context.Context, id string, key, value []byte) error {
 	return p.use(ctx, id, func(e *tenant) error {
 		change := func(tx a.WriteTx) error { return tx.Put(key, value) }
-		e.confirmed = false
-		_, err := e.db.Update("main", change)
+		err := e.update(change)
 		if errors.Is(err, a.ErrMissingLocalChunks) {
-			if _, err = e.db.Pull(ctx, e.remote, "main", a.SyncOptions{}); err != nil {
+			if err = e.materialize(ctx); err != nil {
 				return err
 			}
-			_, err = e.db.Update("main", change)
+			err = e.update(change)
 		}
 		if err != nil {
 			return err
