@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"text/template"
 	"time"
 
@@ -29,6 +30,67 @@ func pretty(x any) ([]byte, error) {
 	b, e := json.MarshalIndent(x, "", "  ")
 	return append(b, '\n'), e
 }
+
+type generationPath struct {
+	dir, base           string
+	parent, entry, file os.FileInfo
+}
+
+func inspectPaths(paths []string) (map[string]generationPath, error) {
+	seen := make(map[string]generationPath, len(paths))
+	for _, path := range paths {
+		dir, base := filepath.Split(path)
+		if dir == "" {
+			dir = "."
+		}
+		dir, err := filepath.EvalSymlinks(dir)
+		if err != nil {
+			return nil, err
+		}
+		parent, err := os.Stat(dir)
+		if err != nil {
+			return nil, err
+		}
+		if !parent.IsDir() || base == "" || base == "." || base == ".." {
+			return nil, fmt.Errorf("invalid generation path: %s", path)
+		}
+		entry, err := os.Lstat(path)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+		file := entry
+		if entry != nil && entry.Mode()&os.ModeSymlink != 0 {
+			file, err = os.Stat(path)
+			if err != nil {
+				return nil, err
+			}
+		}
+		for other, old := range seen {
+			sameName := base == old.base || file == nil && old.file == nil && strings.EqualFold(base, old.base)
+			if sameName && os.SameFile(parent, old.parent) || os.SameFile(file, old.file) {
+				return nil, fmt.Errorf("overlapping paths: %s and %s", path, other)
+			}
+		}
+		seen[path] = generationPath{dir, base, parent, entry, file}
+	}
+	return seen, nil
+}
+
+func recheckPaths(paths []string, prior map[string]generationPath) error {
+	current, err := inspectPaths(paths)
+	if err != nil {
+		return err
+	}
+	same := func(a, b os.FileInfo) bool { return a == nil && b == nil || os.SameFile(a, b) }
+	for path, p := range current {
+		old := prior[path]
+		if !os.SameFile(p.parent, old.parent) || !same(p.entry, old.entry) || !same(p.file, old.file) {
+			return fmt.Errorf("generation path changed: %s", path)
+		}
+	}
+	return nil
+}
+
 func Generate(o Options) error {
 	if o.In == "" || o.Out == "" {
 		return errors.New("--in and --out are required")
@@ -40,19 +102,9 @@ func Generate(o Options) error {
 	if o.IR != "" {
 		paths = append(paths, o.IR)
 	}
-	for i, p := range paths {
-		a, e := filepath.Abs(p)
-		if e != nil {
-			return e
-		}
-		st, _ := os.Stat(p)
-		for _, q := range paths[:i] {
-			b, _ := filepath.Abs(q)
-			other, _ := os.Stat(q)
-			if a == b || st != nil && other != nil && os.SameFile(st, other) {
-				return fmt.Errorf("overlapping paths: %s and %s", p, q)
-			}
-		}
+	checked, e := inspectPaths(paths)
+	if e != nil {
+		return e
 	}
 	if !o.Check {
 		guard, e := guardLock(o.Lock + ".guard")
@@ -60,6 +112,10 @@ func Generate(o Options) error {
 			return e
 		}
 		defer guard.Close()
+		checked, e = inspectPaths(paths)
+		if e != nil {
+			return e
+		}
 	}
 	data, e := os.ReadFile(o.In)
 	if e != nil {
@@ -85,6 +141,7 @@ func Generate(o Options) error {
 		path string
 		data []byte
 		temp string
+		info os.FileInfo
 	}
 	outputs := []output{{path: o.Out, data: src}}
 	if o.IR != "" {
@@ -120,13 +177,20 @@ func Generate(o Options) error {
 		if e != nil && !errors.Is(e, os.ErrNotExist) {
 			return e
 		}
-		f, e := os.CreateTemp(filepath.Dir(x.path), ".aether-gen-*")
+		f, e := os.CreateTemp(checked[x.path].dir, ".aether-gen-*")
 		if e != nil {
 			return e
 		}
 		x.temp = f.Name()
-		defer os.Remove(x.temp)
-		_, e = f.Write(x.data)
+		x.info, e = f.Stat()
+		defer func() {
+			if st, err := os.Lstat(x.temp); err == nil && os.SameFile(st, x.info) {
+				os.Remove(x.temp)
+			}
+		}()
+		if e == nil {
+			_, e = f.Write(x.data)
+		}
 		if e == nil {
 			e = f.Chmod(0o644)
 		}
@@ -140,9 +204,22 @@ func Generate(o Options) error {
 	}
 	for _, x := range outputs {
 		if x.temp != "" {
-			if e = os.Rename(x.temp, x.path); e != nil {
+			if e = recheckPaths(paths, checked); e != nil {
 				return e
 			}
+			st, err := os.Lstat(x.temp)
+			if err != nil {
+				return err
+			}
+			if !os.SameFile(st, x.info) {
+				return fmt.Errorf("generation candidate changed: %s", x.path)
+			}
+			dest := checked[x.path]
+			if e = os.Rename(x.temp, filepath.Join(dest.dir, dest.base)); e != nil {
+				return e
+			}
+			dest.entry, dest.file = st, st
+			checked[x.path] = dest
 		}
 	}
 	return nil

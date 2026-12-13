@@ -259,7 +259,8 @@ type VectorQuery struct {
 
 // HybridQuery configures two rank lists. K and Window apply to both nested requests.
 // Conditions from active clauses apply to both lists. Explicit definitions must agree.
-// A nil weight pair gives each list weight one.
+// A nil weight pair gives each list weight one. At least one weight must be
+// positive and each nonzero weight must be in [1e-100, 1e100].
 type HybridQuery struct {
 	FTS        *FTSQuery
 	Vector     *VectorQuery

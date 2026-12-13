@@ -55,6 +55,9 @@ func (w *snapshotWork) checkTarget() error {
 			}
 		}
 	}
+	if !w.ownIndex && out != nil && out.owner != nil {
+		return storage.ErrAlreadyOpen
+	}
 	return nil
 }
 

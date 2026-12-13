@@ -50,6 +50,7 @@ func retentionFlags(f *flag.FlagSet, x *options) {
 
 func remoteFlags(f *flag.FlagSet, x *options) {
 	branchFlag(f, x)
+	f.BoolVar(&x.allowInsecureHTTP, "allow-insecure-http", false, "Allow plaintext HTTP for S3 signatures or HTTP bearer tokens on local emulators only. Invalid for gs://")
 	f.StringVar(&x.remote, "remote", "", "CAS URL (https://host/path, s3://bucket/prefix or gs://bucket/prefix)")
 	f.StringVar(&x.endpoint, "endpoint", "", "Storage endpoint. S3 uses AWS_ENDPOINT_URL or the regional AWS endpoint. GCS uses STORAGE_EMULATOR_HOST or the production endpoint")
 	f.StringVar(&x.region, "region", "", "S3 signing region (AWS_REGION, otherwise us-east-1). For R2 set AWS_REGION=auto")
@@ -91,14 +92,14 @@ var commands = []commandSpec{
 		flags: func(f *flag.FlagSet, x *options) {
 			tableFlag(f, x)
 			atFlag(f, x)
-			f.StringVar(&x.out, "out", "", "JSONL path, distinct from the DB, .derived, .lock and .cidx, including aliases, symlinks and hard links")
+			f.StringVar(&x.out, "out", "", "Unlocked JSONL path, distinct from the DB, .derived, .lock and .cidx, including aliases, symlinks and hard links")
 		}, required: []string{"table", "out"}, result: "rows, commit. JSONL key and bytes use Base64, int64/uint64/timestamp_ns use decimal strings, hash32 uses lowercase hex, nonfinite float64 uses \"NaN\"/\"+Inf\"/\"-Inf\", NULL is null",
 		example: "--table Order --out rows.jsonl"},
 	{name: "snapshot", summary: "Write a standalone database with selected branches and history", access: readOnly,
 		flags: func(f *flag.FlagSet, x *options) {
 			retentionFlags(f, x)
 			f.BoolVar(&x.withIndex, "with-index", false, "Also publish the portable chunk index beside the snapshot")
-			f.StringVar(&x.out, "out", "", "Output snapshot DB path (0600), distinct from the DB, .derived, .lock and .cidx")
+			f.StringVar(&x.out, "out", "", "Unlocked output snapshot DB path (0600), distinct from the DB, .derived, .lock and .cidx")
 			f.Func("branch", "Branch `name` to include (repeatable, defaults to all branches, must include main)", func(name string) error {
 				x.branches = append(x.branches, name)
 				return nil
@@ -128,7 +129,7 @@ var commands = []commandSpec{
 			flags: remoteFlags, required: []string{"remote"}, result: "local_head, remote_head, ahead, behind, boundaries, pending_cas, optional reason", example: "--remote s3://bucket/data"},
 		{name: "push", summary: "Publish local branch state (--partial is pull-only, exit 2 on push)", access: writes,
 			flags: transferFlags, required: []string{"remote"}, result: "branch, local_head, operation_id", example: "--remote s3://bucket/data"},
-		{name: "pull", summary: "Fetch remote state, validating the remote before creating an absent DB", access: creates,
+		{name: "pull", summary: "Fetch remote state without retrying pending publications. Validate the remote before creating an absent DB", access: creates,
 			flags: func(f *flag.FlagSet, x *options) {
 				transferFlags(f, x)
 				f.BoolVar(&x.preserveHistory, "preserve-history-boundaries", false, "Keep existing retention history_cut boundaries during a full pull")
@@ -162,6 +163,8 @@ const placement = "Place all flags before <db>. Go flag parsing stops at the fir
 const refSyntax = "<ref>: branch name or 64 hex commit digits. Use branch:<name> or commit:<hex> to disambiguate."
 const cliDocs = "Docs: https://github.com/mayahiro/aether-go/blob/main/docs/ai/CLI.md#aetherctl"
 const remoteEnv = `Remote authentication and environment settings
+  S3 and HTTP bearer tokens require HTTPS by default. Use --allow-insecure-http
+  only for local S3 or HTTP emulators. The flag is invalid for gs:// remotes.
   AETHER_REMOTE_TOKEN (HTTP bearer), AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY,
   AWS_SESSION_TOKEN (optional), AWS_ENDPOINT_URL, AWS_REGION (Cloudflare R2: AWS_REGION=auto).
   GCS: AETHER_GCS_TOKEN or ADC (GOOGLE_APPLICATION_CREDENTIALS, gcloud, Cloud Run metadata).
@@ -172,7 +175,7 @@ const outputContract = `Exit codes: 0 success, 1 execution error, 2 invalid argu
   {"ok":false,"error":{"kind":"...","message":"..."},"result":...}
 error.kind and recovery:
   arguments: follow the command help          already_open: close the owning writer
-  not_found: check the input path             corrupt: verify a consistent backup
+  not_found: check the input path or branch   corrupt: verify a consistent backup
   corrupt_chunk: verify the chunk source      missing_chunk: fetch missing data
   ref_conflict: compare heads with sync status before retrying
   sync_outcome_unknown: check sync status and operation_id before retrying

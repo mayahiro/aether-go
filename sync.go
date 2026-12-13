@@ -143,6 +143,8 @@ func (db *DB) Push(ctx context.Context, r Remote, branch string, opts SyncOption
 }
 
 // Pull fetches the observed branch without updating the remote reference.
+// A pending publication returns ErrSyncOutcomeUnknown until its commit is
+// observed on the branch. Push or Sync can retry the publication.
 func (db *DB) Pull(ctx context.Context, r Remote, branch string, opts SyncOptions) (SyncResult, error) {
 	return db.synchronize(ctx, r, branch, opts, pull)
 }
@@ -244,32 +246,14 @@ func (db *DB) synchronize(ctx context.Context, r Remote, branch string, o SyncOp
 		if err = ctx.Err(); err != nil {
 			return result, err
 		}
-		g, err := db.acquire()
-		if err != nil {
-			return result, err
-		}
-		result.LocalHead, err = g.head(branch)
-		if err != nil && !errors.Is(err, ErrBranchNotFound) {
-			g.release()
-			return result, err
-		}
-		pending, exists := g.store.Meta.Get(key)
-		if exists {
-			g.release()
+		pending, err := s.tryStep(ctx, &result)
+		if pending != "" {
 			result.Remote, err = s.reconcile(ctx, pending)
 			if err != nil {
 				return result, err
 			}
 			continue
 		}
-		result.Remote, err = s.ref(ctx)
-		if err == nil {
-			err = s.current(g)
-		}
-		if err == nil {
-			result, err = s.step(ctx, g, result)
-		}
-		g.release()
 		if errors.Is(err, errChanged) {
 			continue
 		}
@@ -281,6 +265,29 @@ func (db *DB) synchronize(ctx context.Context, r Remote, branch string, o SyncOp
 		return result, err
 	}
 	return result, ErrRefConflict
+}
+
+func (s *syncRun) tryStep(ctx context.Context, result *SyncResult) (string, error) {
+	g, err := s.db.acquire()
+	if err != nil {
+		return "", err
+	}
+	defer g.release()
+	result.LocalHead, err = g.head(s.branch)
+	if err != nil && !errors.Is(err, ErrBranchNotFound) {
+		return "", err
+	}
+	if pending, ok := g.store.Meta.Get(s.key); ok {
+		return pending, nil
+	}
+	result.Remote, err = s.ref(ctx)
+	if err == nil {
+		err = s.current(g)
+	}
+	if err == nil {
+		*result, err = s.step(ctx, g, *result)
+	}
+	return "", err
 }
 
 func (s syncRun) needsFetch(flags uint64) bool {
@@ -661,6 +668,16 @@ func (s syncRun) cas(ctx context.Context, value string, proof *protocol.Verified
 	}
 	return s.reconcile(ctx, value)
 }
+
+func (s syncRun) publishedAncestor(ctx context.Context, candidate, head Hash32) (bool, error) {
+	g, err := s.db.acquire()
+	if err != nil {
+		return false, err
+	}
+	defer g.release()
+	return s.ancestor(ctx, newReceived(g.store), candidate, head)
+}
+
 func (s syncRun) reconcile(ctx context.Context, value string) (RefState, error) {
 	ctx = protocol.WithVerifiedCAS(ctx, nil)
 	u := pendingUpdate(value)
@@ -678,18 +695,15 @@ func (s syncRun) reconcile(ctx context.Context, value string) (RefState, error) 
 			}
 			if state.ETag != u.ExpectedETag {
 				if state.Commit != nil {
-					g, e := s.db.acquire()
-					if e != nil {
-						return state, e
-					}
-					batch := newReceived(g.store)
-					found, e := s.ancestor(ctx, batch, *u.NextCommit, *state.Commit)
-					g.release()
+					found, e := s.publishedAncestor(ctx, *u.NextCommit, *state.Commit)
 					if e == nil && found {
 						return state, s.clear(ctx, value)
 					}
 					err = e
 				}
+				break
+			}
+			if s.direction == pull {
 				break
 			}
 			state, err = s.r.CompareAndSwapRef(ctx, s.branch, u)

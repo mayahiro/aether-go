@@ -174,6 +174,13 @@ func get() int64 { return 5 }
 		t.Fatal("cached changed query")
 	}
 	cases := []struct{ body, reason string }{
+		{`rows:=m.Orders(s).Iter; for range rows(){}`, "full table scan"},
+		{`var rows=m.Orders(s).Iter; alias:=rows; for range alias(){}`, "full table scan"},
+		{`d.Update("main",func(tx a.WriteTx)error{finish:=d.Close; done:=finish; return done()})`, "reentrant Close"},
+		{`var finish=d.Close; write:=d.Update; write("main",func(tx a.WriteTx)error{return finish()})`, "reentrant Close"},
+		{`put:=tx.Put; rows:=m.OrdersTx(tx).AllowFullScan().Iter; for range rows(){put(nil,nil)}`, "mutation during scan"},
+		{`scan:=tx.Scan; var put=tx.Put; scan(nil,nil,func(a.Entry)bool{put(nil,nil); return false})`, "mutation during scan"},
+		{`near:=m.Orders(s).NearVector; near(m.OrderFieldEmbedding, []float32{1})`, "vector dimension 1"},
 		{"for range m.Orders(s).Desc().Iter(){}", "full table scan"},
 		{"m.Orders(s).MatchFTS(m.OrderFieldID,\"x\")", "not indexed for FTS"},
 		{"m.Orders(s).NearVector(m.OrderFieldNote,[]float32{1,0})", "not indexed for Vector"},
@@ -225,6 +232,13 @@ func get() int64 { return 5 }
 	write(filepath.Join(client, "allowed.go"), header+`
 func RegisterSchema(a.WriteTx) error { return nil }
 func allowed(s a.Snapshot, tx, other a.WriteTx) {
+	rows := m.Orders(s).AllowFullScan().Iter
+	for range rows() {}
+	where := m.Orders(s).AllowFullScan().Where
+	for range where(func(v m.OrderView) bool { return v.Amount()>0 }).Iter() {}
+	put := tx.Put
+	put = other.Put
+	for range m.OrdersTx(tx).AllowFullScan().Iter() { put(nil, nil) }
 	q := m.OrdersTx(tx)
 	q.AllowFullScan().Count()
 	q.Filter(m.OrderPrimaryKey.EQ("a")).Sum(m.OrderFieldAmount)

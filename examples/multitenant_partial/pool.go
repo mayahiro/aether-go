@@ -65,6 +65,7 @@ type Pool struct {
 
 // NewPool opens a cache rooted in a private directory owned exclusively by this worker.
 // A restarted worker can reuse its root to reconcile interrupted updates.
+// Opening a cached database without a matching remote.id returns a.ErrRemoteMismatch.
 func NewPool(root string, capacity int, remote RemoteForPrefix) (*Pool, error) {
 	if root == "" || capacity < 1 || remote == nil {
 		return nil, errors.New("invalid tenant pool configuration")
@@ -80,6 +81,12 @@ func (p *Pool) evict() error {
 	var id string
 	for key, e := range p.tenants {
 		if e.users == 0 && e.confirmed && (victim == nil || e.used < victim.used) {
+			if err := e.confirm(); err != nil {
+				return err
+			}
+			if !e.confirmed {
+				continue
+			}
 			victim = e
 			id = key
 		}
@@ -132,6 +139,64 @@ func (p *Pool) release(id string, e *tenant) {
 	}
 }
 
+func (e *tenant) bindRemote(path string) error {
+	if e.remote == nil || e.remote.ID() == (a.Hash32{}) {
+		return a.ErrRemoteMismatch
+	}
+	id := e.remote.ID().String()
+	marker := filepath.Join(e.dir, "remote.id")
+	info, err := os.Lstat(marker)
+	if err == nil {
+		if !info.Mode().IsRegular() || info.Size() != int64(len(id)) {
+			return a.ErrRemoteMismatch
+		}
+		stored, err := os.ReadFile(marker)
+		if err != nil {
+			return err
+		}
+		if string(stored) != id {
+			return a.ErrRemoteMismatch
+		}
+		return nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if _, err = os.Lstat(path); err == nil {
+		return a.ErrRemoteMismatch
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	f, err := os.CreateTemp(e.dir, ".remote-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	if _, err = f.WriteString(id); err == nil {
+		err = f.Sync()
+	}
+	if err = errors.Join(err, f.Close()); err != nil {
+		return err
+	}
+	if err = os.Link(f.Name(), marker); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return a.ErrRemoteMismatch
+		}
+		return err
+	}
+	dir, err := os.Open(e.dir)
+	if err != nil {
+		return err
+	}
+	return errors.Join(dir.Sync(), dir.Close())
+}
+
+func (e *tenant) confirm() error {
+	conflicts, err := e.db.Conflicts("main")
+	e.confirmed = err == nil && len(conflicts) == 0
+	return err
+}
+
 func (e *tenant) refresh(ctx context.Context, mode a.SyncMode) (bool, error) {
 	if !e.confirmed {
 		return false, nil
@@ -140,11 +205,11 @@ func (e *tenant) refresh(ctx context.Context, mode a.SyncMode) (bool, error) {
 	switch {
 	case err == nil:
 		if matchingHeads(res) {
-			return true, nil
+			return true, e.confirm()
 		}
 	case errors.Is(err, a.ErrBranchNotFound):
 		if res.Remote.Commit == nil && matchingHeads(res) {
-			return true, nil
+			return true, e.confirm()
 		}
 	case !errors.Is(err, a.ErrRefConflict):
 		if errors.Is(err, a.ErrNoCommonAncestor) {
@@ -170,8 +235,7 @@ func (e *tenant) sync(ctx context.Context) error {
 		}
 		return errors.New("remote tenant head differs from local head")
 	}
-	e.confirmed = true
-	return nil
+	return e.confirm()
 }
 
 func (e *tenant) materialize(ctx context.Context) error {
@@ -179,7 +243,10 @@ func (e *tenant) materialize(ctx context.Context) error {
 		return err
 	}
 	res, err := e.db.Pull(ctx, e.remote, "main", a.SyncOptions{})
-	e.confirmed = err == nil && matchingHeads(res)
+	e.confirmed = false
+	if err == nil && matchingHeads(res) {
+		return e.confirm()
+	}
 	return err
 }
 
@@ -198,7 +265,11 @@ func (p *Pool) use(ctx context.Context, id string, fn func(*tenant) error) error
 		if err := os.MkdirAll(e.dir, 0700); err != nil {
 			return err
 		}
-		e.db, err = a.Open(filepath.Join(e.dir, "data.aether"), &a.Options{Remote: e.remote})
+		path := filepath.Join(e.dir, "data.aether")
+		if err := e.bindRemote(path); err != nil {
+			return err
+		}
+		e.db, err = a.Open(path, &a.Options{Remote: e.remote})
 		if err != nil {
 			return err
 		}

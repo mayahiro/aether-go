@@ -30,6 +30,7 @@ type usage string
 func (e usage) Error() string { return string(e) }
 
 type options struct {
+	allowInsecureHTTP, insecureFlagSet                                                                   bool
 	endpointSet, regionSet                                                                               bool
 	branches                                                                                             []string
 	spec                                                                                                 *commandSpec
@@ -46,19 +47,41 @@ func (x options) commandPath() string {
 	return x.cmd
 }
 
+func helpRequested(f *flag.FlagSet, args []string) bool {
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch arg {
+		case "--":
+			return false
+		case "-h", "--help":
+			return true
+		}
+		if !strings.HasPrefix(arg, "-") || strings.Contains(arg, "=") {
+			continue
+		}
+		name := strings.TrimPrefix(strings.TrimPrefix(arg, "-"), "-")
+		if v := f.Lookup(name); v != nil {
+			b, ok := v.Value.(interface{ IsBoolFlag() bool })
+			if !ok || !b.IsBoolFlag() {
+				i++
+			}
+		}
+	}
+	return false
+}
+
 func parse(args []string) (options, error) {
 	var x options
-	explicitHelp := len(args) > 0 && args[0] == "help"
+	if len(args) == 0 {
+		return x, usage("expected a command and database path")
+	}
+	explicitHelp := args[0] == "help"
 	if explicitHelp {
 		args = args[1:]
 	}
-	help := explicitHelp || slices.Contains(args, "--help") || slices.Contains(args, "-h")
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
-		if help {
-			x.help = true
-			return x, nil
-		}
-		return x, usage("expected a command and database path")
+		x.help = true
+		return x, nil
 	}
 	x.spec = namedCommand(commands, args[0])
 	if x.spec == nil {
@@ -67,7 +90,7 @@ func parse(args []string) (options, error) {
 	x.cmd, args = args[0], args[1:]
 	if x.spec.actions != nil {
 		if len(args) == 0 || strings.HasPrefix(args[0], "-") {
-			if help {
+			if explicitHelp || len(args) > 0 && (args[0] == "-h" || args[0] == "--help") {
 				x.help = true
 				return x, nil
 			}
@@ -80,14 +103,14 @@ func parse(args []string) (options, error) {
 		x.spec = action
 		x.action, args = args[0], args[1:]
 	}
-	if help {
+	f := x.spec.flagSet(&x)
+	if explicitHelp || helpRequested(f, args) {
 		if explicitHelp && len(args) != 0 {
 			return x, usage("unexpected arguments after help topic")
 		}
 		x.help = true
 		return x, nil
 	}
-	f := x.spec.flagSet(&x)
 	if e := f.Parse(args); e != nil {
 		return x, usage(e.Error())
 	}
@@ -103,6 +126,7 @@ func parse(args []string) (options, error) {
 	set := map[string]bool{}
 	f.Visit(func(v *flag.Flag) { set[v.Name] = true })
 	x.endpointSet, x.regionSet = set["endpoint"], set["region"]
+	x.insecureFlagSet = set["allow-insecure-http"]
 	switch {
 	case x.concurrency < 0:
 		return x, usage("--concurrency must be nonnegative")
@@ -149,6 +173,9 @@ func (x options) client() (a.Remote, error) {
 		return nil, usage("invalid remote URL")
 	}
 	if u.Scheme == "gs" {
+		if x.allowInsecureHTTP || x.insecureFlagSet {
+			return nil, usage("--allow-insecure-http is not valid for gs:// remotes")
+		}
 		if u.Host == "" || u.ForceQuery || strings.Contains(x.remote, "#") {
 			return nil, usage("invalid remote URL")
 		}
@@ -172,10 +199,17 @@ func (x options) client() (a.Remote, error) {
 		if endpoint == "" {
 			endpoint = "https://s3." + region + ".amazonaws.com"
 		}
-		return s3remote.NewClient(s3remote.Config{Endpoint: endpoint, Region: region, Bucket: u.Host, Prefix: strings.TrimPrefix(u.Path, "/"), PathStyle: x.endpoint != "", HeadConcurrency: x.concurrency, Credentials: s3remote.Credentials{AccessKeyID: os.Getenv("AWS_ACCESS_KEY_ID"), SecretAccessKey: os.Getenv("AWS_SECRET_ACCESS_KEY"), SessionToken: os.Getenv("AWS_SESSION_TOKEN")}})
+		return s3remote.NewClient(s3remote.Config{
+			Endpoint: endpoint, Region: region, Bucket: u.Host, Prefix: strings.TrimPrefix(u.Path, "/"),
+			PathStyle: x.endpoint != "", HeadConcurrency: x.concurrency, AllowInsecureHTTP: x.allowInsecureHTTP,
+			Credentials: s3remote.Credentials{AccessKeyID: os.Getenv("AWS_ACCESS_KEY_ID"), SecretAccessKey: os.Getenv("AWS_SECRET_ACCESS_KEY"), SessionToken: os.Getenv("AWS_SESSION_TOKEN")},
+		})
 	}
 	var cfg httpcas.Config
 	if token := os.Getenv("AETHER_REMOTE_TOKEN"); token != "" {
+		if u.Scheme != "https" && !x.allowInsecureHTTP {
+			return nil, usage("HTTP bearer token requires https:// or --allow-insecure-http")
+		}
 		cfg.HTTPClient = &http.Client{Transport: bearer{token, protocol.PooledTransport(http.DefaultTransport, x.concurrency)}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	}
 	return httpcas.NewClient(x.remote, cfg)
@@ -435,6 +469,9 @@ func checkColumnEntries(db *a.DB, head, sh a.Hash32, schema *a.Schema) error {
 }
 
 func kind(e error) string {
+	if errors.Is(e, a.ErrBranchNotFound) {
+		return "not_found"
+	}
 	for _, v := range []struct {
 		e error
 		k string

@@ -267,6 +267,135 @@ func (fn serving) RoundTrip(r *http.Request) (*http.Response, error) {
 	fn(w, r)
 	return w.Result(), nil
 }
+func TestStatusWithoutLocalBranch(t *testing.T) {
+	path, _ := seed(t)
+	t.Setenv("AETHER_REMOTE_TOKEN", "")
+	const endpoint = "https://cas.test"
+	client, err := httpcas.NewClient(endpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := dst.NewRemote()
+	handler := httpcas.NewHandler(dst.Sink{Remote: r})
+	prior := http.DefaultTransport
+	http.DefaultTransport = serving(handler.ServeHTTP)
+	defer func() { http.DefaultTransport = prior }()
+	f, err := (storage.OSFS{}).OpenOwned(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, names, err := storage.Recover(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := names["main"]
+	edit := storage.EditMeta(store.Meta)
+	value := make([]byte, 50)
+	copy(value, h[:])
+	value[32] = 0xab
+	edit.Set(storage.BranchKey(5, client.ID(), "pending"), string(value))
+	stage := storage.Stage{Base: store, Meta: edit}
+	if err := stage.FinalizeMetadata(); err != nil {
+		t.Fatal(err)
+	}
+	next, err := stage.Persist(f, store.Refs, new([storage.BlockSize]byte))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(next.Release(), store.Release(), f.Close()); err != nil {
+		t.Fatal(err)
+	}
+	unknown := a.Hash32{42}
+	for name, head := range map[string]*a.Hash32{"known": &h, "unknown": &unknown, "deleted": nil} {
+		r.Refs[name] = a.RefState{Commit: head, ETag: `"v1"`, Version: "00112233445566778899aabbccddeeff"}
+	}
+	before := image(t, path)
+	for _, branch := range []string{"pending", "known", "unknown", "deleted", "absent"} {
+		var out bytes.Buffer
+		code := Run(t.Context(), []string{"sync", "status", "--json", "--remote", endpoint, "--branch", branch, path}, &out, &out)
+		if branch == "absent" {
+			if code != 1 || !strings.Contains(out.String(), `"kind":"not_found"`) {
+				t.Fatal(code, out.String())
+			}
+			continue
+		}
+		var data struct{ Result obj }
+		if code != 0 || json.Unmarshal(out.Bytes(), &data) != nil {
+			t.Fatal(branch, code, out.String())
+		}
+		v := data.Result
+		if local, ok := v["local_head"]; !ok || local != nil || v["ahead"] != float64(0) {
+			t.Fatal(branch, v)
+		}
+		switch branch {
+		case "pending":
+			if v["pending_cas"] != fmt.Sprintf("%x", value[32:48]) || v["behind"] != float64(0) {
+				t.Fatal(v)
+			}
+		case "known":
+			if v["remote_head"] != h.String() || v["behind"] != float64(2) {
+				t.Fatal(v)
+			}
+		case "unknown":
+			if v["remote_head"] != unknown.String() || v["behind"] != nil || v["reason"] == nil {
+				t.Fatal(v)
+			}
+		}
+	}
+	if !bytes.Equal(before, image(t, path)) {
+		t.Fatal("status changed the database")
+	}
+}
+
+func TestPlaintextRemoteCredentials(t *testing.T) {
+	t.Setenv("AWS_ENDPOINT_URL", "http://127.0.0.1")
+	t.Setenv("AWS_ACCESS_KEY_ID", "test-only")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "fixture")
+	t.Setenv("AETHER_REMOTE_TOKEN", "test-only")
+	path, _ := seed(t)
+	prior := http.DefaultTransport
+	defer func() { http.DefaultTransport = prior }()
+	for _, tc := range []struct {
+		remote, auth string
+		code         int
+	}{{"s3://bucket", "AWS4-HMAC-SHA256 ", 1}, {"http://127.0.0.1", "Bearer test-only", 2}, {"http://127.0.0.1", "", 0}} {
+		if tc.auth == "" {
+			t.Setenv("AETHER_REMOTE_TOKEN", "")
+		}
+		calls := 0
+		http.DefaultTransport = serving(func(w http.ResponseWriter, r *http.Request) {
+			calls++
+			auth := r.Header.Get("Authorization")
+			if r.URL.Scheme != "http" || !strings.HasPrefix(auth, tc.auth) || tc.auth == "" && auth != "" {
+				t.Error("unexpected remote authorization")
+			}
+			if r.Method == "HEAD" {
+				w.WriteHeader(200)
+				return
+			}
+			w.WriteHeader(404)
+		})
+		run := func(want int, flags ...string) {
+			t.Helper()
+			var out bytes.Buffer
+			args := append([]string{"sync", "status", "--json", "--remote", tc.remote}, flags...)
+			if code := Run(t.Context(), append(args, path), &out, &out); code != want || !json.Valid(out.Bytes()) {
+				t.Fatal(tc.remote, code, out.String())
+			}
+		}
+		run(tc.code)
+		if tc.code != 0 {
+			if calls != 0 {
+				t.Fatal("sent credentials without opt-in")
+			}
+			run(0, "--allow-insecure-http")
+		}
+		if calls == 0 {
+			t.Fatal("expected HTTP request")
+		}
+	}
+}
+
 func TestSyncCommands(t *testing.T) {
 	for _, backend := range []string{"http", "s3"} {
 		t.Run(backend, func(t *testing.T) {
@@ -299,7 +428,7 @@ func TestSyncCommands(t *testing.T) {
 				transport = func(w http.ResponseWriter, r *http.Request) {
 					mu.Lock()
 					defer mu.Unlock()
-					if "http://"+r.Host != os.Getenv("AWS_ENDPOINT_URL") {
+					if "https://"+r.Host != os.Getenv("AWS_ENDPOINT_URL") {
 						t.Errorf("S3 endpoint host %q", r.Host)
 					}
 					if !strings.Contains(r.Header.Get("Authorization"), "/auto/s3/aws4_request") {
@@ -356,8 +485,11 @@ func TestSyncCommands(t *testing.T) {
 				}
 			}
 			if backend == "s3" {
-				http.DefaultTransport = dst.PipeTransport(t, http.HandlerFunc(transport))
-				t.Setenv("AWS_ENDPOINT_URL", "http://127.0.0.1")
+				tr := dst.PipeTransport(t, http.HandlerFunc(transport))
+				tr.Proxy = nil
+				tr.DialTLSContext = tr.DialContext
+				http.DefaultTransport = tr
+				t.Setenv("AWS_ENDPOINT_URL", "https://127.0.0.1")
 			} else {
 				http.DefaultTransport = transport
 			}

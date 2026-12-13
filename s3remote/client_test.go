@@ -19,11 +19,38 @@ import (
 	"github.com/mayahiro/aether-go/internal/blake3"
 	"github.com/mayahiro/aether-go/internal/chunk"
 	"github.com/mayahiro/aether-go/internal/dst"
+	"github.com/mayahiro/aether-go/internal/protocol"
 )
 
 type transport func(*http.Request) (*http.Response, error)
 
 func (f transport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+func TestSignedHTTPRequiresOptIn(t *testing.T) {
+	calls := 0
+	config := Config{
+		Endpoint: "http://127.0.0.1", Bucket: "test", Region: "test", PathStyle: true,
+		Credentials: Credentials{AccessKeyID: "example", SecretAccessKey: "testing"},
+		HTTPClient: &http.Client{Transport: transport(func(r *http.Request) (*http.Response, error) {
+			calls++
+			if r.URL.Scheme != "http" || !strings.HasPrefix(r.Header.Get("Authorization"), "AWS4-HMAC-SHA256 ") {
+				t.Error("expected signed HTTP request")
+			}
+			return &http.Response{StatusCode: 200, Body: http.NoBody}, nil
+		})},
+	}
+	if _, err := NewClient(config); !errors.Is(err, protocol.ErrProtocol) || calls != 0 {
+		t.Fatal(err, calls)
+	}
+	config.AllowInsecureHTTP = true
+	c, err := NewClient(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.bucket(t.Context()); err != nil || calls != 1 {
+		t.Fatal(err, calls)
+	}
+}
+
 func TestAWSSigningVector(t *testing.T) {
 	p, err := os.ReadFile("../spec/vectors/cas_protocol_v1.json")
 	if err != nil {

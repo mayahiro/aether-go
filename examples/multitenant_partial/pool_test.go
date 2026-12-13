@@ -1,6 +1,7 @@
 package multitenantpartial
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -82,6 +83,118 @@ func TestIsolationPartialAndLRU(t *testing.T) {
 	second, err := clients("tenants/second")
 	if err != nil || first.ID() == second.ID() {
 		t.Fatal("tenant store identities", err)
+	}
+}
+
+func TestRestartRejectsDifferentRemote(t *testing.T) {
+	for _, mode := range []string{"confirmed", "pending", "missing-marker"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, root := t.Context(), t.TempDir()
+			first, second := dst.NewRemote(), dst.NewRemote()
+			second.Identity = a.Hash32{2}
+			factory := func(string) (a.Remote, error) { return first, nil }
+			p := pool(t, root, 1, factory)
+			if mode == "pending" {
+				first.Before = func(op string) error {
+					if op == "cas" {
+						return io.ErrUnexpectedEOF
+					}
+					return nil
+				}
+			}
+			err := p.Put(ctx, "a", []byte("k"), []byte("private"))
+			if mode == "pending" && !errors.Is(err, a.ErrSyncOutcomeUnknown) || mode != "pending" && err != nil {
+				t.Fatal(err)
+			}
+			if err := p.Close(); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(root, "a", "data.aether")
+			marker := filepath.Join(root, "a", "remote.id")
+			if st, err := os.Stat(marker); err != nil || st.Mode().Perm() != 0600 {
+				t.Fatal(st, err)
+			}
+			if mode == "missing-marker" {
+				if err := os.Remove(marker); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			second.Before = func(op string) error {
+				t.Errorf("unexpected remote operation %s", op)
+				return io.ErrUnexpectedEOF
+			}
+			p = pool(t, root, 1, func(prefix string) (a.Remote, error) {
+				if prefix == "tenants/a" {
+					return second, nil
+				}
+				return dst.NewRemote(), nil
+			})
+			if _, _, err := p.Get(ctx, "a", []byte("k")); !errors.Is(err, a.ErrRemoteMismatch) {
+				t.Fatal(err)
+			}
+			for _, id := range []string{"b", "c"} {
+				if err := p.Reconcile(ctx, id); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if after, err := os.ReadFile(path); err != nil || !bytes.Equal(before, after) || len(second.Refs)+len(second.Chunks) != 0 {
+				t.Fatal("cache changed or published", err)
+			}
+			if err := p.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if mode == "missing-marker" {
+				if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+					t.Fatal("legacy cache was rebound", err)
+				}
+				return
+			}
+			first.Before = nil
+			p = pool(t, root, 1, factory)
+			if v, ok, err := p.Get(ctx, "a", []byte("k")); err != nil || !ok || string(v) != "private" {
+				t.Fatal(v, ok, err)
+			}
+		})
+	}
+}
+
+func TestUnresolvedConflictPreventsEviction(t *testing.T) {
+	ctx := t.Context()
+	r := dst.NewRemote()
+	f := func(string) (a.Remote, error) { return r, nil }
+	p := pool(t, t.TempDir(), 1, f)
+	peer := pool(t, t.TempDir(), 1, f)
+	if err := p.Put(ctx, "a", []byte("k"), []byte("base")); err != nil {
+		t.Fatal(err)
+	}
+	base := r.Refs["main"]
+	if err := peer.Put(ctx, "a", []byte("k"), []byte("peer")); err != nil {
+		t.Fatal(err)
+	}
+	e := p.tenants["a"]
+	if _, err := e.db.Update("main", func(tx a.WriteTx) error { return tx.Put([]byte("k"), []byte("ours")) }); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.db.Pull(ctx, r, "main", a.SyncOptions{FastForwardOnly: true}); !errors.Is(err, a.ErrRefConflict) {
+		t.Fatal(err)
+	}
+	if err := p.Reconcile(ctx, "b"); !errors.Is(err, ErrCapacity) || e.confirmed {
+		t.Fatal("evicted unresolved conflict", err)
+	}
+	if _, err := r.CompareAndSwapRef(ctx, "main", a.RefUpdate{
+		ExpectedETag: r.Refs["main"].ETag, NextCommit: base.Commit, Version: strings.Repeat("1", 32),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Reconcile(ctx, "a"); err != nil || e.confirmed {
+		t.Fatal("matching heads with unresolved conflict", err)
+	}
+	if err := p.Reconcile(ctx, "b"); !errors.Is(err, ErrCapacity) {
+		t.Fatal(err)
 	}
 }
 

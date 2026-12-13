@@ -68,6 +68,12 @@ func TestGCSCommandRouting(t *testing.T) {
 			t.Fatal(opts, code, out.String(), stderr.String())
 		}
 	}
+	for _, action := range []string{"status", "push", "pull"} {
+		call(2, action, "--allow-insecure-http", "--remote", "gs://b/tenant", db)
+	}
+	if emulator.Load()+gcs.Load()+aws.Load() != 0 {
+		t.Fatal("invalid option reached a remote")
+	}
 	for _, args := range [][]string{{"--remote", "gs://b/tenant", db}, {"--endpoint", "https://gcs.example", "--remote", "gs://b/tenant", db}} {
 		call(0, "push", args...)
 	}

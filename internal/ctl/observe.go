@@ -466,12 +466,17 @@ func export(ctx context.Context, o *observation, x options) (_ any, err error) {
 }
 func status(ctx context.Context, o *observation, x options, r a.Remote) (any, error) {
 	h, e := resolve(o, "branch:"+x.branch)
-	if e != nil {
+	missing := errors.Is(e, a.ErrBranchNotFound)
+	if e != nil && !missing {
 		return nil, e
 	}
 	ref, e := r.GetRef(ctx, x.branch)
 	if e != nil && !errors.Is(e, a.ErrBranchNotFound) {
 		return nil, e
+	}
+	pending, hasPending := o.Meta.Get(storage.BranchKey(5, r.ID(), x.branch))
+	if missing && ref.Commit == nil && ref.ETag == "" && !hasPending {
+		return nil, a.ErrBranchNotFound
 	}
 	var peer a.Hash32
 	if ref.Commit != nil {
@@ -528,8 +533,8 @@ func status(ctx context.Context, o *observation, x options, r a.Remote) (any, er
 			out["behind"] = 0
 		}
 	}
-	if v, ok := o.Meta.Get(storage.BranchKey(5, r.ID(), x.branch)); ok {
-		out["pending_cas"] = fmt.Sprintf("%x", v[32:48])
+	if hasPending {
+		out["pending_cas"] = fmt.Sprintf("%x", pending[32:48])
 	}
 	return out, nil
 }

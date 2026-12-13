@@ -213,6 +213,9 @@ func (r *int64Range) intersect(t *boundTest, field uint16) bool {
 }
 
 func (p Predicate[V]) bind(t *TableSchema) (boundTest, error) {
+	if t == nil {
+		return boundTest{}, ErrTableNotFound
+	}
 	c := p.condition
 	if int(c.Field) >= len(t.Fields) {
 		return boundTest{}, ErrInvalidQuery

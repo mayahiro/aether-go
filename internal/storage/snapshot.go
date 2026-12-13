@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 )
 
 // SnapshotFS creates a separate file for publication from a pinned source.
@@ -36,6 +37,8 @@ type snapshotWork struct {
 	root              *os.Root
 	source, candidate *osFile
 	dir, target, temp string
+	targetLock        *os.File
+	targetInfo        os.FileInfo
 	ownIndex          bool
 	chunkIndex        bool
 }
@@ -45,6 +48,10 @@ func (w *snapshotWork) checkTarget() error {
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
+	return w.validateTarget(out)
+}
+
+func (w *snapshotWork) validateTarget(out os.FileInfo) error {
 	if out != nil && (!out.Mode().IsRegular() || os.SameFile(out, w.source.info) || w.candidate != nil && os.SameFile(out, w.candidate.info)) {
 		return os.ErrInvalid
 	}
@@ -94,6 +101,44 @@ func (w *snapshotWork) checkTarget() error {
 			}
 		}
 	}
+	return nil
+}
+
+func (w *snapshotWork) unlockTarget() error {
+	f := w.targetLock
+	w.targetLock, w.targetInfo = nil, nil
+	if f != nil {
+		return f.Close()
+	}
+	return nil
+}
+
+func (w *snapshotWork) lockTarget() error {
+	if err := w.unlockTarget(); err != nil {
+		return err
+	}
+	out, err := w.root.Lstat(w.target)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err := w.validateTarget(out); err != nil || out == nil {
+		return err
+	}
+	f, err := w.root.OpenFile(w.target, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return err
+	}
+	info, err := f.Stat()
+	if err == nil && (!info.Mode().IsRegular() || !os.SameFile(out, info)) {
+		err = os.ErrInvalid
+	}
+	if err == nil {
+		err = lockFile(f)
+	}
+	if err != nil {
+		return errors.Join(err, f.Close())
+	}
+	w.targetLock, w.targetInfo = f, info
 	return nil
 }
 
@@ -185,11 +230,11 @@ func beginOutput(source File, path, prefix string, ownIndex bool) (_ *snapshotWo
 	w := &snapshotWork{source: s, root: root, dir: dir, target: target, ownIndex: ownIndex}
 	defer func() {
 		if err != nil {
-			root.Close()
+			err = errors.Join(err, w.unlockTarget(), root.Close())
 		}
 	}()
 	if !ownIndex {
-		if err := w.checkTarget(); err != nil {
+		if err := w.lockTarget(); err != nil {
 			return nil, err
 		}
 	}
@@ -223,6 +268,46 @@ func (w *snapshotWork) Publish(ctx context.Context) error {
 }
 
 func (w *snapshotWork) publish(ctx context.Context, syncFailure error) error {
+	for range 8 {
+		if err := w.checkPublication(ctx); err != nil {
+			return err
+		}
+		if !w.ownIndex && w.targetLock == nil {
+			err := w.root.Link(w.temp, w.target)
+			if err == nil {
+				if err := w.root.Remove(w.temp); err != nil {
+					return errors.Join(syncFailure, err)
+				}
+				return w.syncOutput(syncFailure)
+			}
+			if !errors.Is(err, os.ErrExist) {
+				return err
+			}
+		} else {
+			cur, err := w.root.Lstat(w.target)
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+			if w.ownIndex || os.SameFile(cur, w.targetInfo) {
+				if err := w.root.Rename(w.temp, w.target); err != nil {
+					return err
+				}
+				return w.syncOutput(syncFailure)
+			}
+		}
+		if err := w.lockTarget(); err != nil {
+			return err
+		}
+		if w.chunkIndex {
+			if _, err := (&indexWork{snapshotWork: w}).checkIndex(); err != nil {
+				return err
+			}
+		}
+	}
+	return ErrAlreadyOpen
+}
+
+func (w *snapshotWork) checkPublication(ctx context.Context) error {
 	if err := w.checkTarget(); err != nil {
 		return err
 	}
@@ -233,12 +318,10 @@ func (w *snapshotWork) publish(ctx context.Context, syncFailure error) error {
 	if !os.SameFile(st, w.candidate.info) {
 		return os.ErrInvalid
 	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if err := w.root.Rename(w.temp, w.target); err != nil {
-		return err
-	}
+	return ctx.Err()
+}
+
+func (w *snapshotWork) syncOutput(syncFailure error) error {
 	w.temp = ""
 	dir, err := w.root.Open(".")
 	if err == nil {
@@ -262,5 +345,5 @@ func (w *snapshotWork) Cleanup() error {
 			err = w.root.Remove(w.temp)
 		}
 	}
-	return errors.Join(err, w.root.Close())
+	return errors.Join(err, w.unlockTarget(), w.root.Close())
 }

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/mayahiro/aether-go/internal/blake3"
@@ -29,6 +30,12 @@ type fileFixture struct {
 	Clean, Partial        []string
 	Chunks                []vectorChunk
 	Parent, Tip, MetaRoot string
+}
+
+type schemaBoundary struct {
+	Bytes         int  `json:"bytes"`
+	LastNameBytes int  `json:"last_name_bytes"`
+	Valid         bool `json:"valid"`
 }
 
 func fixedChunk(v []byte) vectorChunk {
@@ -192,6 +199,71 @@ func TestGenerateFormatVectors(t *testing.T) {
 	fv.Tip = fmt.Sprintf("%x", tip)
 	fv.Partial = fixtureBlocks(3, refs, meta, 3, tail)
 	save("file_v1", fv)
+	creation := bytes.Clone(pending[:50])
+	clear(creation[48:])
+	noOperation, noCandidate := bytes.Clone(creation), bytes.Clone(creation)
+	clear(noOperation[32:48])
+	clear(noCandidate[:32])
+	invalidTag, wrongLength := bytes.Clone(pending), bytes.Clone(pending)
+	invalidTag[50] = 'x'
+	wrongLength[48]++
+	values := []map[string]any{}
+	for _, tc := range []struct {
+		name  string
+		value []byte
+		valid bool
+	}{
+		{"creation", creation, true}, {"replacement", pending, true},
+		{"zero_operation", noOperation, false}, {"zero_candidate", noCandidate, false},
+		{"unquoted", invalidTag, false}, {"length_mismatch", wrongLength, false},
+		{"truncated", creation[:49], false},
+	} {
+		values = append(values, map[string]any{"name": tc.name, "value": hex.EncodeToString(tc.value), "valid": tc.valid})
+	}
+	const finalName = (1 << 24) - 17 - 256*6 - 255*65535
+	save("format_boundaries_v1", map[string]any{
+		"version": 1, "pending_key": hex.EncodeToString(key(5)), "pending": values,
+		"schema_bodies": []schemaBoundary{{1 << 24, finalName, true}, {1<<24 + 1, finalName + 1, false}},
+	})
+}
+
+func TestSchemaBoundaryVectors(t *testing.T) {
+	var fixture struct {
+		Version int
+		Bodies  []schemaBoundary `json:"schema_bodies"`
+	}
+	readFixture(t, "format_boundaries_v1", &fixture)
+	if fixture.Version != 1 || len(fixture.Bodies) != 2 {
+		t.Fatal("incomplete schema boundaries")
+	}
+	for _, tc := range fixture.Bodies {
+		table := TableSchema{TableID: 1, Name: "t"}
+		for i := range 256 {
+			n := 65535
+			if i == 255 {
+				n = tc.LastNameBytes
+			}
+			name := fmt.Sprintf("%03d", i) + strings.Repeat("x", n-3)
+			table.Fields = append(table.Fields, FieldSchema{FieldID: uint16(i), Type: FieldBool, Name: name})
+		}
+		s := Schema{Version: 1, Tables: []TableSchema{table}}
+		body := schemaOracle(s)[16:]
+		if len(body) != tc.Bytes {
+			t.Fatal("wrong schema length", len(body))
+		}
+		got, encErr := chunk.EncodeSchema(s)
+		_, decErr := record.Decode(body, 1)
+		if !tc.Valid {
+			wantErr(t, encErr, ErrInvalidSchema)
+			wantErr(t, decErr, ErrInvalidSchema)
+			continue
+		}
+		requireOK(t, encErr)
+		requireOK(t, decErr)
+		if !bytes.Equal(got.Payload(), body) {
+			t.Fatal("schema body differs")
+		}
+	}
 }
 
 func TestFormatVectors(t *testing.T) {

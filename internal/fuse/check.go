@@ -189,11 +189,24 @@ func generated(p *types.Package) bool {
 	return v != nil && v.Val().ExactString() == "1"
 }
 func (a *checker) method(c *ast.CallExpr) (string, ast.Expr) {
-	s, ok := c.Fun.(*ast.SelectorExpr)
-	if !ok || a.info.Selections[s] == nil {
-		return "", nil
+	fun := ast.Unparen(c.Fun)
+	for range 64 {
+		id, ok := fun.(*ast.Ident)
+		if !ok {
+			break
+		}
+		obj, ok := a.info.ObjectOf(id).(*types.Var)
+		if !ok || obj.Pkg() == nil || obj.Parent() == obj.Pkg().Scope() || a.aliases[obj] == nil {
+			return "", nil
+		}
+		fun = ast.Unparen(a.aliases[obj])
 	}
-	return s.Sel.Name, s.X
+	if s, ok := fun.(*ast.SelectorExpr); ok {
+		if sel := a.info.Selections[s]; sel != nil && sel.Kind() == types.MethodVal {
+			return s.Sel.Name, s.X
+		}
+	}
+	return "", nil
 }
 func (a *checker) view(e ast.Expr) *types.Package {
 	t := a.info.TypeOf(e)
@@ -287,11 +300,12 @@ func (a *checker) plan(e ast.Expr) plan {
 	return p
 }
 func (a *checker) queryCall(c *ast.CallExpr, m string, r ast.Expr, pkg *types.Package) {
+	selector, direct := c.Fun.(*ast.SelectorExpr)
 	compiled := strings.HasPrefix(m, "Fused")
 	terminal := strings.TrimPrefix(m, "Fused")
 	switch terminal {
 	case "Where":
-		if !compiled {
+		if !compiled && direct {
 			a.inlineWhere(c, pkg)
 		}
 	case "Iter", "Count", "Sum", "Avg", "Min", "Max", "Search":
@@ -301,10 +315,10 @@ func (a *checker) queryCall(c *ast.CallExpr, m string, r ast.Expr, pkg *types.Pa
 			a.problem(c, "full table scan requires AllowFullScan() or a physical key constraint (build constraints in one chain or unconditionally in the same block)")
 			return
 		}
-		if compiled {
+		if compiled || !direct {
 			return
 		}
-		id := c.Fun.(*ast.SelectorExpr).Sel
+		id := selector.Sel
 		pos := a.fs.PositionFor(id.Pos(), false)
 		a.edits[pos.Filename] = append(a.edits[pos.Filename], edit{pos.Offset, len(id.Name), "Fused" + m, a.fs.Position(id.End())})
 	case "MatchFTS", "NearVector":

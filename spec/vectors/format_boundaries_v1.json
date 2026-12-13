@@ -1,0 +1,53 @@
+{
+  "pending": [
+    {
+      "name": "creation",
+      "valid": true,
+      "value": "58aef2ffc8508cc22ce40d0915d4047f9dae308edc31ccecf8e1b1a0235facf5010101010101010101010101010101010000"
+    },
+    {
+      "name": "replacement",
+      "valid": true,
+      "value": "58aef2ffc8508cc22ce40d0915d4047f9dae308edc31ccecf8e1b1a0235facf5010101010101010101010101010101010300226122"
+    },
+    {
+      "name": "zero_operation",
+      "valid": false,
+      "value": "58aef2ffc8508cc22ce40d0915d4047f9dae308edc31ccecf8e1b1a0235facf5000000000000000000000000000000000000"
+    },
+    {
+      "name": "zero_candidate",
+      "valid": false,
+      "value": "0000000000000000000000000000000000000000000000000000000000000000010101010101010101010101010101010000"
+    },
+    {
+      "name": "unquoted",
+      "valid": false,
+      "value": "58aef2ffc8508cc22ce40d0915d4047f9dae308edc31ccecf8e1b1a0235facf5010101010101010101010101010101010300786122"
+    },
+    {
+      "name": "length_mismatch",
+      "valid": false,
+      "value": "58aef2ffc8508cc22ce40d0915d4047f9dae308edc31ccecf8e1b1a0235facf5010101010101010101010101010101010400226122"
+    },
+    {
+      "name": "truncated",
+      "valid": false,
+      "value": "58aef2ffc8508cc22ce40d0915d4047f9dae308edc31ccecf8e1b1a0235facf50101010101010101010101010101010100"
+    }
+  ],
+  "pending_key": "05010000000000000000000000000000000000000000000000000000000000000004006d61696e",
+  "schema_bodies": [
+    {
+      "bytes": 16777216,
+      "last_name_bytes": 64238,
+      "valid": true
+    },
+    {
+      "bytes": 16777217,
+      "last_name_bytes": 64239,
+      "valid": false
+    }
+  ],
+  "version": 1
+}

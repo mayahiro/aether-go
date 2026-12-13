@@ -380,6 +380,7 @@ func mergeTreeRange(s *storage.Stage, base, ours, theirs Hash32, lo, hi []byte, 
 }
 
 // DeleteBranch removes a branch reference. Existing snapshots keep their data.
+// An unconfirmed publication to any remote returns ErrSyncOutcomeUnknown.
 func (db *DB) DeleteBranch(name string) error {
 	db.writer.Lock()
 	defer db.writer.Unlock()
@@ -392,6 +393,11 @@ func (db *DB) DeleteBranch(name string) error {
 	}
 	if _, err = g.head(name); err != nil {
 		return err
+	}
+	for key, value := range g.store.Meta.Entries("\x05") {
+		if key[35:] == name {
+			return &SyncOutcomeUnknownError{Version: pendingUpdate(value).Version}
+		}
 	}
 	if g.store.Generation == math.MaxUint64 {
 		return ErrGenerationOverflow

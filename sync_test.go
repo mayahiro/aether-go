@@ -13,7 +13,142 @@ import (
 	"github.com/mayahiro/aether-go/internal/blake3"
 	"github.com/mayahiro/aether-go/internal/chunk"
 	"github.com/mayahiro/aether-go/internal/dst"
+	"github.com/mayahiro/aether-go/internal/storage"
 )
+
+func TestPullPendingObservation(t *testing.T) {
+	for _, existing := range []bool{false, true} {
+		t.Run(fmt.Sprintf("existing=%t", existing), func(t *testing.T) {
+			ctx := t.Context()
+			db := openNamed(t, dst.New(1), "local")
+			r := dst.NewRemote()
+			mustPut(t, db, "main", "base", nil)
+			requireOK(t, db.Branch("work", "main"))
+			if existing {
+				_, err := db.Push(ctx, r, "work", SyncOptions{})
+				requireOK(t, err)
+			}
+			h := mustPut(t, db, "work", "candidate", nil)
+			r.Before = func(op string) error {
+				if op == "cas" {
+					return ErrRemoteUnavailable
+				}
+				return nil
+			}
+			_, err := db.Push(ctx, r, "work", SyncOptions{MaxRetries: 1})
+			var unknown *SyncOutcomeUnknownError
+			if !errors.As(err, &unknown) {
+				t.Fatal(err)
+			}
+			key := storage.BranchKey(5, r.ID(), "work")
+			value, ok := db.current.Load().store.Meta.Get(key)
+			if !ok || pendingUpdate(value).Version != unknown.Version {
+				t.Fatal("missing intent")
+			}
+			calls := 0
+			r.Before = func(op string) error {
+				if op == "cas" {
+					calls++
+				}
+				return nil
+			}
+			for _, mode := range []SyncMode{SyncFull, SyncPartial} {
+				for _, ff := range []bool{false, true} {
+					_, err := db.Pull(ctx, r, "work", SyncOptions{Mode: mode, FastForwardOnly: ff})
+					var pending *SyncOutcomeUnknownError
+					if !errors.As(err, &pending) || pending.Version != unknown.Version || calls != 0 {
+						t.Fatal(mode, ff, calls, err)
+					}
+					if got, ok := db.current.Load().store.Meta.Get(key); !ok || got != value {
+						t.Fatal("intent changed")
+					}
+				}
+			}
+			wantErr(t, db.DeleteBranch("work"), ErrSyncOutcomeUnknown)
+			requireOK(t, db.Branch("other", "work"))
+			requireOK(t, db.DeleteBranch("other"))
+			base, err := db.Head("main")
+			requireOK(t, err)
+			r.Refs["work"] = RefState{Commit: &base, Version: "0123456789abcdef0123456789abcdef", ETag: `"rewritten"`}
+			_, err = db.Pull(ctx, r, "work", SyncOptions{})
+			wantErr(t, err, ErrSyncOutcomeUnknown)
+			if got, ok := db.current.Load().store.Meta.Get(key); !ok || got != value || calls != 0 {
+				t.Fatal("unconfirmed intent lost or retried", calls)
+			}
+			r.Refs["work"] = RefState{Commit: &h, Version: unknown.Version, ETag: `"applied"`}
+			if existing {
+				next := mustPut(t, db, "work", "later", nil)
+				r.Refs["work"] = RefState{Commit: &next, Version: "11223344556677889900112233445566", ETag: `"later"`}
+			}
+			_, err = db.Pull(ctx, r, "work", SyncOptions{})
+			requireOK(t, err)
+			if _, ok := db.current.Load().store.Meta.Get(key); ok || calls != 0 {
+				t.Fatal("observation failed", calls)
+			}
+			requireOK(t, db.DeleteBranch("work"))
+		})
+	}
+}
+
+func TestPendingRetryKeepsOperationID(t *testing.T) {
+	for _, mode := range []string{"push", "sync"} {
+		t.Run(mode, func(t *testing.T) {
+			db := openNamed(t, dst.New(1), "db")
+			h := mustPut(t, db, "main", "candidate", nil)
+			r := dst.NewRemote()
+			r.Before = func(op string) error {
+				if op == "cas" {
+					return ErrRemoteUnavailable
+				}
+				return nil
+			}
+			_, err := db.Push(t.Context(), r, "main", SyncOptions{MaxRetries: 1})
+			var pending *SyncOutcomeUnknownError
+			if !errors.As(err, &pending) {
+				t.Fatal(err)
+			}
+			r.Before = nil
+			retry := db.Push
+			if mode == "sync" {
+				retry = db.Sync
+			}
+			result, err := retry(t.Context(), r, "main", SyncOptions{})
+			requireOK(t, err)
+			if result.Remote.Version != pending.Version || result.Remote.Commit == nil || *result.Remote.Commit != h {
+				t.Fatal(result)
+			}
+		})
+	}
+}
+
+func TestSyncResolverPanicReleasesGeneration(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "db")
+	db := openNamed(t, nil, path)
+	peer := openNamed(t, dst.New(1), "peer")
+	r := dst.NewRemote()
+	mustPut(t, db, "main", "k", nil)
+	_, err := db.Push(ctx, r, "main", SyncOptions{})
+	requireOK(t, err)
+	_, err = peer.Pull(ctx, r, "main", SyncOptions{})
+	requireOK(t, err)
+	mustPut(t, db, "main", "k", []byte("ours"))
+	mustPut(t, peer, "main", "k", []byte("theirs"))
+	_, err = peer.Push(ctx, r, "main", SyncOptions{})
+	requireOK(t, err)
+	func() {
+		defer func() {
+			if v := recover(); v != "resolver panic" {
+				t.Fatalf("unexpected panic: %v", v)
+			}
+		}()
+		_, _ = db.Sync(ctx, r, "main", SyncOptions{Resolver: ResolveFunc(func(Conflict) (Resolution, error) {
+			panic("resolver panic")
+		})})
+	}()
+	requireOK(t, db.Close())
+	openNamed(t, nil, path)
+}
 
 func TestPartialCacheAndRestore(t *testing.T) {
 	ctx := context.Background()

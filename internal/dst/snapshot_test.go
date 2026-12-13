@@ -5,7 +5,37 @@ import (
 	"os"
 	"slices"
 	"testing"
+
+	"github.com/mayahiro/aether-go/internal/storage"
 )
+
+func TestSnapshotBusyTarget(t *testing.T) {
+	fs := New(1)
+	f, err := fs.OpenOwned("source")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	w, err := fs.BeginSnapshot(f, "out")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Cleanup()
+	if err := w.Candidate().Close(); err != nil {
+		t.Fatal(err)
+	}
+	writer, err := fs.OpenOwned("out")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	if _, err := fs.BeginSnapshot(f, "out"); !errors.Is(err, storage.ErrAlreadyOpen) {
+		t.Fatal(err)
+	}
+	if err := w.Publish(t.Context()); !errors.Is(err, storage.ErrAlreadyOpen) {
+		t.Fatal(err)
+	}
+}
 
 func TestSnapshotNamespace(t *testing.T) {
 	fs := New(1)

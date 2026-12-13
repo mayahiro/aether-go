@@ -23,7 +23,7 @@ type CredentialsProvider func(context.Context) (Credentials, error)
 
 // Config selects a bucket, addressing style, credentials and transport.
 type Config struct {
-	// Endpoint is the HTTP or HTTPS S3 service endpoint.
+	// Endpoint is the HTTPS S3 service endpoint.
 	Endpoint string
 	// Region is the signing region. Use auto for Cloudflare R2.
 	Region string
@@ -41,6 +41,9 @@ type Config struct {
 	HTTPClient *http.Client
 	// HeadConcurrency bounds parallel existence probes and publication reads. Zero selects 16.
 	HeadConcurrency int
+	// AllowInsecureHTTP permits signed requests over plaintext HTTP for local
+	// emulators. Production endpoints must use HTTPS.
+	AllowInsecureHTTP bool
 }
 
 // Client accesses a single S3-compatible content store.
@@ -57,6 +60,9 @@ func NewClient(c Config) (*Client, error) {
 	u, err := protocol.Normalize(c.Endpoint)
 	if err != nil {
 		return nil, err
+	}
+	if u.Scheme != "https" && !c.AllowInsecureHTTP {
+		return nil, protocol.ErrProtocol
 	}
 	if c.Bucket == "" || strings.ContainsAny(c.Bucket, "/ %?#@:") || c.Region == "" || c.HeadConcurrency < 0 || c.CredentialsProvider == nil && (c.Credentials.AccessKeyID == "" || c.Credentials.SecretAccessKey == "") {
 		return nil, protocol.ErrProtocol

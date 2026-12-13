@@ -11,6 +11,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	a "github.com/mayahiro/aether-go"
 )
 
 type cliProcess string
@@ -110,8 +112,12 @@ func TestCommandHelpProcess(t *testing.T) {
 	containsAll(t, top, "inspect ", "verify ", "branches ", "log ", "diff ", "export ", "snapshot ", "compact ", "derived rebuild", "derived clean", "sync status", "sync push", "sync pull", "index build", "index clean", "https://github.com/mayahiro/aether-go/blob/main/docs/ai/CLI.md#aetherctl")
 	containsAll(t, ctl.help(t, "help", "inspect"), "chunk_index")
 	containsAll(t, ctl.help(t, "help", "sync", "pull"), "gs://bucket/prefix", "STORAGE_EMULATOR_HOST", "Cloud Run")
+	for _, action := range []string{"status", "push", "pull"} {
+		containsAll(t, ctl.help(t, "sync", action, "-h"), "--allow-insecure-http", "HTTPS by default", "invalid for gs://")
+	}
 	path := filepath.Join(t.TempDir(), "absent")
-	if ctl.help(t, "verify", "--strict", path, "--help") != ctl.help(t, "help", "verify") ||
+	if ctl.help(t, "verify", path, "--help") != ctl.help(t, "help", "verify") ||
+		ctl.help(t, "verify", "--strict", path, "--help") != ctl.help(t, "help", "verify") ||
 		ctl.help(t, "sync", "pull", path, "-h") != ctl.help(t, "help", "sync", "pull") {
 		t.Fatal("help after flags and database")
 	}
@@ -120,6 +126,7 @@ func TestCommandHelpProcess(t *testing.T) {
 		topic string
 	}{
 		{nil, ""}, {[]string{"help", "nope"}, ""}, {[]string{"help", "sync", "nope"}, " sync"},
+		{[]string{"sync"}, " sync"},
 		{[]string{"verify", "--wrong", path}, " verify"}, {[]string{"sync", "pull", path}, " sync pull"},
 		{[]string{"sync", "pull", "--remote", "s3://bucket", "--concurrency=-1", path}, " sync pull"},
 		{[]string{"sync", "push", "--remote", "s3://bucket", "--concurrency=-1", path}, " sync push"},
@@ -134,7 +141,9 @@ func TestCommandHelpProcess(t *testing.T) {
 		if out != "" || !strings.HasSuffix(strings.TrimSpace(stderr), hint) {
 			t.Fatal(tc.args, out, stderr)
 		}
-		if len(tc.args) > 0 {
+		if len(tc.args) == 0 {
+			containsAll(t, stderr, "expected a command and database path")
+		} else {
 			out, stderr = ctl.run(t, 2, append(slices.Clone(tc.args), "--json")...)
 			var envelope struct {
 				Error struct{ Kind, Message string }
@@ -150,6 +159,34 @@ func TestCommandHelpProcess(t *testing.T) {
 	out, stderr := ctl.run(t, 2, "verify", "--wrong", "--json=true", path)
 	if stderr != "" || !json.Valid([]byte(out)) {
 		t.Fatal(out, stderr)
+	}
+}
+
+func TestHelpTokensAsData(t *testing.T) {
+	path, _ := seed(t)
+	db, err := a.Open(path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(db.Branch("-h", "main"), db.Close()); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(filepath.Dir(path))
+	if err := os.Link(path, "--help"); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{
+		{"log", "--json", "--branch", "-h", path},
+		{"verify", "--json", "--", "--help"},
+		{"export", "--json", "--table", "Order", "--out", "-h", path},
+	} {
+		var out bytes.Buffer
+		if code := Run(t.Context(), args, &out, &out); code != 0 || !json.Valid(out.Bytes()) || !strings.Contains(out.String(), `"ok":true`) {
+			t.Fatal(args, code, out.String())
+		}
+	}
+	if x, err := parse([]string{"inspect", "--at", "--help", path}); err != nil || x.help || x.at != "--help" {
+		t.Fatal(x, err)
 	}
 }
 

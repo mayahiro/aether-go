@@ -53,6 +53,7 @@ type TypedQuery[V any] struct {
 	tests       []boundTest
 	where       []whereStep[V]
 	search      HybridQuery
+	exact       bool
 	descending  bool
 	vectorField uint16
 	err         error
@@ -123,9 +124,9 @@ type whereStep[V any] struct {
 	test boundTest
 }
 
-func (w *whereStep[V]) matches(row RecordView, v V) bool {
+func (w *whereStep[V]) matches(row RecordView, v V, s *snapshot) bool {
 	if w.fn != nil {
-		return w.fn(v)
+		return w.fn(v) && (s == nil || s.g != nil)
 	}
 	return w.test.matches(row)
 }
@@ -182,7 +183,8 @@ func (q TypedQuery[V]) RequireFTS(b bool) TypedQuery[V] { q.search.RequireFTS = 
 // Fusion selects rrf or linear ranking.
 func (q TypedQuery[V]) Fusion(mode string) TypedQuery[V] { q.search.Fusion = mode; return q }
 
-// Weights sets the full-text and vector weights.
+// Weights sets the full-text and vector weights. At least one must be positive.
+// Each nonzero weight must be in [1e-100, 1e100].
 func (q TypedQuery[V]) Weights(fts, vector float64) TypedQuery[V] {
 	q.search.Weights = &[2]float64{fts, vector}
 	return q
@@ -194,13 +196,9 @@ func (q TypedQuery[V]) Window(n int) TypedQuery[V] { q.search.Window = n; return
 // TopK limits the number of ranked results.
 func (q TypedQuery[V]) TopK(k int) TypedQuery[V] { q.search.K = k; return q }
 
-// Exact selects exhaustive vector search.
+// Exact selects exhaustive vector search regardless of NearVector call order.
 func (q TypedQuery[V]) Exact() TypedQuery[V] {
-	if q.search.Vector != nil {
-		v := *q.search.Vector
-		v.Exact = true
-		q.search.Vector = &v
-	}
+	q.exact = true
 	return q
 }
 func (q *TypedQuery[V]) ready() error {
@@ -260,7 +258,8 @@ func (q *TypedQuery[V]) scanRows(stopped *bool, visit func([]byte, RecordView) b
 func (q *TypedQuery[V]) walk(visit func(string, RecordView, V) bool) error {
 	ctx := q.options.ctx
 	stopped := false
-	return q.scanRows(&stopped, func(k []byte, row RecordView) bool {
+	var whereErr error
+	err := q.scanRows(&stopped, func(k []byte, row RecordView) bool {
 		if ctx.Err() != nil {
 			return false
 		}
@@ -270,11 +269,19 @@ func (q *TypedQuery[V]) walk(visit func(string, RecordView, V) bool) error {
 		}
 		v := q.view(key, row)
 		if !q.matchesWhere(row, v) {
+			if s := q.table.snap; s != nil && s.g == nil {
+				whereErr = ErrClosed
+				return false
+			}
 			return true
 		}
 		stopped = !visit(key, row, v)
 		return !stopped
 	})
+	if whereErr != nil {
+		return whereErr
+	}
+	return err
 }
 
 func (q *TypedQuery[V]) matchesFields(row RecordView) bool {
@@ -289,11 +296,11 @@ func (q *TypedQuery[V]) matchesFields(row RecordView) bool {
 	return true
 }
 func (q *TypedQuery[V]) matchesWhere(row RecordView, v V) bool {
-	if q.hasWhere() && !q.predicate.matches(row, v) {
+	if q.hasWhere() && !q.predicate.matches(row, v, q.table.snap) {
 		return false
 	}
 	for i := range q.where {
-		if !q.where[i].matches(row, v) {
+		if !q.where[i].matches(row, v, q.table.snap) {
 			return false
 		}
 	}
@@ -357,11 +364,12 @@ func (q TypedQuery[V]) Search() (SearchResult, error) { return q.searchRows() }
 // FusedSearch evaluates compiled residual conditions before ranking.
 func (q TypedQuery[V]) FusedSearch() (SearchResult, error) { return q.searchRows() }
 func (q TypedQuery[V]) searchRows() (SearchResult, error) {
-	p, done, e := q.borrow()
-	if e != nil {
+	if e := q.ready(); e != nil {
 		return SearchResult{}, e
 	}
-	defer done()
+	if q.snap == nil {
+		return SearchResult{}, ErrInvalidQuery
+	}
 	h := q.search
 	if h.Definition == nil {
 		return SearchResult{}, ErrInvalidSearchDefinition
@@ -371,13 +379,24 @@ func (q TypedQuery[V]) searchRows() (SearchResult, error) {
 		if v == nil || !(v.Field != nil && *v.Field == q.vectorField || v.AutoEmbedFromField != nil && *v.AutoEmbedFromField == q.vectorField) {
 			return SearchResult{}, ErrInvalidSearchDefinition
 		}
+		vector := *h.Vector
+		vector.Exact = vector.Exact || q.exact
+		h.Vector = &vector
 	}
+	var keys map[string]bool
 	if q.bounds != (keyRange{}) || q.hasWhere() {
-		p.selectKeys = func() (map[string]bool, error) {
-			keys := map[string]bool{}
-			e := q.walk(func(k string, _ RecordView, _ V) bool { keys[k] = true; return true })
-			return keys, e
+		keys = map[string]bool{}
+		if e := q.walk(func(k string, _ RecordView, _ V) bool { keys[k] = true; return true }); e != nil {
+			return SearchResult{}, e
 		}
+	}
+	p, done, e := q.borrow()
+	if e != nil {
+		return SearchResult{}, e
+	}
+	defer done()
+	if keys != nil {
+		p.selectKeys = func() (map[string]bool, error) { return keys, nil }
 	} else {
 		h.Where = q.conditions()
 	}

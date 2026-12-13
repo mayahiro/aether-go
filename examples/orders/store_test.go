@@ -113,9 +113,17 @@ func TestBorrowedQuery(t *testing.T) {
 		if sum != int64(10) || e != nil {
 			t.Fatal(sum, e)
 		}
-		list, e := s.Orders(reader).MatchFTS(s.OrderFieldNote, "東京").NearVector(s.OrderFieldEmbedding, []float32{1, 0}).Search()
-		if e != nil || len(list.Hits) != 1 || string(list.Hits[0].Key) != "a" {
-			t.Fatal(list, e)
+		q := s.Orders(reader).MatchFTS(s.OrderFieldNote, "東京").NearVector(s.OrderFieldEmbedding, []float32{1, 0})
+		for i, plan := range []a.TypedQuery[s.OrderView]{
+			q,
+			q.Filter(s.OrderFieldAmount.EQ(10)),
+			q.Filter(s.OrderPrimaryKey.EQ("a")),
+			q.Where(func(v s.OrderView) bool { return v.Amount() == 10 }),
+		} {
+			list, e := plan.Search()
+			if e != nil || list.Commit != h || len(list.Hits) != 1 || string(list.Hits[0].Key) != "a" {
+				t.Fatal(i, list, e)
+			}
 		}
 	}
 	test(snap)

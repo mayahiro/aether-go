@@ -136,6 +136,78 @@ func TestSchemaLock(t *testing.T) {
 		t.Fatal("missing history")
 	}
 }
+func TestGenerateOverlappingPaths(t *testing.T) {
+	for _, pair := range []string{"out-lock", "out-ir", "lock-ir", "out-guard", "ir-guard", "case", "existing"} {
+		t.Run(pair, func(t *testing.T) {
+			dir := t.TempDir()
+			link := filepath.Join(dir, "alias")
+			if err := os.Symlink(dir, link); err != nil {
+				t.Fatal(err)
+			}
+			o := Options{In: filepath.Join(dir, "schema.json"), Out: filepath.Join(dir, "store.go"), Lock: filepath.Join(dir, "lock.json"), IR: filepath.Join(dir, "ir.json")}
+			if err := os.WriteFile(o.In, example(t), 0600); err != nil {
+				t.Fatal(err)
+			}
+			switch pair {
+			case "out-lock":
+				o.Out = filepath.Join(link, "lock.json")
+			case "out-ir":
+				o.IR = filepath.Join(link, "store.go")
+			case "lock-ir":
+				o.IR = filepath.Join(link, "lock.json")
+			case "out-guard":
+				o.Out = filepath.Join(link, "lock.json.guard")
+			case "ir-guard":
+				o.IR = filepath.Join(link, "lock.json.guard")
+			case "case":
+				o.IR = filepath.Join(link, "STORE.GO")
+			case "existing":
+				if err := os.Link(o.In, o.Out); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before, err := os.ReadDir(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := Generate(o); err == nil || !strings.Contains(err.Error(), "overlapping paths") {
+				t.Fatal(err)
+			}
+			if after, err := os.ReadDir(dir); err != nil || len(after) != len(before) {
+				t.Fatal("unexpected output", after, err)
+			}
+		})
+	}
+}
+
+func TestGenerationPathReplacement(t *testing.T) {
+	dir := t.TempDir()
+	out, lock := filepath.Join(dir, "store.go"), filepath.Join(dir, "lock")
+	paths := []string{out, lock}
+	if err := os.WriteFile(lock, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	checked, err := inspectPaths(paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(lock, out); err != nil {
+		t.Fatal(err)
+	}
+	if err := recheckPaths(paths, checked); err == nil || !strings.Contains(err.Error(), "overlapping paths") {
+		t.Fatal(err)
+	}
+	if err := os.Rename(out, out+".saved"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(out, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := recheckPaths(paths, checked); err == nil || !strings.Contains(err.Error(), "path changed") {
+		t.Fatal(err)
+	}
+}
+
 func TestGenerateCheckAndConcurrency(t *testing.T) {
 	d := t.TempDir()
 	o := Options{In: filepath.Join(d, "schema.json"), Out: filepath.Join(d, "store.go"), Lock: filepath.Join(d, "lock.json"), IR: filepath.Join(d, "ir.json")}

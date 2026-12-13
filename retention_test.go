@@ -103,7 +103,13 @@ func TestRetentionPendingCandidate(t *testing.T) {
 	if !errors.As(err, &unknown) {
 		t.Fatal(err)
 	}
-	requireOK(t, db.DeleteBranch("work"))
+	mustPut(t, db, "work", "later", nil)
+	err = db.DeleteBranch("work")
+	wantErr(t, err, ErrSyncOutcomeUnknown)
+	var pending *SyncOutcomeUnknownError
+	if !errors.As(err, &pending) || pending.Version != unknown.Version {
+		t.Fatal(err)
+	}
 	_, err = db.Compact(t.Context(), RetentionPolicy{KeepLastCommits: 1})
 	requireOK(t, err)
 	s, err := db.SnapshotAt(h)

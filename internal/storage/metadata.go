@@ -268,7 +268,11 @@ func validEntry(k, v string) bool {
 		if k[0] == 4 {
 			return len(k) == end+64 && validHash(k[end:end+32]) && validHash(k[end+32:]) && v == ""
 		}
-		return len(k) == end && len(v) >= 50 && len(v) == 50+int(binary.LittleEndian.Uint16([]byte(v[48:50]))) && [16]byte([]byte(v[32:48])) != ([16]byte{}) && (len(v) == 50 || protocol.ValidTag(v[50:]))
+		if len(k) != end || len(v) < 50 || !validHash(v[:32]) || [16]byte([]byte(v[32:48])) == ([16]byte{}) {
+			return false
+		}
+		n := int(binary.LittleEndian.Uint16([]byte(v[48:50])))
+		return len(v) == 50+n && (n == 0 || protocol.ValidTag(v[50:]))
 	}
 	return false
 }

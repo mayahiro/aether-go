@@ -23,8 +23,9 @@ type SnapshotExportOptions struct {
 
 // ExportSnapshot writes a verified 0600 database at path from one pinned generation.
 // Updates can continue during the copy. The copy omits pending CAS intents and local conflict records.
-// Cancellation before rename preserves the previous output. ErrCompactUnknown
-// means the output was renamed but its directory sync failed. ErrChunkIndexPublish
+// A locked destination returns ErrAlreadyOpen. Cancellation before publication
+// preserves the previous output. ErrCompactUnknown indicates publication succeeded
+// but cleanup or directory sync failed. ErrChunkIndexPublish
 // returns confirmed database statistics when publishing the optional index fails.
 func (db *DB) ExportSnapshot(ctx context.Context, path string, opts SnapshotExportOptions) (stats CompactStats, err error) {
 	start := time.Now()

@@ -467,6 +467,51 @@ func TestExportSnapshotFailureAtomicity(t *testing.T) {
 	}
 }
 
+func TestExportSnapshotConcurrentTarget(t *testing.T) {
+	for _, mode := range []string{"create", "replace", "unlocked", "removed"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			src := openNamed(t, nil, filepath.Join(dir, "source"))
+			path := filepath.Join(dir, "out")
+			fs := storage.OSFS{}
+			if mode == "replace" || mode == "removed" {
+				requireOK(t, os.WriteFile(path, []byte("old"), 0600))
+			}
+			work, err := fs.BeginSnapshot(src.current.Load().owner.file, path)
+			requireOK(t, err)
+			defer func() { requireOK(t, work.Cleanup()) }()
+			_, err = work.Candidate().WriteAt([]byte("new"), 0)
+			requireOK(t, err)
+			requireOK(t, work.Candidate().Close())
+			if mode == "replace" || mode == "removed" {
+				_, err = fs.OpenOwned(path)
+				wantErr(t, err, ErrAlreadyOpen)
+				requireOK(t, os.Rename(path, path+".old"))
+			}
+			if mode == "unlocked" {
+				requireOK(t, os.WriteFile(path, []byte("other"), 0600))
+			}
+			if mode == "removed" || mode == "unlocked" {
+				requireOK(t, work.Publish(t.Context()))
+				v, err := os.ReadFile(path)
+				if err != nil || string(v) != "new" {
+					t.Fatal(string(v), err)
+				}
+				return
+			}
+			writer := openNamed(t, nil, path)
+			wantErr(t, work.Publish(t.Context()), ErrAlreadyOpen)
+			h := mustPut(t, writer, "main", "after", nil)
+			requireOK(t, writer.SyncToDisk(t.Context()))
+			requireOK(t, writer.Close())
+			reopened := openNamed(t, nil, path)
+			if got, err := reopened.Head("main"); err != nil || got != h {
+				t.Fatal(got, err)
+			}
+		})
+	}
+}
+
 func TestExportSnapshotRechecksNamespace(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "source")

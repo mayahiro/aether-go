@@ -147,7 +147,7 @@ func Weights(w *[2]float64) ([2]float64, error) {
 		return [2]float64{1, 1}, nil
 	}
 	for _, x := range w {
-		if math.IsNaN(x) || math.IsInf(x, 0) || x < 0 {
+		if x != 0 && !(1e-100 <= x && x <= 1e100) {
 			return [2]float64{}, ErrInvalid
 		}
 	}
