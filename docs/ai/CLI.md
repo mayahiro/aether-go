@@ -17,7 +17,7 @@ For Go API design tradeoffs and anti-patterns, read [USAGE.md](USAGE.md). For th
 aetherctl <command> [action] [flags] <db>
 ```
 
-1. **All flags MUST appear before `<db>`**: Go's `flag` package stops parsing at the first positional argument. Putting `--json` or `--strict` after `<db>` causes an argument error (exit `2`) or unexpected parsing.
+1. **All flags MUST appear before `<db>`**: Go's `flag` package stops parsing at the first positional argument. Putting `--json` or `--strict` after `<db>` causes an argument error (exit `2`) or unexpected parsing. Values of value-taking flags (such as `--branch -h` or `--out -h`) and positional paths after `--` (such as `verify --json -- --help`) are treated as data rather than help flags. Running `aetherctl` with no arguments exits `2`; pass `help`, `-h`, or `--help` for exit `0` help.
 2. **Always pass `--json` in automation**: stdout receives exactly one JSON object and stderr stays empty (including on errors and exit code `3`).
    - Success: `{"ok":true,"result":...}`
    - Error: `{"ok":false,"error":{"kind":"...","message":"..."},"result":...}`
@@ -26,9 +26,9 @@ aetherctl <command> [action] [flags] <db>
    - `[writes, locks db]`: requires an existing DB and takes its exclusive OS writer lock (`already_open` if a writer holds it).
    - `[writes, locks db, may create db]`: only `sync pull` can create a missing `<db>` (after validating the remote).
 4. **Credentials come from environment variables or ADC only** (never pass tokens or keys in flags or URLs; env vars are resolved strictly per remote scheme):
-   - HTTP CAS (`https://...`): `AETHER_REMOTE_TOKEN` (Bearer token)
-   - S3 / Cloudflare R2 (`s3://bucket/prefix`): `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` (optional), `AWS_ENDPOINT_URL`, `AWS_REGION` (**Cloudflare R2 requires `AWS_REGION=auto`**)
-   - Google Cloud Storage (`gs://bucket/prefix`): `AETHER_GCS_TOKEN` (static Bearer token), or standard ADC (`GOOGLE_APPLICATION_CREDENTIALS`, local `gcloud` ADC, Cloud Run/GCE metadata server). `STORAGE_EMULATOR_HOST` selects an anonymous GCS emulator when `--endpoint` is omitted. `gs://` never reads `AWS_*` variables, and `s3://` never reads `AETHER_GCS_TOKEN`.
+   - HTTP CAS (`https://...`): `AETHER_REMOTE_TOKEN` (Bearer token). Sending `AETHER_REMOTE_TOKEN` over plaintext `http://` is rejected before any network request unless `--allow-insecure-http` is passed for a local emulator (unauthenticated `http://` remains allowed).
+   - S3 / Cloudflare R2 (`s3://bucket/prefix`): `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` (optional), `AWS_ENDPOINT_URL`, `AWS_REGION` (**Cloudflare R2 requires `AWS_REGION=auto`**). Endpoints require `https://` by default; pass `--allow-insecure-http` only for plaintext local S3 emulators.
+   - Google Cloud Storage (`gs://bucket/prefix`): `AETHER_GCS_TOKEN` (static Bearer token), or standard ADC (`GOOGLE_APPLICATION_CREDENTIALS`, local `gcloud` ADC, Cloud Run/GCE metadata server). `STORAGE_EMULATOR_HOST` selects an anonymous GCS emulator when `--endpoint` is omitted. `gs://` never reads `AWS_*` variables, rejects `--region` and `--allow-insecure-http` (exit `2`), and `s3://` never reads `AETHER_GCS_TOKEN`.
 5. **Reference syntax (`<ref>`)**: branch name or 64-char hex commit digest. Use `branch:<name>` or `commit:<hex>` when ambiguous.
 
 ### Exit Codes and Mechanical Recovery (`--json`)
@@ -43,13 +43,13 @@ aetherctl <command> [action] [flags] <db>
 | `error.kind` | Meaning & Recovery |
 | --- | --- |
 | `arguments` | Invalid flags, missing required flag, or flag placed after `<db>` |
-| `already_open` | Another writer process holds the exclusive DB lock; stop it or copy the DB for read-only commands |
+| `already_open` | Another writer process holds the exclusive DB lock (including `--out` in `snapshot` or `export`); stop it or copy the DB for read-only commands |
 | `not_found` | Input DB or referenced path/branch/commit does not exist |
 | `corrupt` | Physical DB corruption or invalid record/index structure; verify against a clean backup |
 | `corrupt_chunk` | Invalid chunk bytes or dependency mismatch from remote/storage |
 | `missing_chunk` | Required local chunk is absent (partial DB); run `sync pull` without `--partial` or inspect boundaries |
 | `ref_conflict` | Remote branch head moved or diverged; inspect with `sync status` before retrying |
-| `sync_outcome_unknown` | Remote CAS result ambiguous; check `sync status` and `result.operation_id`, then retry with the same remote and branch |
+| `sync_outcome_unknown` | Remote CAS result ambiguous; inspect `sync status` (including `pending_cas` even if the local branch is absent) and retry with `sync push` (not `sync pull`, which is observation-only) using the same remote and branch |
 | `model_mismatch` | Embedding model differs from the derived index; pass the matching `--model` or rebuild |
 | `incomplete_closure` | `verify` exit `3`; check `missing_count` and `history_cut_count` |
 | `execution` | General runtime error; inspect `error.message` |
@@ -63,16 +63,16 @@ aetherctl <command> [action] [flags] <db>
 | `branches` | `[read-only, no lock]` | — | array of `name`, `commit`, `timestamp_ns` |
 | `log` | `[read-only, no lock]` | `--branch`, `--limit` | array of `commit`, `parents`, `timestamp_ns`, `root`, `table_root`, `schema` |
 | `diff` | `[read-only, no lock]` | `--from` (req), `--to` (req), `--table`, `--limit` | array of `key` (Base64), `op`, `old`, `new` |
-| `export` | `[read-only, no lock]` | `--table` (req), `--out` (req), `--at` | `rows`, `commit` (writes `0600` JSONL; distinct from DB/`.derived`/`.lock`/`.cidx`) |
-| `snapshot` | `[read-only, no lock]` | `--out` (req), `--keep-last`, `--keep-duration`, `--keep-all`, `--branch` (repeatable), `--with-index` | `out`, `branches`, `before_bytes`, `after_bytes`, `reclaimed_bytes`, `live_chunks`, `duration_ns`, optional `chunk_index_bytes` |
+| `export` | `[read-only, no lock]` | `--table` (req), `--out` (req), `--at` | `rows`, `commit` (writes `0600` JSONL to an unlocked `--out`, distinct from DB/`.derived`/`.lock`/`.cidx`) |
+| `snapshot` | `[read-only, no lock]` | `--out` (req), `--keep-last`, `--keep-duration`, `--keep-all`, `--branch` (repeatable), `--with-index` | `out`, `branches`, `before_bytes`, `after_bytes`, `reclaimed_bytes`, `live_chunks`, `duration_ns`, optional `chunk_index_bytes` (requires unlocked `--out`) |
 | `compact` | `[writes, locks db]` | `--keep-last`, `--keep-duration`, `--keep-all` | `before_bytes`, `after_bytes`, `reclaimed_bytes`, `live_chunks`, `duration_ns` |
 | `index build` | `[writes, locks db]` | — | `generation`, `entries`, `bytes` |
 | `index clean` | `[writes, locks db]` | — | `removed` |
 | `derived rebuild` | `[writes, locks db]` | `--table` (req), `--at`, `--kind` (`all\|columnar\|fts\|vector`), `--definition` (req unless `columnar`), `--model` | `table`, `commit` |
 | `derived clean` | `[writes, locks db]` | `--table`, `--at`, `--definition` | `table` (omit `--table` to remove whole `.derived`; succeeds if absent) |
-| `sync status` | `[read-only, no lock]` | `--remote` (req: `https://`, `s3://`, or `gs://`), `--branch`, `--endpoint`, `--region` (`s3://` only) | `local_head`, `remote_head`, `ahead`, `behind`, `boundaries`, `pending_cas`, optional `reason` |
-| `sync push` | `[writes, locks db]` | `--remote` (req), `--branch`, `--endpoint`, `--region` (`s3://` only), `--concurrency` | `branch`, `local_head`, `operation_id` |
-| `sync pull` | `[writes, locks db, may create db]` | `--remote` (req), `--branch`, `--endpoint`, `--region` (`s3://` only), `--concurrency`, `--preserve-history-boundaries`, `--partial` | `branch`, `local_head`, `operation_id` |
+| `sync status` | `[read-only, no lock]` | `--remote` (req: `https://`, `s3://`, or `gs://`), `--branch`, `--endpoint`, `--region` (`s3://` only), `--allow-insecure-http` (S3/HTTP local emulators only) | `local_head` (`null` if local branch absent while remote/pending exists), `remote_head`, `ahead`, `behind`, `boundaries`, `pending_cas`, optional `reason` |
+| `sync push` | `[writes, locks db]` | `--remote` (req), `--branch`, `--endpoint`, `--region` (`s3://` only), `--concurrency`, `--allow-insecure-http` (S3/HTTP local emulators only) | `branch`, `local_head`, `operation_id` |
+| `sync pull` | `[writes, locks db, may create db]` | `--remote` (req), `--branch`, `--endpoint`, `--region` (`s3://` only), `--concurrency`, `--preserve-history-boundaries`, `--partial`, `--allow-insecure-http` (S3/HTTP local emulators only) | `branch`, `local_head`, `operation_id` (observes pending CAS without resending) |
 
 ### Interpreting `inspect` -> `chunk_index`
 
@@ -115,8 +115,10 @@ aetherctl sync pull --remote gs://my-bucket/prefix --preserve-history-boundaries
 
 ### Common `aetherctl` Pitfalls
 
-- Passing `--region` with a `gs://` remote -> exit `2` (`--region` is only valid for `s3://`).
+- Passing `--region` or `--allow-insecure-http` with a `gs://` remote -> exit `2` (`--region` is `s3://`-only; `--allow-insecure-http` is invalid for `gs://`).
 - Passing a plaintext `http://` `--endpoint` with a `gs://` remote -> rejected (Bearer auth requires `https://`; omit `--endpoint` and set `STORAGE_EMULATOR_HOST` for an anonymous local emulator).
+- Passing `http://` with `AETHER_REMOTE_TOKEN` or an `http://` S3 endpoint without `--allow-insecure-http` -> rejected before any network request.
+- Passing `--out` in `snapshot` or `export` that targets an active writer's locked DB -> exit `1` (`already_open`), target file left untouched.
 - Passing `--partial` to `sync push` or `sync status` -> exit `2` (`--partial` is `sync pull`-only).
 - Passing `--preserve-history-boundaries` to `sync push` or `sync status` -> exit `2` (`sync pull`-only).
 - Passing `--keep-all` together with `--keep-last` or `--keep-duration` -> exit `2`.
@@ -155,7 +157,7 @@ aether-gen --in orders.aether.schema.json --out store_aether.go
 aether-gen --in orders.aether.schema.json --out store_aether.go --check
 ```
 
-- Always commit the generated Go file and `schema.lock.json` together. You may ignore the adjacent `.guard` lock file in version control.
+- Always commit the generated Go file and `schema.lock.json` together. You may ignore the adjacent `.guard` lock file in version control. All configured paths (`--in`, `--out`, `--lock`, `<lock>.guard`, and optional `--ir`) must resolve to distinct targets, including uncreated symlink or case-insensitive directory aliases.
 - Start `schema_version` at `1` and increment by `1` per compatible physical evolution (add table, append nullable field, deprecate field). Index-only changes keep `schema_version` unchanged.
 - Field IDs must be contiguous zero-based integers (`0..N-1`); table IDs are nonzero `uint32`; index IDs are `1..65535` and permanently retired on removal.
 - Physical field types: `bool`, `int64`, `uint64`, `float64`, `timestamp_ns`, `bytes`, `string`, `hash32`.
@@ -168,7 +170,7 @@ aether-gen --in orders.aether.schema.json --out store_aether.go --check
 
 ### Syntax and Usage
 
-`aether-fuse` is an optional Go compiler `-toolexec` wrapper that fuses eligible generated queries (`Where` -> `FusedWhere`, `Iter`/`Count`/`Sum`/`Avg`/`Min`/`Max`/`Search` -> `Fused*`) and enforces static query/transaction safety checks at build time.
+`aether-fuse` is an optional Go compiler `-toolexec` wrapper that fuses eligible generated queries (`Where` -> `FusedWhere`, `Iter`/`Count`/`Sum`/`Avg`/`Min`/`Max`/`Search` -> `Fused*`) and enforces static query/transaction safety checks at build time (including through single-assignment local method values such as `rows := Orders(s).Iter` or `finish := db.Close`).
 
 ```sh
 # Build and test with query fusion + static checks
